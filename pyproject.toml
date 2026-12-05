@@ -1,0 +1,41 @@
+[project]
+name = "llm-playground"
+version = "0.1.0"
+description = "RAG와 AI 워크플로 연습"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=1.1",
+    "chromadb>=1.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+# 한국어 문서를 넣을 거면 다국어 임베딩 모델을 쓰는 게 좋다 (torch 설치로 용량이 큼)
+local-embed = ["sentence-transformers>=3"]
+
+[project.scripts]
+rag-ingest = "playground.rag.ingest:main"
+rag-ask = "playground.rag.ask:main"
+wf-chain = "playground.workflows.chain:main"
+wf-agent = "playground.workflows.agent:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/playground"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
