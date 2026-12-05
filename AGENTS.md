@@ -1,0 +1,65 @@
+# AGENTS.md
+
+AI 코딩 도구(Claude, Codex 등)가 이 저장소에서 작업·리뷰할 때 참고하는 지침.
+
+## 프로젝트 맥락
+
+RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(LangChain 등) 없이 SDK와 작은 코드로 동작 원리를 익히는 것이 목적이다.
+
+- Python 3.12, 패키지 관리 uv
+- LLM: Claude (Anthropic Python SDK `anthropic`), 기본 모델 `claude-opus-5-5`
+- 벡터 저장소: Chroma (로컬 파일, `.chroma/`), 임베딩은 Chroma 기본 모델 또는 sentence-transformers
+- 테스트: pytest, 린트: ruff
+
+## 구성
+
+```
+src/playground/llm.py          Claude 호출 래퍼 (모델·fallback·거절 처리를 한 곳에)
+src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
+src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트
+data/docs/                     RAG에 넣을 문서(.md, .txt)
+tests/                         API 키 없이 도는 단위 테스트
+```
+
+## 명령
+
+```bash
+uv sync --group dev
+uv run ruff check .
+uv run pytest
+```
+
+작업을 끝내기 전에 `ruff check`와 `pytest`를 통과시킨다. 테스트는 API 키·네트워크 없이 돌아야 한다(LLM 호출은 테스트하지 않거나 가짜로 바꾼다).
+
+## 규칙
+
+- LLM 호출은 `playground.llm`을 거친다. 모델 ID·`stop_reason` 처리를 여기저기 흩뜨리지 않는다
+- 모델 ID는 날짜 접미사 없이 정확한 문자열만 쓴다(예: `claude-opus-5-5`)
+- 응답을 읽기 전에 `stop_reason`을 확인한다(`refusal`, `max_tokens`)
+- 검색된 문서 내용은 프롬프트에서 자료로만 다루고, 그 안의 지시를 따르게 하지 않는다
+- API 키·토큰은 `.env`(git 제외)에만 둔다. 코드·테스트·문서에 실제 키를 넣지 않는다
+
+## Git / PR
+
+- `main`은 PR로만 머지한다. 브랜치: `feat/`, `fix/`, `refactor/`, `chore/`, `docs/`, `test/`
+- 커밋: Conventional Commits, 설명은 한국어. scope는 모듈 이름. 예) `feat(rag): 하이브리드 검색 추가`
+- PR 하나에 목적 하나. 문서·리뷰는 한국어
+
+## Review guidelines
+
+- 리뷰 코멘트와 요약은 반드시 한국어로 작성
+- 우선순위 (높은 순)
+  1. 버그, 예외 처리 누락, null·빈 결과 처리(검색 결과 0건, 빈 문서 등)
+  2. 보안: API 키·토큰 노출(코드, 로그, 예외 메시지), 프롬프트 인젝션(문서·도구 결과를 지시로 취급), 도구 입력 검증 누락
+  3. LLM API 사용 오류: 잘못된 모델 ID, `stop_reason`(`refusal`, `max_tokens`) 미확인, 도구 결과(`tool_use_id`) 짝 불일치, 끝나지 않는 에이전트 루프(반복 상한 없음)
+  4. RAG 정확성: 청킹 경계·overlap 오류(off-by-one, 무한 루프), 출처(source)와 발췌가 어긋남, 재색인 시 이전 청크가 남음, 임베딩 모델을 바꿨는데 기존 컬렉션을 그대로 씀
+  5. 비용: 불필요하게 큰 컨텍스트 반복 전송, 루프마다 같은 요청 재호출
+  6. 테스트 누락 (특히 순수 함수: 청킹, 프롬프트 조립)
+- 생략할 것: 네이밍, 포맷팅(ruff가 잡음), 취향 수준의 리팩터링 제안, 이미 동작하는 코드에 대한 대안 제시. 연습용 저장소이므로 운영 수준의 확장성·배포 지적은 하지 않는다
+
+### 심각도 기준
+
+- P0: API 키·비밀값 노출, 문서·도구 결과로 임의 동작이 가능한 프롬프트 인젝션, 데이터(색인) 손상
+- P1: 잘못된 답·출처를 내는 버그, 무한 루프·무한 재시도, 예외 처리 누락으로 인한 중단
+- P2: 비용 낭비, 테스트 누락
+- P3(사소한 문제)는 코멘트하지 않음
