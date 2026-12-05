@@ -30,6 +30,10 @@ class LLMError(RuntimeError):
     """모델이 쓸 수 있는 답을 주지 못했을 때."""
 
 
+class RateLimitError(LLMError):
+    """다시 시도해도 호출 한도(429)에 막혔을 때. 무료 등급의 하루 한도가 대표적이다."""
+
+
 def ask(
     prompt: str,
     *,
@@ -37,15 +41,18 @@ def ask(
     effort: str = "medium",
     max_tokens: int = 16000,
     schema: dict[str, Any] | None = None,
+    model: str | None = None,
 ) -> str:
     """프롬프트 하나를 보내고 답 텍스트를 돌려준다.
 
     effort: low | medium | high | xhigh | max. 간단한 분류는 low, 답변은 medium.
     schema: JSON Schema를 주면 그 형식에 맞는 JSON 문자열로만 답한다.
+    model: 이 호출만 다른 모델로 (예: 채점용). 없으면 MODEL. 같은 회사 모델이어야 한다.
     """
+    model = model or MODEL
     if PROVIDER == "gemini":
-        return _gemini_ask(prompt, system, effort, max_tokens, schema)
-    return _claude_ask(prompt, system, effort, max_tokens, schema)
+        return _gemini_ask(prompt, system, effort, max_tokens, schema, model)
+    return _claude_ask(prompt, system, effort, max_tokens, schema, model)
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -91,25 +98,30 @@ def _claude() -> Any:
     return _claude_client
 
 
-def _fallback_params() -> dict[str, Any]:
-    if MODEL not in _FALLBACK_MODELS:
+def _fallback_params(model: str = MODEL) -> dict[str, Any]:
+    if model not in _FALLBACK_MODELS:
         return {}
     return {"betas": [_FALLBACK_BETA], "fallbacks": "default"}
 
 
-def _claude_ask(prompt, system, effort, max_tokens, schema) -> str:
+def _claude_ask(prompt, system, effort, max_tokens, schema, model) -> str:
+    import anthropic
+
     output_config: dict[str, Any] = {"effort": effort}
     if schema is not None:
         output_config["format"] = {"type": "json_schema", "schema": schema}
     params: dict[str, Any] = {
-        "model": MODEL,
+        "model": model,
         "max_tokens": max_tokens,
         "output_config": output_config,
         "messages": [{"role": "user", "content": prompt}],
     }
     if system:
         params["system"] = system
-    response = _claude().beta.messages.create(**params, **_fallback_params())
+    try:
+        response = _claude().beta.messages.create(**params, **_fallback_params(model))
+    except anthropic.RateLimitError as e:
+        raise RateLimitError(f"호출 한도에 걸렸습니다: {e}") from e
     return _claude_text(response)
 
 
@@ -160,8 +172,14 @@ def _gemini() -> Any:
     global _gemini_client
     if _gemini_client is None:
         from google import genai
+        from google.genai import types
 
-        _gemini_client = genai.Client()
+        # 무료 등급은 분당 호출 제한(429)과 혼잡(503)이 잦아 간격을 늘려 가며 다시 시도한다
+        # 하루 한도에 걸린 429는 기다려도 풀리지 않으니 시도 횟수는 적게 둔다
+        retry = types.HttpRetryOptions(
+            attempts=4, initial_delay=2, max_delay=30, http_status_codes=[429, 500, 503, 504]
+        )
+        _gemini_client = genai.Client(http_options=types.HttpOptions(retry_options=retry))
     return _gemini_client
 
 
@@ -172,8 +190,8 @@ def _gemini_thinking(effort: str) -> Any:
     return types.ThinkingConfig(thinking_level=level)
 
 
-def _gemini_ask(prompt, system, effort, max_tokens, schema) -> str:
-    from google.genai import types
+def _gemini_ask(prompt, system, effort, max_tokens, schema, model) -> str:
+    from google.genai import errors, types
 
     config = types.GenerateContentConfig(
         system_instruction=system,
@@ -183,7 +201,12 @@ def _gemini_ask(prompt, system, effort, max_tokens, schema) -> str:
     if schema is not None:
         config.response_mime_type = "application/json"
         config.response_json_schema = schema
-    response = _gemini().models.generate_content(model=MODEL, contents=prompt, config=config)
+    try:
+        response = _gemini().models.generate_content(model=model, contents=prompt, config=config)
+    except errors.ClientError as e:
+        if e.code == 429:
+            raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e.message}") from e
+        raise
     return _gemini_text(response)
 
 

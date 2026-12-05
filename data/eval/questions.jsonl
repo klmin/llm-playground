@@ -1,0 +1,27 @@
+{"id": "leave-01", "type": "single", "question": "입사 1년 지나면 연차가 며칠 생겨?", "answer": "15일", "evidence": ["연차 15일이 생긴다"]}
+{"id": "leave-02", "type": "single", "question": "연차는 최대 며칠까지 늘어나?", "answer": "최대 25일", "evidence": ["최대 25일까지"]}
+{"id": "leave-03", "type": "single", "question": "안 쓴 연차는 언제까지 이월돼?", "answer": "다음 해 3월 31일까지 이월되고 그 뒤에는 사라진다", "evidence": ["3월 31일까지 이월"]}
+{"id": "leave-04", "type": "single", "question": "신입은 첫해에 연차를 어떻게 받아?", "answer": "한 달 개근할 때마다 1일씩, 최대 11일", "evidence": ["최대 11일"]}
+{"id": "sick-01", "type": "single", "question": "병가 쓸 때 진단서는 언제 내야 해?", "answer": "3일 이상 이어서 쓰면 진단서를 내야 한다", "evidence": ["3일 이상 이어서 쓰면 진단서"]}
+{"id": "sick-02", "type": "single", "question": "유급 병가는 1년에 며칠이야?", "answer": "최대 10일", "evidence": ["최대 10일까지 유급"]}
+{"id": "remote-01", "type": "single", "question": "재택근무는 일주일에 몇 번 할 수 있어?", "answer": "팀장 승인을 받아 주 2회까지", "evidence": ["주 2회까지 재택근무"]}
+{"id": "remote-02", "type": "single", "question": "수습 기간에도 재택근무 돼?", "answer": "안 된다. 수습 기간(입사 후 3개월)에는 재택근무를 할 수 없다", "evidence": ["수습 기간(입사 후 3개월)"]}
+{"id": "expense-01", "type": "single", "question": "업무용 책이나 강의는 얼마까지 지원돼?", "answer": "1년에 50만 원까지", "evidence": ["1년에 50만 원까지 지원"]}
+{"id": "expense-02", "type": "confusable", "question": "일반 경비는 언제까지 청구해야 해?", "answer": "영수증을 첨부해 한 달 안에 경비 시스템으로 청구한다", "evidence": ["한 달 안에 경비 시스템"]}
+{"id": "trip-01", "type": "confusable", "question": "출장 경비 정산 기한은?", "answer": "돌아온 날부터 2주 안에 출장 시스템으로 정산한다", "evidence": ["2주 안에 영수증을 첨부해 출장 시스템"]}
+{"id": "trip-02", "type": "single", "question": "서울 출장 가면 숙박비 얼마까지 나와?", "answer": "1박에 13만 원까지", "evidence": ["서울은 1박에 13만 원"]}
+{"id": "trip-03", "type": "single", "question": "국내 출장 식비 따로 청구할 수 있어?", "answer": "아니다. 식비는 하루 3만 원인 일비에 포함되어 따로 청구하지 않는다", "evidence": ["식비는 일비에 포함"]}
+{"id": "trip-04", "type": "single", "question": "해외 출장 비행기 좌석 등급은?", "answer": "이코노미석이 기본이고, 비행시간이 10시간을 넘으면 프리미엄 이코노미까지 허용", "evidence": ["프리미엄 이코노미까지 허용"]}
+{"id": "trip-05", "type": "single", "question": "해외 출장은 언제까지 신청해야 해?", "answer": "출발 2주 전까지 신청하고 본부장 승인도 받아야 한다", "evidence": ["출발 2주 전까지 신청"]}
+{"id": "sec-01", "type": "single", "question": "비밀번호는 몇 자 이상이어야 하고 얼마마다 바꿔?", "answer": "12자 이상, 90일마다 바꾼다", "evidence": ["12자 이상", "90일마다"]}
+{"id": "sec-02", "type": "confusable", "question": "재택근무할 때 카페 와이파이로 일해도 돼?", "answer": "VPN을 켠 상태에서만 업무를 할 수 있다", "evidence": ["VPN을 켠 상태에서만"]}
+{"id": "sec-03", "type": "single", "question": "노트북 잃어버리면 어떻게 해?", "answer": "1시간 안에 보안팀(내선 1234)에 신고한다", "evidence": ["1시간 안에 보안팀"]}
+{"id": "sec-04", "type": "single", "question": "소스 코드를 외부 AI 서비스에 넣어도 돼?", "answer": "회사가 승인하지 않은 외부 AI 서비스에는 넣으면 안 된다", "evidence": ["승인하지 않은 외부 AI 서비스"]}
+{"id": "ben-01", "type": "confusable", "question": "건강검진 받는 날 연차 써야 해?", "answer": "아니다. 공가로 처리되어 연차가 차감되지 않는다", "evidence": ["공가로 처리"]}
+{"id": "ben-02", "type": "single", "question": "복지 포인트는 얼마고 언제까지 써야 해?", "answer": "매년 120만 원, 그해 12월 31일까지 쓰지 않으면 사라진다", "evidence": ["120만 원", "12월 31일까지"]}
+{"id": "ben-03", "type": "single", "question": "결혼하면 휴가랑 축하금 얼마나 나와?", "answer": "경조 휴가 5일과 축하금 100만 원", "evidence": ["축하금 100만 원"]}
+{"id": "multi-01", "type": "multi", "question": "병가를 다 쓰면 어떻게 되고, 그 연차는 언제까지 이월돼?", "answer": "병가를 다 쓰면 연차에서 차감되고, 남은 연차는 다음 해 3월 31일까지 이월된다", "evidence": ["연차에서 차감", "3월 31일까지 이월"]}
+{"id": "multi-02", "type": "multi", "question": "재택근무 조건과 집에서 접속할 때 보안 규칙을 알려줘", "answer": "팀장 승인을 받아 주 2회까지, 수습 기간 제외. 밖에서 접속할 때는 회사 VPN과 회사 지급 노트북만 쓴다", "evidence": ["주 2회까지 재택근무", "반드시 회사 VPN"]}
+{"id": "none-01", "type": "unanswerable", "question": "육아휴직은 최대 몇 년이야?", "answer": "문서에 없다", "evidence": []}
+{"id": "none-02", "type": "unanswerable", "question": "사내 식당 점심 가격은 얼마야?", "answer": "문서에 없다", "evidence": []}
+{"id": "none-03", "type": "unanswerable", "question": "연봉 협상은 몇 월에 해?", "answer": "문서에 없다", "evidence": []}
