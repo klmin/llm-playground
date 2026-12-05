@@ -9,7 +9,8 @@ def test_빈_문서는_청크가_없다():
 
 
 def test_짧은_문서는_한_청크():
-    assert split_text("안녕하세요. 짧은 문서입니다.", size=100) == ["안녕하세요. 짧은 문서입니다."]
+    text = "안녕하세요. 짧은 문서입니다."
+    assert split_text(text, size=100, overlap=10) == [text]
 
 
 def test_모든_청크는_size_이하():

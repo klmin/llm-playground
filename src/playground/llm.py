@@ -61,12 +61,16 @@ def ask(
     }
     if system:
         params["system"] = system
-    if MODEL in _FALLBACK_MODELS:
-        params["betas"] = [_FALLBACK_BETA]
-        params["fallbacks"] = "default"
 
-    response = client().beta.messages.create(**params)
+    response = client().beta.messages.create(**params, **fallback_params())
     return text_of(response)
+
+
+def fallback_params() -> dict[str, Any]:
+    """beta 요청에 붙일 fallback 설정. 지원하지 않는 모델이면 빈 dict."""
+    if MODEL not in _FALLBACK_MODELS:
+        return {}
+    return {"betas": [_FALLBACK_BETA], "fallbacks": "default"}
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:

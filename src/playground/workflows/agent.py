@@ -12,7 +12,7 @@ import argparse
 
 from anthropic import beta_tool
 
-from playground.llm import MODEL, client, text_of
+from playground.llm import MODEL, client, fallback_params, text_of
 from playground.rag.store import search
 
 SYSTEM = """너는 사용자의 문서 저장소를 검색해 답하는 도우미다.
@@ -47,6 +47,7 @@ def run(question: str, max_iterations: int = 6) -> str:
         messages=[{"role": "user", "content": question}],
         # 반복 상한. 없으면 모델이 도구를 계속 부를 때 비용이 끝없이 늘 수 있다
         max_iterations=max_iterations,
+        **fallback_params(),
     )
     last = None
     for message in runner:

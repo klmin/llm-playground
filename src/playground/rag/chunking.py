@@ -19,7 +19,7 @@ class Chunk:
         return f"{self.source}#{self.index}"
 
 
-def split_text(text: str, size: int = 800, overlap: int = 150) -> list[str]:
+def split_text(text: str, size: int = 400, overlap: int = 80) -> list[str]:
     """text를 최대 size 글자짜리 조각으로 나눈다.
 
     이웃한 조각은 overlap 글자 정도 겹친다. 경계에 걸친 문장이 양쪽 조각에 모두 들어가
@@ -50,7 +50,7 @@ def split_text(text: str, size: int = 800, overlap: int = 150) -> list[str]:
     return chunks
 
 
-def chunk_document(text: str, source: str, size: int = 800, overlap: int = 150) -> list[Chunk]:
+def chunk_document(text: str, source: str, size: int = 400, overlap: int = 80) -> list[Chunk]:
     return [Chunk(t, source, i) for i, t in enumerate(split_text(text, size, overlap))]
 
 
