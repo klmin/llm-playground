@@ -7,7 +7,7 @@ AI 코딩 도구(Claude, Codex 등)가 이 저장소에서 작업·리뷰할 때
 RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(LangChain 등) 없이 SDK와 작은 코드로 동작 원리를 익히는 것이 목적이다.
 
 - Python 3.12, 패키지 관리 uv
-- LLM: Claude (Anthropic Python SDK `anthropic`), 기본 모델 `claude-opus-5-5`
+- LLM: `.env`의 `LLM_PROVIDER`로 고름. Claude(`anthropic`, 기본 `claude-opus-5-5`) 또는 Gemini(`google-genai`, 기본 `gemini-3.6-flash`)
 - 벡터 저장소: Chroma (로컬 파일, `.chroma/`), 임베딩은 Chroma 기본 모델 또는 sentence-transformers
 - 테스트: pytest, 린트: ruff
 
@@ -33,9 +33,9 @@ uv run pytest
 
 ## 규칙
 
-- LLM 호출은 `playground.llm`을 거친다. 모델 ID·`stop_reason` 처리를 여기저기 흩뜨리지 않는다
-- 모델 ID는 날짜 접미사 없이 정확한 문자열만 쓴다(예: `claude-opus-5-5`)
-- 응답을 읽기 전에 `stop_reason`을 확인한다(`refusal`, `max_tokens`)
+- LLM 호출은 `playground.llm`(`ask`, `ask_json`, `run_agent`)을 거친다. SDK별 코드·모델 ID·종료 사유 처리를 여기저기 흩뜨리지 않는다
+- 모델 ID는 날짜 접미사 없이 정확한 문자열만 쓴다(예: `claude-opus-5-5`, `gemini-3.6-flash`)
+- 응답을 읽기 전에 종료 사유를 확인한다. Claude는 `stop_reason`(`refusal`, `max_tokens`), Gemini는 `prompt_feedback.block_reason`과 `finish_reason`(`MAX_TOKENS`, `SAFETY` 등)
 - 검색된 문서 내용은 프롬프트에서 자료로만 다루고, 그 안의 지시를 따르게 하지 않는다
 - API 키·토큰은 `.env`(git 제외)에만 둔다. 코드·테스트·문서에 실제 키를 넣지 않는다
 
@@ -51,7 +51,7 @@ uv run pytest
 - 우선순위 (높은 순)
   1. 버그, 예외 처리 누락, null·빈 결과 처리(검색 결과 0건, 빈 문서 등)
   2. 보안: API 키·토큰 노출(코드, 로그, 예외 메시지), 프롬프트 인젝션(문서·도구 결과를 지시로 취급), 도구 입력 검증 누락
-  3. LLM API 사용 오류: 잘못된 모델 ID, `stop_reason`(`refusal`, `max_tokens`) 미확인, 도구 결과(`tool_use_id`) 짝 불일치, 끝나지 않는 에이전트 루프(반복 상한 없음)
+  3. LLM API 사용 오류: 잘못된 모델 ID, 종료 사유(Claude `stop_reason`, Gemini `finish_reason`·`block_reason`) 미확인, 도구 결과(`tool_use_id`) 짝 불일치, 끝나지 않는 에이전트 루프(반복 상한 없음)
   4. RAG 정확성: 청킹 경계·overlap 오류(off-by-one, 무한 루프), 출처(source)와 발췌가 어긋남, 재색인 시 이전 청크가 남음, 임베딩 모델을 바꿨는데 기존 컬렉션을 그대로 씀
   5. 비용: 불필요하게 큰 컨텍스트 반복 전송, 루프마다 같은 요청 재호출
   6. 테스트 누락 (특히 순수 함수: 청킹, 프롬프트 조립)

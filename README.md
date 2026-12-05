@@ -25,7 +25,14 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
    uv sync --group dev
    ```
 
-3. Claude 인증: `ant auth login`으로 브라우저 로그인(키 발급 불필요)하거나, `.env.example`을 `.env`로 복사해 `ANTHROPIC_API_KEY`를 넣는다.
+3. LLM 키: `.env.example`을 `.env`로 복사하고 `LLM_PROVIDER`로 쓸 모델 회사를 고른다.
+
+   | `LLM_PROVIDER` | 키 | 비용 |
+   |---|---|---|
+   | `gemini` | [AI Studio](https://aistudio.google.com/apikey)에서 발급해 `GEMINI_API_KEY`에 | 무료 등급(호출 제한, 입력이 학습에 쓰일 수 있음) |
+   | `claude` (기본) | `ant auth login`으로 로그인하거나 Console에서 발급해 `ANTHROPIC_API_KEY`에 | 선불 크레딧 |
+
+   나머지 코드는 `playground.llm`의 `ask` / `ask_json` / `run_agent`만 부르므로 이 값만 바꾸면 된다.
 
 4. (한국어 문서라면 권장) 다국어 임베딩 모델 사용
 
