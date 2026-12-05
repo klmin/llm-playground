@@ -1,7 +1,7 @@
 # llm-playground
 
 RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 저장소.
-작업·리뷰 규칙은 [AGENTS.md](AGENTS.md)를 본다.
+작업·리뷰 규칙은 [AGENTS.md](AGENTS.md), 진행 상황과 다음 할 일은 [docs/progress.md](docs/progress.md)를 본다.
 
 | 명령 | 하는 일 | 코드 |
 |---|---|---|
