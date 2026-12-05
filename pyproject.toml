@@ -17,6 +17,7 @@ local-embed = ["sentence-transformers>=3"]
 [project.scripts]
 rag-ingest = "playground.rag.ingest:main"
 rag-ask = "playground.rag.ask:main"
+rag-eval = "playground.rag.eval:main"
 wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
 

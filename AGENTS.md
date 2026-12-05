@@ -17,7 +17,8 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 src/playground/llm.py          Claude 호출 래퍼 (모델·fallback·거절 처리를 한 곳에)
 src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트
-data/docs/                     RAG에 넣을 문서(.md, .txt)
+data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
+data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
 tests/                         API 키 없이 도는 단위 테스트
 ```
 
@@ -54,7 +55,8 @@ uv run pytest
   3. LLM API 사용 오류: 잘못된 모델 ID, 종료 사유(Claude `stop_reason`, Gemini `finish_reason`·`block_reason`) 미확인, 도구 결과(`tool_use_id`) 짝 불일치, 끝나지 않는 에이전트 루프(반복 상한 없음)
   4. RAG 정확성: 청킹 경계·overlap 오류(off-by-one, 무한 루프), 출처(source)와 발췌가 어긋남, 재색인 시 이전 청크가 남음, 임베딩 모델을 바꿨는데 기존 컬렉션을 그대로 씀
   5. 비용: 불필요하게 큰 컨텍스트 반복 전송, 루프마다 같은 요청 재호출
-  6. 테스트 누락 (특히 순수 함수: 청킹, 프롬프트 조립)
+  6. 테스트 누락 (특히 순수 함수: 청킹, 프롬프트 조립, 평가 지표)
+  - 평가(`rag/eval.py`): 지표 계산 오류, 채점 결과와 질문 id의 짝 불일치, 실패한 채점이 점수에 섞임, 평가 세트의 근거 문구가 실제 문서와 다름
 - 생략할 것: 네이밍, 포맷팅(ruff가 잡음), 취향 수준의 리팩터링 제안, 이미 동작하는 코드에 대한 대안 제시. 연습용 저장소이므로 운영 수준의 확장성·배포 지적은 하지 않는다
 
 ### 심각도 기준

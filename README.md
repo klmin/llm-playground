@@ -9,6 +9,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
+| `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 
 ## 준비
 
@@ -62,12 +63,30 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 에이전트  질문 → 모델이 search_docs를 몇 번 부를지 스스로 정함 → 답 (반복 상한 6회)
 ```
 
+## 평가
+
+`data/eval/questions.jsonl`의 질문 27개(유형: single, confusable(비슷한 규정이 다른 문서에 있음), multi(여러 문서에 걸침), unanswerable(문서에 없음))로 잰다.
+
+```powershell
+uv run rag-eval --no-judge          # 검색만 (LLM 호출 없음)
+uv run rag-eval                     # 검색 + 답 채점
+```
+
+| 지표 | 뜻 |
+|---|---|
+| 검색 hit@k | 답에 필요한 근거 문구(`evidence`)가 상위 k개 발췌 안에 모두 있는 비율. 청크를 어떻게 잘랐는지와 상관없이 잰다 |
+| MRR | 근거가 몇 번째에 나왔는지(1위면 1, 2위면 0.5 …)의 평균. 높을수록 앞쪽에서 찾음 |
+| 답 점수 | 다른 LLM이 기대 답과 비교해 correct 1 / partial 0.5 / wrong 0으로 채점한 평균 |
+
+결과는 `eval-results/`에 설정(k, 모델, 임베딩)과 함께 JSON으로 남는다. 무엇이든 바꾸고 다시 돌려 숫자로 비교한다.
+
+기준점 (2026-12-05, 청크 400/80, 다국어 임베딩, k=4, 답 `gemini-3.1-flash-lite`, 채점 `gemini-3.8-flash`): hit@4 100%, MRR 0.82, 답 점수 98%. 다만 문서 4개를 쪼갠 청크가 8개뿐이라 k=4면 절반을 가져오는 셈이어서 검색 점수가 후하다. 문서를 늘리거나 k를 줄여야(k=2: hit 92%, MRR 0.79) 차이가 보인다.
+
 ## 다음에 해 볼 실험
 
-- `rag-ask` 와 `wf-agent` 에 여러 주제가 섞인 질문을 던져 답 차이 보기
-- 청크 크기·overlap(`chunking.py`)을 바꿔 가며 같은 질문의 결과 비교
+- 청크 크기·overlap(`chunking.py`)을 바꿔 가며 `rag-eval` 점수 비교 (지금은 청크가 커서 문서당 2개)
 - BM25 키워드 검색을 더해 하이브리드 검색 만들기, 검색 결과를 리랭킹하기
-- 질문 20개와 기대 답으로 평가 세트를 만들어 바꾼 게 실제로 나아졌는지 재기
+- 문서와 질문을 늘려 검색이 실제로 어려워지게 만들기
 - PDF 읽기(`pypdf`) 추가
 
 ## 테스트
