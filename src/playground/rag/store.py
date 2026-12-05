@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from functools import cache
+from pathlib import Path, PurePosixPath
 
 import chromadb
 from chromadb.utils import embedding_functions
@@ -81,8 +82,24 @@ def search(query: str, k: int = 4) -> list[Hit]:
         return []
     result = col.query(query_texts=[query], n_results=min(k, col.count()))
     return [
-        Hit(text=doc, source=str(meta["source"]), distance=dist)
+        Hit(text=doc, source=_display_path(meta), distance=dist)
         for doc, meta, dist in zip(
             result["documents"][0], result["metadatas"][0], result["distances"][0], strict=True
         )
     ]
+
+
+def _display_path(meta: dict) -> str:
+    """색인 폴더까지 붙인 출처. 폴더가 달라도 같은 이름인 문서를 구별하게 한다.
+
+    지금 폴더 아래면 상대 경로(data/docs/a.md), 아니면 전체 경로로 보여 준다.
+    """
+    source = str(meta["source"])
+    folder = str(meta.get("folder") or "")
+    if not folder:
+        return source
+    path = PurePosixPath(folder) / source
+    try:
+        return path.relative_to(Path.cwd().resolve().as_posix()).as_posix()
+    except ValueError:
+        return path.as_posix()

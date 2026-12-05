@@ -110,6 +110,10 @@ def test_폴더가_다르면_같은_이름의_문서도_따로_저장된다(tmp_
     docs = store.collection().get(where={"source": "policy.md"})["documents"]
     assert sorted(docs) == ["a 폴더의 규정", "b 폴더의 규정"]
 
+    # 검색 결과의 출처도 폴더까지 달라서 구별된다
+    sources = {h.source for h in store.search("규정", k=2)}
+    assert sources == {(a / "policy.md").as_posix(), (b / "policy.md").as_posix()}
+
     # 한쪽을 빈 문서로 재색인해도 다른 폴더의 청크는 남는다
     (a / "policy.md").write_text("", encoding="utf-8")
     ingest(a)
