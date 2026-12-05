@@ -47,8 +47,9 @@ def replace_source(source: str, chunks: list[Chunk], folder: str = "") -> None:
     folder: 어느 폴더에서 색인했는지. 폴더에서 사라진 문서를 정리할 때(remove_missing) 쓴다.
     """
     col = collection()
-    old_ids = set(col.get(where={"source": source}, include=[])["ids"])
-    new_ids = [c.id for c in chunks]
+    # 다른 폴더에 상대 경로가 같은 문서가 있어도 섞이지 않게 조회와 ID를 폴더별로 나눈다
+    old_ids = set(col.get(where=_in_folder(folder, source), include=[])["ids"])
+    new_ids = [f"{folder}::{c.id}" for c in chunks]
     if chunks:
         col.upsert(
             ids=new_ids,
@@ -66,8 +67,12 @@ def remove_missing(folder: str, keep: set[str]) -> list[str]:
     metadatas = col.get(where={"folder": folder}, include=["metadatas"])["metadatas"] or []
     gone = sorted({str(m["source"]) for m in metadatas} - keep)
     for source in gone:
-        col.delete(where={"$and": [{"folder": folder}, {"source": source}]})
+        col.delete(where=_in_folder(folder, source))
     return gone
+
+
+def _in_folder(folder: str, source: str) -> dict:
+    return {"$and": [{"folder": folder}, {"source": source}]}
 
 
 def search(query: str, k: int = 4) -> list[Hit]:

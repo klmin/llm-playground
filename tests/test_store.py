@@ -44,7 +44,9 @@ def temp_store(tmp_path, monkeypatch):
 
 
 def ids(source: str) -> list[str]:
-    return sorted(store.collection().get(where={"source": source}, include=[])["ids"])
+    """source의 청크 번호들 (ID 앞의 폴더 부분은 빼고)."""
+    got = store.collection().get(where={"source": source}, include=[])["ids"]
+    return sorted(i.split("::", 1)[1] for i in got)
 
 
 def chunks(source: str, n: int) -> list[Chunk]:
@@ -95,3 +97,20 @@ def test_다른_폴더의_문서는_건드리지_않는다(tmp_path):
     ingest(b)
     assert ids("x.md")
     assert ids("y.md")
+
+
+def test_폴더가_다르면_같은_이름의_문서도_따로_저장된다(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "policy.md").write_text("a 폴더의 규정", encoding="utf-8")
+    (b / "policy.md").write_text("b 폴더의 규정", encoding="utf-8")
+    ingest(a)
+    ingest(b)
+    docs = store.collection().get(where={"source": "policy.md"})["documents"]
+    assert sorted(docs) == ["a 폴더의 규정", "b 폴더의 규정"]
+
+    # 한쪽을 빈 문서로 재색인해도 다른 폴더의 청크는 남는다
+    (a / "policy.md").write_text("", encoding="utf-8")
+    ingest(a)
+    assert store.collection().get(where={"source": "policy.md"})["documents"] == ["b 폴더의 규정"]
