@@ -39,17 +39,35 @@ def collection():
     return db.get_or_create_collection(COLLECTION, embedding_function=_embedding_function())
 
 
-def replace_source(source: str, chunks: list[Chunk]) -> None:
-    """한 문서의 청크를 통째로 바꾼다. 문서가 짧아졌을 때 예전 청크가 남지 않게 먼저 지운다."""
+def replace_source(source: str, chunks: list[Chunk], folder: str = "") -> None:
+    """한 문서의 청크를 통째로 바꾼다.
+
+    새 청크를 먼저 저장(upsert)하고, 성공한 뒤에만 더는 없는 예전 청크를 지운다.
+    임베딩·저장이 중간에 실패해도 기존 색인은 그대로 남는다.
+    folder: 어느 폴더에서 색인했는지. 폴더에서 사라진 문서를 정리할 때(remove_missing) 쓴다.
+    """
     col = collection()
-    col.delete(where={"source": source})
-    if not chunks:
-        return
-    col.add(
-        ids=[c.id for c in chunks],
-        documents=[c.text for c in chunks],
-        metadatas=[{"source": c.source, "index": c.index} for c in chunks],
-    )
+    old_ids = set(col.get(where={"source": source}, include=[])["ids"])
+    new_ids = [c.id for c in chunks]
+    if chunks:
+        col.upsert(
+            ids=new_ids,
+            documents=[c.text for c in chunks],
+            metadatas=[{"source": c.source, "index": c.index, "folder": folder} for c in chunks],
+        )
+    stale = old_ids - set(new_ids)
+    if stale:
+        col.delete(ids=sorted(stale))
+
+
+def remove_missing(folder: str, keep: set[str]) -> list[str]:
+    """folder에서 색인했지만 지금은 keep에 없는(삭제·이름 변경된) 문서의 청크를 지운다."""
+    col = collection()
+    metadatas = col.get(where={"folder": folder}, include=["metadatas"])["metadatas"] or []
+    gone = sorted({str(m["source"]) for m in metadatas} - keep)
+    for source in gone:
+        col.delete(where={"$and": [{"folder": folder}, {"source": source}]})
+    return gone
 
 
 def search(query: str, k: int = 4) -> list[Hit]:

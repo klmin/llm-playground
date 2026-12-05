@@ -33,6 +33,14 @@ def answer(question: str, k: int = 4) -> tuple[str, list[Hit]]:
     return ask(build_prompt(question, hits), system=SYSTEM), hits
 
 
+def format_sources(hits: list[Hit]) -> str:
+    """답 속 인용 번호 [n]이 어느 문서인지 보여 주는 목록. 번호는 build_prompt와 같다."""
+    if not hits:
+        return ""
+    lines = [f"[{i}] {h.source} (거리 {h.distance:.3f})" for i, h in enumerate(hits, start=1)]
+    return "--- 참고한 발췌 ---\n" + "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("question")
@@ -42,9 +50,7 @@ def main() -> None:
     text, hits = answer(args.question, args.k)
     print(text)
     if hits:
-        print("\n--- 참고한 발췌 ---")
-        for i, h in enumerate(hits, start=1):
-            print(f"[{i}] {h.source} (거리 {h.distance:.3f})")
+        print("\n" + format_sources(hits))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 
 from playground.llm import ask, ask_json
-from playground.rag.ask import answer
+from playground.rag.ask import answer, format_sources
 
 ROUTE_SCHEMA = {
     "type": "object",
@@ -56,7 +56,10 @@ def run(text: str) -> tuple[dict[str, str], str]:
     decision = route(text)
     match decision["category"]:
         case "question":
-            result, _ = answer(text)
+            # 답 속 인용 번호 [n]과 출처의 짝이 끊기지 않게 출처 목록을 붙인다
+            result, hits = answer(text)
+            if hits:
+                result = f"{result}\n\n{format_sources(hits)}"
         case "summary":
             result = ask(SUMMARY_PROMPT.format(text=text))
         case "todo":

@@ -10,20 +10,26 @@ import argparse
 from pathlib import Path
 
 from playground.rag.chunking import chunk_document
-from playground.rag.store import replace_source
+from playground.rag.store import remove_missing, replace_source
 
 EXTENSIONS = {".md", ".txt"}
 
 
 def ingest(folder: Path) -> int:
     files = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix in EXTENSIONS)
+    root = folder.resolve().as_posix()
     total = 0
+    sources: set[str] = set()
     for path in files:
         source = path.relative_to(folder).as_posix()
         chunks = chunk_document(path.read_text(encoding="utf-8"), source)
-        replace_source(source, chunks)
+        replace_source(source, chunks, folder=root)
+        sources.add(source)
         print(f"  {source}: 청크 {len(chunks)}개")
         total += len(chunks)
+    # 지난번 색인 뒤에 지우거나 이름을 바꾼 문서가 검색에 남지 않게 정리한다
+    for source in remove_missing(root, sources):
+        print(f"  {source}: 폴더에 없어 색인에서 지움")
     return total
 
 
