@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from html import escape
@@ -26,7 +27,7 @@ from typing import Any
 
 from playground import llm
 from playground.rag.ask import answer
-from playground.rag.store import search
+from playground.rag.store import Hit, search
 
 DEFAULT_QUESTIONS = Path("data/eval/questions.jsonl")
 RESULTS_DIR = Path("eval-results")
@@ -57,30 +58,68 @@ class Result:
 
 def load_items(path: Path) -> list[Item]:
     items = []
+    seen: set[str] = set()
     for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
         try:
-            items.append(Item(**json.loads(line)))
+            item = Item(**json.loads(line))
         except (json.JSONDecodeError, TypeError) as e:
             raise ValueError(f"{path}:{n} 형식이 잘못됐습니다: {e}") from e
+        # 채점 결과를 id로 짝짓기 때문에 id가 겹치면 점수가 조용히 섞인다
+        if item.id in seen:
+            raise ValueError(f"{path}:{n} id가 겹칩니다: {item.id}")
+        seen.add(item.id)
+        items.append(item)
     return items
 
 
-def evidence_rank(evidence: list[str], texts: list[str]) -> int | None:
+def evidence_rank(evidence: list[str], hits: Sequence[Hit]) -> int | None:
     """검색 결과 앞에서부터 몇 번째까지 봐야 근거 문구가 모두 나오는지 (1부터).
 
-    청크를 어떻게 잘랐는지와 상관없이 "필요한 내용이 검색됐는가"를 잰다.
-    근거가 여러 개면(여러 문서에 걸친 질문) 모두 나와야 한다. 근거가 없으면 None.
+    "필요한 내용이 검색됐는가"를 잰다. 근거가 여러 개면(여러 문서에 걸친 질문) 모두 나와야
+    한다. 근거가 없으면 None. 근거 문구가 청크 경계에서 잘려도, 이웃한 두 청크가 모두
+    검색됐으면 이어 붙여서 찾는다. 그래야 청크 크기를 바꾼 실험끼리 공정하게 비교된다.
     """
     if not evidence:
         return None
-    remaining = set(evidence)
-    for rank, text in enumerate(texts, start=1):
-        remaining = {e for e in remaining if e not in text}
-        if not remaining:
+    wanted = [_squash(e) for e in evidence]
+    for rank in range(1, len(hits) + 1):
+        text = _joined(hits[:rank])
+        if all(e in text for e in wanted):
             return rank
     return None
+
+
+def _joined(hits: Sequence[Hit]) -> str:
+    """같은 문서의 청크를 순서대로 놓고, 번호가 이어지는 청크는 겹친 부분을 빼고 붙인다."""
+    by_source: dict[str, list[Hit]] = defaultdict(list)
+    for h in hits:
+        by_source[h.source].append(h)
+    parts = []
+    for group in by_source.values():
+        group.sort(key=lambda h: h.index)
+        text, prev = "", None
+        for h in group:
+            piece = _squash(h.text)
+            adjacent = prev is not None and h.index >= 0 and h.index == prev + 1
+            text = _merge(text, piece) if adjacent else f"{text}\x00{piece}"
+            prev = h.index
+        parts.append(text)
+    return "\x00".join(parts)
+
+
+def _merge(left: str, right: str) -> str:
+    """left 끝과 right 앞이 겹치면(청크 overlap) 겹친 만큼 빼고 붙인다."""
+    for size in range(min(len(left), len(right)), 0, -1):
+        if left.endswith(right[:size]):
+            return left + right[size:]
+    return left + right
+
+
+def _squash(text: str) -> str:
+    # 청크를 자를 때 경계의 공백이 사라지므로 공백을 모두 빼고 비교한다
+    return "".join(text.split())
 
 
 # 채점은 여러 답을 한 번에 보낸다. 호출 수가 질문 수만큼에서 몇 번으로 준다
@@ -167,7 +206,7 @@ def evaluate(
             id=item.id,
             type=item.type,
             question=item.question,
-            evidence_rank=evidence_rank(item.evidence, [h.text for h in hits]),
+            evidence_rank=evidence_rank(item.evidence, hits),
             answer=model_answer,
             reason=reason,
         )
@@ -237,10 +276,19 @@ def print_summary(summary: dict[str, Any], k: int) -> None:
 
 def save(results: list[Result], summary: dict[str, Any], config: dict[str, Any]) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
-    path = RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}.json"
     data = {"config": config, "summary": summary, "results": [asdict(r) for r in results]}
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+    body = json.dumps(data, ensure_ascii=False, indent=2)
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S-%f}"
+    # 같은 시각에 저장해도 덮어쓰지 않는다 ("x": 파일이 이미 있으면 실패)
+    for n in range(100):
+        path = RESULTS_DIR / (f"{stamp}.json" if n == 0 else f"{stamp}-{n}.json")
+        try:
+            with path.open("x", encoding="utf-8") as f:
+                f.write(body)
+            return path
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"결과 파일 이름을 정하지 못했습니다: {stamp}")
 
 
 def _mean(values: list[float]) -> float | None:

@@ -23,6 +23,7 @@ class Hit:
     text: str
     source: str
     distance: float  # 작을수록 질문과 가깝다
+    index: int = -1  # 문서 안에서 몇 번째 청크인지 (이웃 청크를 이어 붙일 때 쓴다)
 
 
 def _embedding_function():
@@ -82,7 +83,12 @@ def search(query: str, k: int = 4) -> list[Hit]:
         return []
     result = col.query(query_texts=[query], n_results=min(k, col.count()))
     return [
-        Hit(text=doc, source=_display_path(meta), distance=dist)
+        Hit(
+            text=doc,
+            source=_display_path(meta),
+            distance=dist,
+            index=int(meta.get("index", -1)),
+        )
         for doc, meta, dist in zip(
             result["documents"][0], result["metadatas"][0], result["distances"][0], strict=True
         )
