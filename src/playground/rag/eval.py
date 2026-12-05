@@ -85,36 +85,36 @@ def evidence_rank(evidence: list[str], hits: Sequence[Hit]) -> int | None:
         return None
     wanted = [_squash(e) for e in evidence]
     for rank in range(1, len(hits) + 1):
-        text = _joined(hits[:rank])
-        if all(e in text for e in wanted):
+        if all(_found(e, hits[:rank]) for e in wanted):
             return rank
     return None
 
 
-def _joined(hits: Sequence[Hit]) -> str:
-    """같은 문서의 청크를 순서대로 놓고, 번호가 이어지는 청크는 겹친 부분을 빼고 붙인다."""
-    by_source: dict[str, list[Hit]] = defaultdict(list)
-    for h in hits:
-        by_source[h.source].append(h)
-    parts = []
-    for group in by_source.values():
-        group.sort(key=lambda h: h.index)
-        text, prev = "", None
-        for h in group:
-            piece = _squash(h.text)
-            adjacent = prev is not None and h.index >= 0 and h.index == prev + 1
-            text = _merge(text, piece) if adjacent else f"{text}\x00{piece}"
-            prev = h.index
-        parts.append(text)
-    return "\x00".join(parts)
+def _found(evidence: str, hits: Sequence[Hit]) -> bool:
+    """근거가 한 청크 안에 있거나, 같은 문서의 이웃한 두 청크 경계에 걸쳐 있으면 True."""
+    texts = {(h.source, h.index): _squash(h.text) for h in hits}
+    if any(evidence in t for t in texts.values()):
+        return True
+    return any(
+        _spans(evidence, left, texts[(source, index + 1)])
+        for (source, index), left in texts.items()
+        if index >= 0 and (source, index + 1) in texts
+    )
 
 
-def _merge(left: str, right: str) -> str:
-    """left 끝과 right 앞이 겹치면(청크 overlap) 겹친 만큼 빼고 붙인다."""
-    for size in range(min(len(left), len(right)), 0, -1):
-        if left.endswith(right[:size]):
-            return left + right[size:]
-    return left + right
+def _spans(evidence: str, left: str, right: str) -> bool:
+    """근거 앞부분이 left의 끝이고 뒷부분이 right의 시작인지.
+
+    청크 사이에 overlap이 있으면 두 부분이 겹칠 수 있다(겹친 부분은 양쪽에 다 있다).
+    원문을 이어 붙여 추정하지 않고 근거 문구 기준으로 확인하므로 글자를 잘못 지우지 않는다.
+    """
+    for cut in range(1, len(evidence)):
+        if not left.endswith(evidence[:cut]):
+            continue
+        # 뒷부분은 cut 이전(overlap만큼 겹친 곳)부터 시작할 수 있다
+        if any(right.startswith(evidence[start:]) for start in range(cut, -1, -1)):
+            return True
+    return False
 
 
 def _squash(text: str) -> str:

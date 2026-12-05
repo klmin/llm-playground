@@ -50,6 +50,23 @@ def test_청크_경계에서_잘린_근거도_이웃_청크가_다_있으면_찾
     assert evidence_rank([evidence], hits) is not None
 
 
+@pytest.mark.parametrize(("size", "overlap"), [(20, 0), (72, 0), (73, 0), (100, 10), (60, 30)])
+def test_청크_크기와_overlap이_달라도_근거를_다_찾는다(size, overlap):
+    # 청크를 모두 가져오면 크기·overlap과 상관없이 모든 근거가 찾아져야 한다
+    # (overlap 0에서 경계 글자가 우연히 같아도 놓치지 않는지 포함)
+    hits = []
+    for path in sorted(Path("data/docs").glob("*.md")):
+        chunks = chunk_document(path.read_text(encoding="utf-8"), path.name, size, overlap)
+        hits += [store.Hit(c.text, c.source, 0.1, c.index) for c in chunks]
+    missed = [
+        (i.id, e)
+        for i in load_items(DEFAULT_QUESTIONS)
+        for e in i.evidence
+        if evidence_rank([e], hits) is None
+    ]
+    assert missed == []
+
+
 def test_이웃하지_않은_청크는_이어_붙이지_않는다():
     first = store.Hit("앞부분 승인하지", "a.md", 0.1, 0)
     far = store.Hit("않은 외부", "a.md", 0.1, 5)
