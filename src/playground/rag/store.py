@@ -93,6 +93,11 @@ def _in_folder(folder: str, source: str) -> dict:
     return {"$and": [{"folder": folder}, {"source": source}]}
 
 
+def indexed_count() -> int:
+    """색인된 청크 수. 0이면 아직 rag-ingest를 하지 않은 것."""
+    return collection().count()
+
+
 def chunk_settings() -> list[dict]:
     """색인에 섞여 있는 청크 설정들 (size, overlap). 설정 없이 색인한 청크는 빈 dict."""
     metadatas = collection().get(include=["metadatas"])["metadatas"] or []
