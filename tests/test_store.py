@@ -73,6 +73,48 @@ def test_저장이_실패해도_기존_색인은_남는다():
     assert ids("a.md") == ["a.md#0", "a.md#1"]
 
 
+def store_texts(*texts: str) -> None:
+    store.replace_source("a.md", [Chunk(t, "a.md", i) for i, t in enumerate(texts)])
+
+
+def test_키워드_검색은_단어가_겹치는_청크만_돌려준다():
+    store_texts("연차는 15일", "병가는 10일", "보안 교육은 매년")
+    hits = store.search("보안 교육 언제?", k=4, mode="keyword")
+    assert [h.text for h in hits] == ["보안 교육은 매년"]
+    assert hits[0].distance is None and hits[0].score > 0
+    assert hits[0].index == 2 and hits[0].source == "a.md"
+
+
+def test_하이브리드는_벡터와_키워드_결과를_합쳐_k개를_돌려준다():
+    store_texts("연차는 15일", "병가는 10일", "보안 교육은 매년", "출장비 정산")
+    hits = store.search("보안 교육", k=2, mode="hybrid")
+    assert len(hits) == 2
+    assert len({h.id for h in hits}) == 2  # 같은 청크가 두 번 나오지 않는다
+    assert "보안 교육은 매년" in [h.text for h in hits]
+    assert all(h.score is not None for h in hits)
+    assert hits[0].score >= hits[1].score
+
+
+def test_k가_청크_수보다_커도_있는_만큼만_돌려준다():
+    store_texts("연차는 15일", "병가는 10일")
+    for mode in store.SEARCH_MODES:
+        assert len(store.search("연차", k=10, mode=mode)) <= 2
+
+
+def test_빈_색인과_잘못된_검색_방식():
+    assert store.search("연차", mode="hybrid") == []
+    with pytest.raises(ValueError, match="검색 방식"):
+        store.search("연차", mode="bm25")
+
+
+def test_색인할_때_청크_설정을_남긴다(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text("연차 규정 " * 30, encoding="utf-8")
+    ingest(docs, size=50, overlap=10)
+    assert store.chunk_settings() == [{"size": 50, "overlap": 10}]
+
+
 def test_폴더에서_지운_문서는_재색인_때_사라진다(tmp_path):
     docs = tmp_path / "docs"
     docs.mkdir()

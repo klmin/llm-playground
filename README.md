@@ -58,7 +58,7 @@ uv run wf-agent "연차랑 병가 규정을 비교해줘"
 
 ```
 RAG       문서 → 청킹 → 임베딩 → Chroma 저장
-          질문 → 임베딩 → 가까운 청크 k개 → 프롬프트에 넣어 답
+          질문 → 벡터 검색 + 키워드 검색(BM25) → RRF로 합친 상위 k개 → 프롬프트에 넣어 답
 체인      요청 → [분류: low effort, JSON 출력] → question / summary / todo 갈래로
 에이전트  질문 → 모델이 search_docs를 몇 번 부를지 스스로 정함 → 답 (반복 상한 6회)
 ```
@@ -70,7 +70,15 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 ```powershell
 uv run rag-eval --no-judge          # 검색만 (LLM 호출 없음)
 uv run rag-eval                     # 검색 + 답 채점
+uv run rag-eval --no-judge --search vector   # 검색 방식 비교 (vector | keyword | hybrid, 기본 hybrid)
+uv run rag-ingest --size 200 --overlap 40    # 청크 크기를 바꿔 다시 색인
 ```
+
+| 검색 방식 | 찾는 법 | 코드 |
+|---|---|---|
+| `vector` | 질문과 뜻이 가까운 청크 (임베딩 거리) | `rag/store.py` |
+| `keyword` | 질문과 겹치는 단어가 많은 청크 (BM25, 한글은 두 글자씩 쪼개 비교) | `rag/keyword.py` |
+| `hybrid` | 두 검색에서 각각 20개 후보를 가져와 순위로 합침 (RRF) | `rag/keyword.py` |
 
 | 지표 | 뜻 |
 |---|---|
