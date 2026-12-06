@@ -5,6 +5,7 @@
     uv run rag-eval                 # 검색 + 답 채점 (LLM 호출: 질문마다 답 1번 + 채점 10개당 1번)
     uv run rag-eval --no-judge      # 검색만 채점 (LLM 호출 없음, 공짜)
     uv run rag-eval -k 2            # 가져올 발췌 개수 바꿔 보기
+    uv run rag-eval --search vector # 검색 방식 바꿔 보기 (vector | keyword | hybrid)
     uv run rag-eval --limit 10      # 앞의 10개만 (무료 등급 하루 한도가 빠듯할 때)
 
 채점은 답한 모델과 다른 모델로 하는 게 좋다(자기 답에 후해지기 쉽다): .env의 JUDGE_MODEL.
@@ -27,7 +28,7 @@ from typing import Any
 
 from playground import llm
 from playground.rag.ask import answer
-from playground.rag.store import Hit, search
+from playground.rag.store import DEFAULT_MODE, SEARCH_MODES, Hit, chunk_settings, search
 
 DEFAULT_QUESTIONS = Path("data/eval/questions.jsonl")
 RESULTS_DIR = Path("eval-results")
@@ -182,7 +183,11 @@ def judge_batch(pairs: list[tuple[Item, str]], model: str | None) -> dict[str, d
 
 
 def evaluate(
-    items: list[Item], k: int, with_judge: bool, judge_model: str | None = None
+    items: list[Item],
+    k: int,
+    with_judge: bool,
+    judge_model: str | None = None,
+    mode: str = DEFAULT_MODE,
 ) -> list[Result]:
     """질문마다 검색(과 답)을 하고, 답은 마지막에 묶어서 채점한다.
 
@@ -194,14 +199,14 @@ def evaluate(
         reason: str | None = None
         if with_judge:
             try:
-                model_answer, hits = answer(item.question, k)
+                model_answer, hits = answer(item.question, k, mode)
             except llm.RateLimitError as e:
                 print(f"\n호출 한도에 걸려 {n - 1}개까지만 평가합니다: {e}")
                 break
             except llm.LLMError as e:
-                hits, reason = search(item.question, k), f"답 생성 실패: {e}"
+                hits, reason = search(item.question, k, mode), f"답 생성 실패: {e}"
         else:
-            hits = search(item.question, k)
+            hits = search(item.question, k, mode)
         result = Result(
             id=item.id,
             type=item.type,
@@ -312,6 +317,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument("-k", type=int, default=4, help="가져올 발췌 개수")
+    parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
     parser.add_argument("--no-judge", action="store_true", help="검색만 채점 (LLM 호출 없음)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수만 (호출 한도가 빠듯할 때)")
     parser.add_argument(
@@ -324,14 +330,17 @@ def main() -> None:
     items = load_items(args.questions)[: args.limit]
     with_judge = not args.no_judge
     judge_model = args.judge_model or llm.MODEL
-    print(f"질문 {len(items)}개, k={args.k}", end="")
+    chunking = chunk_settings()
+    print(f"질문 {len(items)}개, k={args.k}, 검색 {args.search}, 청크 {chunking}", end="")
     print(f", 답 {llm.MODEL} / 채점 {judge_model}" if with_judge else ", 검색만")
-    results = evaluate(items, args.k, with_judge, judge_model)
+    results = evaluate(items, args.k, with_judge, judge_model, args.search)
     summary = summarize(items, results)
     print_summary(summary, args.k)
 
     config = {
         "k": args.k,
+        "search": args.search,
+        "chunking": chunking,
         "questions": str(args.questions),
         "evaluated": len(results),
         "judge": with_judge,

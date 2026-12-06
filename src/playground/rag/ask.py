@@ -9,7 +9,9 @@ import argparse
 from html import escape
 
 from playground.llm import ask
-from playground.rag.store import Hit, search
+from playground.rag.store import DEFAULT_MODE, SEARCH_MODES, Hit, indexed_count, search
+
+NOT_FOUND = "문서에서 찾지 못했습니다. (질문과 관련된 발췌가 검색되지 않았습니다)"
 
 SYSTEM = """너는 주어진 문서 발췌만 근거로 답하는 도우미다.
 - 발췌에 없는 내용은 추측하지 말고 "문서에서 찾지 못했습니다"라고 답한다.
@@ -26,10 +28,13 @@ def build_prompt(question: str, hits: list[Hit]) -> str:
     return f"<documents>\n{docs}\n</documents>\n\n질문: {question}"
 
 
-def answer(question: str, k: int = 4) -> tuple[str, list[Hit]]:
-    hits = search(question, k)
+def answer(question: str, k: int = 4, mode: str = DEFAULT_MODE) -> tuple[str, list[Hit]]:
+    hits = search(question, k, mode)
     if not hits:
-        return "저장된 문서가 없습니다. 먼저 `uv run rag-ingest`를 실행하세요.", []
+        # 키워드 검색은 색인이 있어도 겹치는 단어가 없으면 결과가 비므로 빈 색인과 구분한다
+        if indexed_count() == 0:
+            return "저장된 문서가 없습니다. 먼저 `uv run rag-ingest`를 실행하세요.", []
+        return NOT_FOUND, []
     return ask(build_prompt(question, hits), system=SYSTEM), hits
 
 
@@ -37,17 +42,24 @@ def format_sources(hits: list[Hit]) -> str:
     """답 속 인용 번호 [n]이 어느 문서인지 보여 주는 목록. 번호는 build_prompt와 같다."""
     if not hits:
         return ""
-    lines = [f"[{i}] {h.source} (거리 {h.distance:.3f})" for i, h in enumerate(hits, start=1)]
+    lines = [f"[{i}] {h.source} ({_closeness(h)})" for i, h in enumerate(hits, start=1)]
     return "--- 참고한 발췌 ---\n" + "\n".join(lines)
+
+
+def _closeness(h: Hit) -> str:
+    if h.distance is not None:
+        return f"거리 {h.distance:.3f}"
+    return "키워드로 찾음"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("question")
     parser.add_argument("-k", type=int, default=4, help="가져올 발췌 개수")
+    parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
     args = parser.parse_args()
 
-    text, hits = answer(args.question, args.k)
+    text, hits = answer(args.question, args.k, args.search)
     print(text)
     if hits:
         print("\n" + format_sources(hits))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path, PurePosixPath
 
@@ -12,18 +12,28 @@ from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
 from playground.rag.chunking import Chunk
+from playground.rag.keyword import BM25, rrf
 
 load_dotenv()
 
 COLLECTION = "docs"
 
 
+# 검색 방식: 벡터(뜻), 키워드(BM25, 단어), 둘을 RRF로 합친 하이브리드
+SEARCH_MODES = ("vector", "keyword", "hybrid")
+DEFAULT_MODE = "hybrid"
+# 하이브리드에서 벡터·키워드 각각 이만큼 후보를 가져와 합친 뒤 k개를 고른다
+CANDIDATES = 20
+
+
 @dataclass(frozen=True)
 class Hit:
     text: str
     source: str
-    distance: float  # 작을수록 질문과 가깝다
+    distance: float | None  # 벡터 거리. 작을수록 질문과 가깝다. 키워드로만 찾았으면 None
     index: int = -1  # 문서 안에서 몇 번째 청크인지 (이웃 청크를 이어 붙일 때 쓴다)
+    id: str = ""  # 저장소의 청크 ID (검색 결과를 합칠 때 같은 청크를 알아본다)
+    score: float | None = None  # 키워드면 BM25 점수, 하이브리드면 RRF 점수. 클수록 가깝다
 
 
 def _embedding_function():
@@ -41,12 +51,15 @@ def collection():
     return db.get_or_create_collection(COLLECTION, embedding_function=_embedding_function())
 
 
-def replace_source(source: str, chunks: list[Chunk], folder: str = "") -> None:
+def replace_source(
+    source: str, chunks: list[Chunk], folder: str = "", extra: dict | None = None
+) -> None:
     """한 문서의 청크를 통째로 바꾼다.
 
     새 청크를 먼저 저장(upsert)하고, 성공한 뒤에만 더는 없는 예전 청크를 지운다.
     임베딩·저장이 중간에 실패해도 기존 색인은 그대로 남는다.
     folder: 어느 폴더에서 색인했는지. 폴더에서 사라진 문서를 정리할 때(remove_missing) 쓴다.
+    extra: 청크마다 같이 남길 값 (예: 청크 크기. 평가 결과에 어떤 설정이었는지 남길 때 쓴다)
     """
     col = collection()
     # 다른 폴더에 상대 경로가 같은 문서가 있어도 섞이지 않게 조회와 ID를 폴더별로 나눈다
@@ -56,7 +69,10 @@ def replace_source(source: str, chunks: list[Chunk], folder: str = "") -> None:
         col.upsert(
             ids=new_ids,
             documents=[c.text for c in chunks],
-            metadatas=[{"source": c.source, "index": c.index, "folder": folder} for c in chunks],
+            metadatas=[
+                {**(extra or {}), "source": c.source, "index": c.index, "folder": folder}
+                for c in chunks
+            ],
         )
     stale = old_ids - set(new_ids)
     if stale:
@@ -77,22 +93,79 @@ def _in_folder(folder: str, source: str) -> dict:
     return {"$and": [{"folder": folder}, {"source": source}]}
 
 
-def search(query: str, k: int = 4) -> list[Hit]:
-    col = collection()
-    if col.count() == 0:
-        return []
-    result = col.query(query_texts=[query], n_results=min(k, col.count()))
+def indexed_count() -> int:
+    """색인된 청크 수. 0이면 아직 rag-ingest를 하지 않은 것."""
+    return collection().count()
+
+
+def chunk_settings() -> list[dict]:
+    """색인에 섞여 있는 청크 설정들 (size, overlap). 설정 없이 색인한 청크는 빈 dict."""
+    metadatas = collection().get(include=["metadatas"])["metadatas"] or []
+    found = {(m.get("size"), m.get("overlap")) for m in metadatas}
     return [
-        Hit(
-            text=doc,
-            source=_display_path(meta),
-            distance=dist,
-            index=int(meta.get("index", -1)),
-        )
-        for doc, meta, dist in zip(
-            result["documents"][0], result["metadatas"][0], result["distances"][0], strict=True
+        {k: v for k, v in (("size", size), ("overlap", overlap)) if v is not None}
+        for size, overlap in sorted(found, key=str)
+    ]
+
+
+def search(query: str, k: int = 4, mode: str = DEFAULT_MODE) -> list[Hit]:
+    """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES)."""
+    if mode not in SEARCH_MODES:
+        raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
+    col = collection()
+    count = col.count()
+    if count == 0 or k <= 0:
+        return []
+    if mode == "vector":
+        return _vector_search(col, query, min(k, count))
+    if mode == "keyword":
+        return _keyword_search(col, query, k)
+
+    n = min(max(k, CANDIDATES), count)
+    vector = _vector_search(col, query, n)
+    keyword = _keyword_search(col, query, n)
+    # 같은 청크면 벡터 쪽 Hit를 쓴다 (거리를 보여 줄 수 있게)
+    by_id = {h.id: h for h in keyword} | {h.id: h for h in vector}
+    fused = rrf([[h.id for h in vector], [h.id for h in keyword]])
+    return [replace(by_id[i], score=score) for i, score in fused[:k]]
+
+
+def _vector_search(col, query: str, n: int) -> list[Hit]:
+    result = col.query(query_texts=[query], n_results=n)
+    return [
+        _hit(id_, doc, meta, distance=dist)
+        for id_, doc, meta, dist in zip(
+            result["ids"][0],
+            result["documents"][0],
+            result["metadatas"][0],
+            result["distances"][0],
+            strict=True,
         )
     ]
+
+
+def _keyword_search(col, query: str, n: int) -> list[Hit]:
+    # 검색할 때마다 전체 청크로 BM25를 만든다. 연습용 문서 수에서는 충분히 빠르다
+    data = col.get(include=["documents", "metadatas"])
+    docs = data["documents"] or []
+    bm25 = BM25(docs)
+    return [
+        _hit(data["ids"][i], docs[i], data["metadatas"][i], score=score)
+        for i, score in bm25.top(query, n)
+    ]
+
+
+def _hit(
+    id_: str, doc: str, meta: dict, distance: float | None = None, score: float | None = None
+) -> Hit:
+    return Hit(
+        text=doc,
+        source=_display_path(meta),
+        distance=distance,
+        index=int(meta.get("index", -1)),
+        id=id_,
+        score=score,
+    )
 
 
 def _display_path(meta: dict) -> str:
