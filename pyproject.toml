@@ -8,6 +8,7 @@ dependencies = [
     "chromadb>=1.0",
     "google-genai>=1.0",
     "langfuse>=5",
+    "langgraph>=1",
     "python-dotenv>=1.0",
 ]
 
@@ -21,6 +22,7 @@ rag-ask = "playground.rag.ask:main"
 rag-eval = "playground.rag.eval:main"
 wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
+wf-graph = "playground.workflows.graph_agent:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]

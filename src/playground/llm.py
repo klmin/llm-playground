@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from dotenv import load_dotenv
@@ -86,7 +86,7 @@ def run_agent(
     tools는 타입 힌트와 docstring(Args:)이 있는 평범한 함수. 설명과 인자 형식은 거기서 만든다.
     max_iterations: 도구 호출 반복 상한. 없으면 모델이 도구를 계속 부를 때 비용이 끝없이 는다.
     """
-    tools = [_traced_tool(f) for f in tools]
+    tools = [tracing.traced_tool(f) for f in tools]
     with tracing.observe(
         "llm.agent",
         as_type="agent",
@@ -103,20 +103,95 @@ def run_agent(
         return text
 
 
-def _traced_tool(func: Callable[..., str]) -> Callable[..., str]:
-    """도구 호출마다 인자, 결과, 지연 시간을 남긴다.
+# ---------------------------------------------------------------- 한 턴씩 (그래프용)
+# run_agent는 SDK가 도구 루프를 대신 돈다. LangGraph처럼 흐름을 코드(그래프)가 쥐려면
+# 모델을 한 번만 부르고 "답 또는 도구 호출"을 돌려받아야 한다. 그 한 턴이 chat이다.
+# 대화 기록(messages)은 회사마다 형식이 달라 그대로 쌓고, 호출하는 쪽은 안을 들여다보지 않는다.
+# 모델이 보낸 메시지(thinking 서명 포함)는 다음 요청에 손대지 않고 돌려줘야 하므로 통째로 둔다.
 
-    SDK는 함수 이름, 타입 힌트, docstring으로 도구 설명을 만들므로 wraps로 그대로 옮긴다.
+
+@dataclass(frozen=True)
+class Tool:
+    """모델에 알려 줄 도구 설명. input_schema는 JSON Schema."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+    @classmethod
+    def from_function(cls, func: Callable[..., Any]) -> Tool:
+        """타입 힌트와 docstring(Args:)으로 설명을 만든다 (run_agent와 같은 방식)."""
+        from anthropic import beta_tool
+
+        spec = beta_tool(func)
+        return cls(spec.name, spec.description, spec.input_schema)
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str  # 결과를 돌려줄 때 짝을 맞추는 ID
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Turn:
+    """모델 한 번의 응답. tool_calls가 비어 있으면 text가 최종 답이다."""
+
+    text: str
+    tool_calls: list[ToolCall]
+    message: dict[str, Any]  # messages에 그대로 붙일 모델 메시지
+
+
+def user_message(text: str) -> dict[str, Any]:
+    if PROVIDER == "gemini":
+        return {"role": "user", "parts": [{"text": text}]}
+    return {"role": "user", "content": text}
+
+
+def tool_results_message(results: list[tuple[ToolCall, str, bool]]) -> dict[str, Any]:
+    """도구 실행 결과들을 한 메시지로. results: (호출, 결과 텍스트, 실패 여부).
+
+    모델이 한 턴에 부른 도구마다 결과가 하나씩 있어야 한다 (ID로 짝을 맞춘다).
     """
+    if PROVIDER == "gemini":
+        parts = []
+        for call, text, failed in results:
+            response = {"name": call.name, "response": {"error" if failed else "result": text}}
+            if call.id:  # Gemini는 ID를 주지 않을 때가 있다. 그때는 이름과 순서로 짝을 맞춘다
+                response["id"] = call.id
+            parts.append({"function_response": response})
+        return {"role": "user", "parts": parts}
+    blocks = [
+        {"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": failed}
+        for call, text, failed in results
+    ]
+    return {"role": "user", "content": blocks}
 
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> str:
-        with tracing.observe(func.__name__, as_type="tool", input=kwargs or list(args)) as obs:
-            result = func(*args, **kwargs)
-            obs.update(output=result)
-            return result
 
-    return wrapper
+def chat(
+    messages: list[dict[str, Any]],
+    *,
+    system: str,
+    tools: list[Tool],
+    effort: str = "medium",
+    max_tokens: int = 16000,
+) -> Turn:
+    """대화 기록을 보내고 모델의 다음 한 턴(답 또는 도구 호출)을 받는다."""
+    with tracing.observe(
+        "llm.chat",
+        as_type="generation",
+        model=MODEL,
+        model_parameters={"effort": effort, "max_tokens": max_tokens},
+        input=messages,
+        metadata={"provider": PROVIDER, "tools": [t.name for t in tools]},
+    ) as gen:
+        if PROVIDER == "gemini":
+            turn = _gemini_chat(messages, system, tools, effort, max_tokens, gen)
+        else:
+            turn = _claude_chat(messages, system, tools, effort, max_tokens, gen)
+        gen.update(output=turn.message)
+        return turn
 
 
 def claude_usage(response: Any) -> dict[str, int]:
@@ -326,6 +401,12 @@ def _gemini_agent(question, system, tools, max_iterations, on_tool_call) -> str:
 
 def _gemini_text(response: Any) -> str:
     """응답에서 텍스트만 꺼낸다. 읽기 전에 차단 여부와 finish_reason부터 확인한다."""
+    _gemini_check(response)
+    return response.text or ""
+
+
+def _gemini_check(response: Any) -> None:
+    """차단, 빈 응답, 잘림이면 LLMError."""
     feedback = response.prompt_feedback
     if feedback and feedback.block_reason:
         raise LLMError(f"모델이 요청을 차단했습니다 (block_reason={feedback.block_reason})")
@@ -337,4 +418,73 @@ def _gemini_text(response: Any) -> str:
         raise LLMError("max_tokens에 걸려 답이 잘렸습니다. max_tokens를 늘려 보세요")
     if name not in (None, "STOP"):
         raise LLMError(f"모델이 답을 끝내지 못했습니다 (finish_reason={name})")
-    return response.text or ""
+
+
+# ---------------------------------------------------------------- chat (한 턴)
+
+
+def _claude_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
+    import anthropic
+
+    try:
+        response = _claude().beta.messages.create(
+            model=MODEL,
+            max_tokens=max_tokens,
+            system=system,
+            tools=[
+                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+                for t in tools
+            ],
+            output_config={"effort": effort},
+            messages=messages,
+            **_fallback_params(),
+        )
+    except anthropic.RateLimitError as e:
+        raise RateLimitError(f"호출 한도에 걸렸습니다: {e}") from e
+    gen.update(usage_details=claude_usage(response))
+    text = _claude_text(response)  # 거절·잘림이면 여기서 LLMError
+    calls = [
+        ToolCall(block.id, block.name, dict(block.input))
+        for block in response.content
+        if block.type == "tool_use"
+    ]
+    content = [block.model_dump(mode="json", exclude_none=True) for block in response.content]
+    return Turn(text, calls, {"role": "assistant", "content": content})
+
+
+def _gemini_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
+    from google.genai import errors, types
+
+    declarations = [
+        types.FunctionDeclaration(
+            name=t.name, description=t.description, parameters_json_schema=t.input_schema
+        )
+        for t in tools
+    ]
+    config = types.GenerateContentConfig(
+        system_instruction=system,
+        max_output_tokens=max_tokens,
+        thinking_config=_gemini_thinking(effort),
+        tools=[types.Tool(function_declarations=declarations)] if declarations else None,
+    )
+    try:
+        response = _gemini().models.generate_content(
+            model=MODEL, contents=messages, config=config
+        )
+    except errors.ClientError as e:
+        if e.code == 429:
+            raise RateLimitError(f"{MODEL} 호출 한도에 걸렸습니다: {e.message}") from e
+        raise
+    gen.update(usage_details=gemini_usage(response))
+    _gemini_check(response)  # 차단·잘림이면 여기서 LLMError
+    content = response.candidates[0].content
+    if content is None:
+        raise LLMError("모델 응답이 비어 있습니다")
+    # response.text는 도구 호출이 섞이면 경고를 내므로 텍스트 조각만 직접 모은다
+    text = "".join(p.text for p in content.parts or [] if p.text and not p.thought)
+    calls = [
+        ToolCall(call.id or "", call.name or "", dict(call.args or {}))
+        for call in response.function_calls or []
+    ]
+    # thought_signature 같은 bytes는 base64 문자열이 된다. 다시 보낼 때 SDK가 bytes로 되돌린다
+    return Turn(text, calls, content.model_dump(mode="json", exclude_none=True))

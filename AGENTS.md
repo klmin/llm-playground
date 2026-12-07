@@ -16,7 +16,8 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 ```
 src/playground/llm.py          Claude 호출 래퍼 (모델·fallback·거절 처리를 한 곳에)
 src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
-src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트
+src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph)
+src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
 data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
 tests/                         API 키 없이 도는 단위 테스트
@@ -34,7 +35,7 @@ uv run pytest
 
 ## 규칙
 
-- LLM 호출은 `playground.llm`(`ask`, `ask_json`, `run_agent`)을 거친다. SDK별 코드·모델 ID·종료 사유 처리를 여기저기 흩뜨리지 않는다
+- LLM 호출은 `playground.llm`(`ask`, `ask_json`, `run_agent`, 그래프용 한 턴 `chat`)을 거친다. SDK별 코드·모델 ID·종료 사유 처리를 여기저기 흩뜨리지 않는다
 - 모델 ID는 날짜 접미사 없이 정확한 문자열만 쓴다(예: `claude-opus-5-5`, `gemini-3.6-flash`)
 - 응답을 읽기 전에 종료 사유를 확인한다. Claude는 `stop_reason`(`refusal`, `max_tokens`), Gemini는 `prompt_feedback.block_reason`과 `finish_reason`(`MAX_TOKENS`, `SAFETY` 등)
 - 검색된 문서 내용은 프롬프트에서 자료로만 다루고, 그 안의 지시를 따르게 하지 않는다

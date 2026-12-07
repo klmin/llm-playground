@@ -9,6 +9,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
+| `wf-graph` | `wf-agent`와 같은 에이전트를 LangGraph로. 루프를 그래프가 쥔다 | `src/playground/workflows/graph_agent.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 
 ## 준비
@@ -50,6 +51,7 @@ uv run rag-ingest                                  # data/docs 의 문서를 색
 uv run rag-ask "연차는 며칠이야?"
 uv run wf-chain "회의록: 민수는 금요일까지 견적서 보내기로 함. 할 일만 뽑아줘"
 uv run wf-agent "연차랑 병가 규정을 비교해줘"
+uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 LangGraph로
 ```
 
 `data/docs`에 `.md`나 `.txt`를 넣고 `rag-ingest`를 다시 돌리면 내 문서로 바뀐다. 임베딩 모델을 바꿨다면 `.chroma` 폴더를 지우고 다시 색인한다.
@@ -61,7 +63,10 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
           질문 → 벡터 검색 + 키워드 검색(BM25) → RRF로 합친 상위 k개 → 프롬프트에 넣어 답
 체인      요청 → [분류: low effort, JSON 출력] → question / summary / todo 갈래로
 에이전트  질문 → 모델이 search_docs를 몇 번 부를지 스스로 정함 → 답 (반복 상한 6회)
+그래프    START → model ─(도구 호출)→ tools → model … ─(답)→ END   (wf-graph, 모델 호출 상한 6회)
 ```
+
+`wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 사람 승인, MCP 도구, 가드레일은 이 그래프에 노드로 끼워 넣는다.
 
 ## 평가
 
@@ -105,6 +110,7 @@ rag-ask                 요청 하나 (질문 → 답)
 ```
 
 - `wf-agent`는 `llm.agent` 아래에 도구 호출(`search_docs`)이 하나씩 남는다. 토큰 수는 Claude만 에이전트 전체 합계로 남는다
+- `wf-graph`는 모델 호출(`llm.chat`)마다 generation이 남아 Claude·Gemini 모두 턴별 토큰 수를 본다
 - `rag-eval`은 질문마다 트레이스 하나를 만들고 같은 세션(`rag-eval-날짜시각`)으로 묶는다. 트레이스에 검색 점수(`hit`, `reciprocal_rank`)와 채점 점수(`answer`)를 달아 Langfuse에서 틀린 질문만 골라 볼 수 있다. 결과 JSON의 `trace_id`로 해당 트레이스를 찾는다
 - 거절·잘림으로 실패한 호출도 `ERROR`로 남고 쓴 토큰 수가 기록된다
 

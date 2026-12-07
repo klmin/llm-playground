@@ -13,8 +13,9 @@ API 키 없이 도는 테스트와 CI에는 영향이 없다. 서버 주소는 L
 
 from __future__ import annotations
 
+import functools
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Protocol
 
@@ -121,3 +122,19 @@ def score(name: str, value: float, trace_id: str | None, comment: str | None = N
     lf = client()
     if lf is not None and trace_id:
         lf.create_score(name=name, value=value, trace_id=trace_id, comment=comment)
+
+
+def traced_tool(func: Callable[..., str]) -> Callable[..., str]:
+    """도구 호출마다 인자, 결과, 지연 시간을 남기도록 감싼다.
+
+    SDK는 함수 이름, 타입 힌트, docstring으로 도구 설명을 만들므로 wraps로 그대로 옮긴다.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> str:
+        with observe(func.__name__, as_type="tool", input=kwargs or list(args)) as obs:
+            result = func(*args, **kwargs)
+            obs.update(output=result)
+            return result
+
+    return wrapper
