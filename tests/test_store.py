@@ -3,6 +3,7 @@
 import pytest
 from chromadb import Documents, EmbeddingFunction, Embeddings
 
+from playground.rag import rerank as reranking
 from playground.rag import store
 from playground.rag.chunking import Chunk
 from playground.rag.ingest import ingest
@@ -160,3 +161,18 @@ def test_폴더가_다르면_같은_이름의_문서도_따로_저장된다(tmp_
     (a / "policy.md").write_text("", encoding="utf-8")
     ingest(a)
     assert store.collection().get(where={"source": "policy.md"})["documents"] == ["b 폴더의 규정"]
+
+
+def test_리랭킹은_후보를_넓게_가져와_다시_고른다(monkeypatch):
+    store_texts("연차는 15일", "병가는 10일", "보안 교육은 매년", "출장비 정산")
+    seen = {}
+
+    def fake_scores(query, texts):
+        seen["n"] = len(texts)
+        return [1.0 if "출장" in t else 0.0 for t in texts]
+
+    monkeypatch.setattr(reranking, "cross_encoder_scores", fake_scores)
+    hits = store.search("보안 교육", k=1, mode="hybrid", rerank=True)
+    assert seen["n"] == 4  # k=1이어도 후보는 있는 만큼(최대 CANDIDATES) 가져온다
+    assert [h.text for h in hits] == ["출장비 정산"]
+    assert hits[0].score == 1.0

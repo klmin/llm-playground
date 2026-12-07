@@ -79,6 +79,7 @@ uv run rag-ingest --size 200 --overlap 40    # 청크 크기를 바꿔 다시 �
 | `vector` | 질문과 뜻이 가까운 청크 (임베딩 거리) | `rag/store.py` |
 | `keyword` | 질문과 겹치는 단어가 많은 청크 (BM25, 한글은 두 글자씩 쪼개 비교) | `rag/keyword.py` |
 | `hybrid` | 두 검색에서 각각 20개 후보를 가져와 순위로 합침 (RRF) | `rag/keyword.py` |
+| `--rerank` | 위 방식으로 후보 20개를 가져와 cross-encoder(`BAAI/bge-reranker-v2-m3`)가 질문과 같이 읽고 다시 정렬 | `rag/rerank.py` |
 
 | 지표 | 뜻 |
 |---|---|
@@ -93,7 +94,6 @@ uv run rag-ingest --size 200 --overlap 40    # 청크 크기를 바꿔 다시 �
 ## 다음에 해 볼 실험
 
 - 청크 크기·overlap(`chunking.py`)을 바꿔 가며 `rag-eval` 점수 비교 (지금은 청크가 커서 문서당 2개)
-- BM25 키워드 검색을 더해 하이브리드 검색 만들기, 검색 결과를 리랭킹하기
 - 문서와 질문을 늘려 검색이 실제로 어려워지게 만들기
 - PDF 읽기(`pypdf`) 추가
 

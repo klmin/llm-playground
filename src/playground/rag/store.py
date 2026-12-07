@@ -11,6 +11,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
+from playground.rag import rerank as reranking
 from playground.rag.chunking import Chunk
 from playground.rag.keyword import BM25, rrf
 
@@ -33,7 +34,8 @@ class Hit:
     distance: float | None  # 벡터 거리. 작을수록 질문과 가깝다. 키워드로만 찾았으면 None
     index: int = -1  # 문서 안에서 몇 번째 청크인지 (이웃 청크를 이어 붙일 때 쓴다)
     id: str = ""  # 저장소의 청크 ID (검색 결과를 합칠 때 같은 청크를 알아본다)
-    score: float | None = None  # 키워드면 BM25 점수, 하이브리드면 RRF 점수. 클수록 가깝다
+    # 키워드면 BM25 점수, 하이브리드면 RRF 점수, 리랭킹했으면 cross-encoder 점수. 클수록 가깝다
+    score: float | None = None
 
 
 def _embedding_function():
@@ -108,14 +110,26 @@ def chunk_settings() -> list[dict]:
     ]
 
 
-def search(query: str, k: int = 4, mode: str = DEFAULT_MODE) -> list[Hit]:
-    """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES)."""
+def search(
+    query: str, k: int = 4, mode: str = DEFAULT_MODE, rerank: bool = False
+) -> list[Hit]:
+    """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES).
+
+    rerank=True면 mode로 후보를 CANDIDATES개 가져와 cross-encoder로 다시 순위를 매긴다.
+    """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
     col = collection()
     count = col.count()
     if count == 0 or k <= 0:
         return []
+    if not rerank:
+        return _search(col, query, k, mode, count)
+    candidates = _search(col, query, max(k, CANDIDATES), mode, count)
+    return reranking.rerank(query, candidates, k)
+
+
+def _search(col, query: str, k: int, mode: str, count: int) -> list[Hit]:
     if mode == "vector":
         return _vector_search(col, query, min(k, count))
     if mode == "keyword":

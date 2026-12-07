@@ -1,6 +1,7 @@
 """저장된 문서에서 관련 청크를 찾아 그 내용만 근거로 답한다.
 
     uv run rag-ask "연차는 며칠이야?"
+    uv run rag-ask "연차는 며칠이야?" --rerank   # 후보 20개를 cross-encoder로 다시 정렬
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ def build_prompt(question: str, hits: list[Hit]) -> str:
     return f"<documents>\n{docs}\n</documents>\n\n질문: {question}"
 
 
-def answer(question: str, k: int = 4, mode: str = DEFAULT_MODE) -> tuple[str, list[Hit]]:
-    hits = search(question, k, mode)
+def answer(
+    question: str, k: int = 4, mode: str = DEFAULT_MODE, rerank: bool = False
+) -> tuple[str, list[Hit]]:
+    hits = search(question, k, mode, rerank=rerank)
     if not hits:
         # 키워드 검색은 색인이 있어도 겹치는 단어가 없으면 결과가 비므로 빈 색인과 구분한다
         if indexed_count() == 0:
@@ -57,9 +60,10 @@ def main() -> None:
     parser.add_argument("question")
     parser.add_argument("-k", type=int, default=4, help="가져올 발췌 개수")
     parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
+    parser.add_argument("--rerank", action="store_true", help="후보를 cross-encoder로 다시 정렬")
     args = parser.parse_args()
 
-    text, hits = answer(args.question, args.k, args.search)
+    text, hits = answer(args.question, args.k, args.search, rerank=args.rerank)
     print(text)
     if hits:
         print("\n" + format_sources(hits))
