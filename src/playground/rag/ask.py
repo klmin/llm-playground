@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from html import escape
 
+from playground import tracing
 from playground.llm import ask
 from playground.rag.store import DEFAULT_MODE, SEARCH_MODES, Hit, indexed_count, search
 
@@ -63,7 +64,9 @@ def main() -> None:
     parser.add_argument("--rerank", action="store_true", help="후보를 cross-encoder로 다시 정렬")
     args = parser.parse_args()
 
-    text, hits = answer(args.question, args.k, args.search, rerank=args.rerank)
+    with tracing.trace("rag-ask", input=args.question) as trace:
+        text, hits = answer(args.question, args.k, args.search, rerank=args.rerank)
+        trace.update(output=text)
     print(text)
     if hits:
         print("\n" + format_sources(hits))

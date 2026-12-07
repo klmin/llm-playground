@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 
+from playground import tracing
 from playground.llm import ask, ask_json
 from playground.rag.ask import answer, format_sources
 
@@ -74,7 +75,9 @@ def main() -> None:
     parser.add_argument("text")
     args = parser.parse_args()
 
-    decision, result = run(args.text)
+    with tracing.trace("wf-chain", input=args.text) as trace:
+        decision, result = run(args.text)
+        trace.update(output=result, metadata={"category": decision["category"]})
     print(f"[분류] {decision['category']} - {decision['reason']}\n")
     print(result)
 

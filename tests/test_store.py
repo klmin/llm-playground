@@ -1,5 +1,7 @@
 """색인 교체·정리 동작 (임시 폴더의 Chroma와 가짜 임베딩으로, 네트워크 없음)."""
 
+import json
+
 import pytest
 from chromadb import Documents, EmbeddingFunction, Embeddings
 
@@ -176,3 +178,15 @@ def test_리랭킹은_후보를_넓게_가져와_다시_고른다(monkeypatch):
     assert seen["n"] == 4  # k=1이어도 후보는 있는 만큼(최대 CANDIDATES) 가져온다
     assert [h.text for h in hits] == ["출장비 정산"]
     assert hits[0].score == 1.0
+
+
+def test_트레이싱을_켜면_검색과_리랭킹_단계가_남는다(monkeypatch, spans):
+    store_texts("연차는 15일", "출장비 정산")
+    monkeypatch.setattr(reranking, "cross_encoder_scores", lambda q, texts: [0.0] * len(texts))
+    store.search("출장", k=1, mode="hybrid", rerank=True)
+    found = spans()
+    assert found["search"]["langfuse.observation.type"] == "retriever"
+    assert json.loads(found["search"]["langfuse.observation.metadata.rerank"]) is True
+    assert json.loads(found["rerank"]["langfuse.observation.input"]) == {"candidates": 2}
+    output = json.loads(found["search"]["langfuse.observation.output"])
+    assert len(output) == 1 and set(output[0]) == {"source", "index", "distance", "score", "text"}

@@ -11,6 +11,8 @@
 | [#4](https://github.com/klmin/llm-playground/pull/4) | 하이브리드 검색(BM25 + RRF), 검색 방식·청크 크기 옵션 |
 | [#5](https://github.com/klmin/llm-playground/pull/5) | 평가 세트에 paraphrase 질문 10개 추가, keyword 점수가 부풀려졌음을 확인 |
 | [#6](https://github.com/klmin/llm-playground/pull/6) | cross-encoder 리랭킹(`--rerank`, 기본 `BAAI/bge-reranker-v2-m3`) |
+| [#7](https://github.com/klmin/llm-playground/pull/7) | 검색 평가를 CI에 추가(`retrieval-eval`, hit 0.85·MRR 0.75 기준) |
+| [#8](https://github.com/klmin/llm-playground/pull/8) | Langfuse 트레이싱(`tracing.py`): 검색·리랭킹·LLM 호출·도구 호출 단계, 토큰 수, 평가 점수 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
@@ -118,7 +120,7 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
 1. ~~**하이브리드 검색**~~ (완료, 위 비교). paraphrase 질문으로 keyword 점수가 부풀려졌음을 확인했다
 2. ~~**리랭킹**~~ (완료, 위 비교). 남은 것: 문서를 후보 수(20)보다 훨씬 많이 늘려 1차 검색과 리랭킹을 나눠 재고, 속도를 보고 기본값을 정한다
 3. ~~**평가를 CI에 넣기**~~ (완료). CI의 `retrieval-eval` 작업이 청크 400/80, hybrid, k=2로 검색만 채점하고 hit 0.85·MRR 0.75 아래면 실패한다(지금 0.853 / 0.779). hit는 근거 있는 34문항 중 하나만 더 놓쳐도(0.82) 걸린다. k=4는 청크 8개 중 절반을 가져와 점수가 거의 늘 100%라 기준으로 쓰지 않는다. 리랭킹은 모델이 2.3GB라 CI에서 돌리지 않는다
-4. **트레이싱:** Langfuse를 붙여 호출별 프롬프트, 지연 시간, 토큰 수를 본다
+4. ~~**트레이싱**~~ (코드 완료, README 「트레이싱」). 키가 있을 때만 켜지고, 테스트는 메모리 exporter로 네트워크 없이 확인한다. 남은 것: Langfuse 키를 넣고 실제 답·채점을 한 번 돌려 화면에서 확인한다(여기엔 LLM·Langfuse 키가 없어 못 했다). Gemini 에이전트는 자동 함수 호출이 중간 호출의 토큰 수를 주지 않아 도구 호출만 남는데, 5번에서 에이전트를 다시 만들 때 모델 호출마다 남긴다
 5. **LangGraph로 에이전트를 다시 만들기 + MCP:** 실제 시스템(DB, 티켓)을 MCP 서버로 연결하고, 사람 승인 단계와 가드레일을 넣는다
 6. **에이전트 백엔드:** SSE 스트리밍, Kafka 비동기 작업, 모델 폴백, OpenTelemetry. commerce-saga에서 쓴 경험을 살리는 차별화 포인트다
 

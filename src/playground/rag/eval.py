@@ -29,7 +29,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from playground import llm
+from playground import llm, tracing
 from playground.rag.ask import answer
 from playground.rag.rerank import model_name as rerank_model
 from playground.rag.store import DEFAULT_MODE, SEARCH_MODES, Hit, chunk_settings, search
@@ -59,6 +59,7 @@ class Result:
     answer: str | None = None
     verdict: str | None = None
     reason: str | None = None
+    trace_id: str | None = None  # Langfuse 트레이스 (트레이싱을 켰을 때만)
 
 
 def load_items(path: Path) -> list[Item]:
@@ -193,49 +194,80 @@ def evaluate(
     judge_model: str | None = None,
     mode: str = DEFAULT_MODE,
     rerank: bool = False,
+    session_id: str | None = None,
 ) -> list[Result]:
     """질문마다 검색(과 답)을 하고, 답은 마지막에 묶어서 채점한다.
 
     호출 한도에 걸리면 거기서 멈추고 그때까지의 결과만 돌려준다.
+    session_id: 트레이싱을 켰을 때 이번 평가의 트레이스(질문마다 하나)를 묶는 ID
     """
     results: list[Result] = []
     for n, item in enumerate(items, start=1):
-        model_answer: str | None = None
-        reason: str | None = None
-        if with_judge:
+        with tracing.trace(
+            "rag-eval",
+            input=item.question,
+            session_id=session_id,
+            metadata={"question_id": item.id, "type": item.type},
+        ) as trace:
             try:
-                model_answer, hits = answer(item.question, k, mode, rerank=rerank)
+                result = _evaluate_one(item, k, with_judge, mode, rerank)
             except llm.RateLimitError as e:
                 print(f"\n호출 한도에 걸려 {n - 1}개까지만 평가합니다: {e}")
                 break
-            except llm.LLMError as e:
-                hits = search(item.question, k, mode, rerank=rerank)
-                reason = f"답 생성 실패: {e}"
-        else:
-            hits = search(item.question, k, mode, rerank=rerank)
-        result = Result(
-            id=item.id,
-            type=item.type,
-            question=item.question,
-            evidence_rank=evidence_rank(item.evidence, hits),
-            answer=model_answer,
-            reason=reason,
-        )
+            result.trace_id = tracing.current_trace_id()
+            trace.update(output=result.answer, metadata={"evidence_rank": result.evidence_rank})
+            _score_retrieval(item, result)
         print(f"  [{n}/{len(items)}] {item.id}: {_short(result)}")
         results.append(result)
 
     if with_judge:
-        _grade(items, results, judge_model)
+        _grade(items, results, judge_model, session_id)
     return results
 
 
-def _grade(items: list[Item], results: list[Result], judge_model: str | None) -> None:
+def _evaluate_one(item: Item, k: int, with_judge: bool, mode: str, rerank: bool) -> Result:
+    """질문 하나를 검색(과 답)하고 근거 순위를 잰다. 호출 한도(RateLimitError)는 그대로 던진다."""
+    model_answer: str | None = None
+    reason: str | None = None
+    if with_judge:
+        try:
+            model_answer, hits = answer(item.question, k, mode, rerank=rerank)
+        except llm.RateLimitError:
+            raise
+        except llm.LLMError as e:
+            hits = search(item.question, k, mode, rerank=rerank)
+            reason = f"답 생성 실패: {e}"
+    else:
+        hits = search(item.question, k, mode, rerank=rerank)
+    return Result(
+        id=item.id,
+        type=item.type,
+        question=item.question,
+        evidence_rank=evidence_rank(item.evidence, hits),
+        answer=model_answer,
+        reason=reason,
+    )
+
+
+def _score_retrieval(item: Item, result: Result) -> None:
+    """검색 점수를 트레이스에 단다. 근거가 없는 질문(unanswerable)은 검색 점수가 없다."""
+    if not item.evidence:
+        return
+    rank = result.evidence_rank
+    tracing.score("hit", 1.0 if rank else 0.0, result.trace_id)
+    tracing.score("reciprocal_rank", 1 / rank if rank else 0.0, result.trace_id)
+
+
+def _grade(
+    items: list[Item], results: list[Result], judge_model: str | None, session_id: str | None
+) -> None:
     by_id = {i.id: i for i in items}
     todo = [r for r in results if r.answer is not None]
     for start in range(0, len(todo), JUDGE_BATCH):
         batch = todo[start : start + JUDGE_BATCH]
         try:
-            grades = judge_batch([(by_id[r.id], r.answer or "") for r in batch], judge_model)
+            with tracing.trace("rag-eval.judge", session_id=session_id):
+                grades = judge_batch([(by_id[r.id], r.answer or "") for r in batch], judge_model)
         except (llm.LLMError, json.JSONDecodeError) as e:
             # 채점이 실패한 묶음은 요약에서 빠진다. 다음 묶음은 계속한다
             for r in batch:
@@ -247,6 +279,7 @@ def _grade(items: list[Item], results: list[Result], judge_model: str | None) ->
             grade = grades.get(r.id)
             if grade:
                 r.verdict, r.reason = grade["verdict"], grade["reason"]
+                tracing.score("answer", SCORES[r.verdict], r.trace_id, comment=r.reason)
             else:
                 r.reason = "채점 결과에 빠짐"
     print(f"\n채점: {sum(r.verdict is not None for r in results)}/{len(todo)}개")
@@ -363,7 +396,11 @@ def main() -> None:
     rerank = f" + 리랭킹({rerank_model()})" if args.rerank else ""
     print(f"질문 {len(items)}개, k={args.k}, 검색 {args.search}{rerank}, 청크 {chunking}", end="")
     print(f", 답 {llm.MODEL} / 채점 {judge_model}" if with_judge else ", 검색만")
-    results = evaluate(items, args.k, with_judge, judge_model, args.search, args.rerank)
+    # 트레이싱을 켰으면 Langfuse에서 이 ID(세션)로 이번 평가의 트레이스를 모아 본다
+    session_id = f"rag-eval-{datetime.now():%Y%m%d-%H%M%S}"
+    results = evaluate(
+        items, args.k, with_judge, judge_model, args.search, args.rerank, session_id
+    )
     summary = summarize(items, results)
     print_summary(summary, args.k)
 
@@ -381,6 +418,7 @@ def main() -> None:
         "model": llm.MODEL if with_judge else None,
         "judge_model": judge_model if with_judge else None,
         "embedding_model": os.getenv("EMBEDDING_MODEL") or "chroma-default",
+        "trace_session": session_id if tracing.client() else None,
     }
     print(f"\n결과 저장: {save(results, summary, config)}")
 

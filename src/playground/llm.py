@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from collections.abc import Callable
 from typing import Any
 
 from dotenv import load_dotenv
+
+from playground import tracing
 
 load_dotenv()
 
@@ -50,9 +53,19 @@ def ask(
     model: 이 호출만 다른 모델로 (예: 채점용). 없으면 MODEL. 같은 회사 모델이어야 한다.
     """
     model = model or MODEL
-    if PROVIDER == "gemini":
-        return _gemini_ask(prompt, system, effort, max_tokens, schema, model)
-    return _claude_ask(prompt, system, effort, max_tokens, schema, model)
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    with tracing.observe(
+        "llm.ask",
+        as_type="generation",
+        model=model,
+        model_parameters={"effort": effort, "max_tokens": max_tokens, "json": schema is not None},
+        input=messages,
+        metadata={"provider": PROVIDER},
+    ) as gen:
+        if PROVIDER == "gemini":
+            return _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen)
+        return _claude_ask(prompt, system, effort, max_tokens, schema, model, gen)
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -73,9 +86,70 @@ def run_agent(
     tools는 타입 힌트와 docstring(Args:)이 있는 평범한 함수. 설명과 인자 형식은 거기서 만든다.
     max_iterations: 도구 호출 반복 상한. 없으면 모델이 도구를 계속 부를 때 비용이 끝없이 는다.
     """
-    if PROVIDER == "gemini":
-        return _gemini_agent(question, system, tools, max_iterations, on_tool_call)
-    return _claude_agent(question, system, tools, max_iterations, on_tool_call)
+    tools = [_traced_tool(f) for f in tools]
+    with tracing.observe(
+        "llm.agent",
+        as_type="agent",
+        model=MODEL,
+        input=question,
+        metadata={"provider": PROVIDER, "max_iterations": max_iterations},
+    ) as obs:
+        if PROVIDER == "gemini":
+            # 자동 함수 호출(AFC)은 중간 호출의 토큰 수를 돌려주지 않아 도구 호출만 남는다
+            text = _gemini_agent(question, system, tools, max_iterations, on_tool_call)
+        else:
+            text = _claude_agent(question, system, tools, max_iterations, on_tool_call, obs)
+        obs.update(output=text)
+        return text
+
+
+def _traced_tool(func: Callable[..., str]) -> Callable[..., str]:
+    """도구 호출마다 인자, 결과, 지연 시간을 남긴다.
+
+    SDK는 함수 이름, 타입 힌트, docstring으로 도구 설명을 만들므로 wraps로 그대로 옮긴다.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> str:
+        with tracing.observe(func.__name__, as_type="tool", input=kwargs or list(args)) as obs:
+            result = func(*args, **kwargs)
+            obs.update(output=result)
+            return result
+
+    return wrapper
+
+
+def claude_usage(response: Any) -> dict[str, int]:
+    """Claude 응답의 토큰 수. Langfuse의 usage_details 형식 (input, output, 캐시)."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {}
+    fields = {
+        "input": "input_tokens",
+        "output": "output_tokens",
+        "cache_read_input_tokens": "cache_read_input_tokens",
+        "cache_creation_input_tokens": "cache_creation_input_tokens",
+    }
+    return {k: n for k, attr in fields.items() if (n := getattr(usage, attr, None))}
+
+
+def gemini_usage(response: Any) -> dict[str, int]:
+    """Gemini 응답의 토큰 수. 생각(thinking) 토큰도 출력 요금으로 매겨지므로 따로 남긴다.
+
+    Langfuse는 항목을 모두 더해 total을 만든다. Gemini의 prompt_token_count에는 캐시된 토큰이
+    들어 있어서, 두 번 세지 않게 캐시분을 빼고 input에 둔다.
+    """
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return {}
+    cached = usage.cached_content_token_count or 0
+    counts = {
+        "input": (usage.prompt_token_count or 0) - cached,
+        "input_cached": cached,
+        "output": usage.candidates_token_count or 0,
+        "output_reasoning": usage.thoughts_token_count or 0,
+    }
+    return {k: n for k, n in counts.items() if n}
 
 
 # ---------------------------------------------------------------- Claude
@@ -104,7 +178,7 @@ def _fallback_params(model: str = MODEL) -> dict[str, Any]:
     return {"betas": [_FALLBACK_BETA], "fallbacks": "default"}
 
 
-def _claude_ask(prompt, system, effort, max_tokens, schema, model) -> str:
+def _claude_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
     import anthropic
 
     output_config: dict[str, Any] = {"effort": effort}
@@ -122,10 +196,18 @@ def _claude_ask(prompt, system, effort, max_tokens, schema, model) -> str:
         response = _claude().beta.messages.create(**params, **_fallback_params(model))
     except anthropic.RateLimitError as e:
         raise RateLimitError(f"호출 한도에 걸렸습니다: {e}") from e
-    return _claude_text(response)
+    return _finish(gen, response, claude_usage, _claude_text)
 
 
-def _claude_agent(question, system, tools, max_iterations, on_tool_call) -> str:
+def _finish(gen, response, usage, text) -> str:
+    """토큰 수를 남긴 뒤 텍스트를 꺼낸다. 거절·잘림으로 예외가 나도 쓴 토큰은 기록된다."""
+    gen.update(usage_details=usage(response))
+    result = text(response)
+    gen.update(output=result)
+    return result
+
+
+def _claude_agent(question, system, tools, max_iterations, on_tool_call, obs) -> str:
     from anthropic import beta_tool
 
     runner = _claude().beta.messages.tool_runner(
@@ -139,11 +221,18 @@ def _claude_agent(question, system, tools, max_iterations, on_tool_call) -> str:
         **_fallback_params(),
     )
     last = None
+    usage: dict[str, int] = {}
+    turns = 0
     for message in runner:
         for block in message.content:
             if block.type == "tool_use" and on_tool_call:
                 on_tool_call(block.name, dict(block.input))
+        # 모델 호출 한 번에 응답 하나. 토큰은 더해서 에이전트 단위로 남긴다
+        for key, n in claude_usage(message).items():
+            usage[key] = usage.get(key, 0) + n
+        turns += 1
         last = message
+    obs.update(metadata={"usage": usage, "turns": turns})
     if last is None:
         raise LLMError("모델 응답이 없습니다")
     if last.stop_reason == "tool_use":
@@ -190,7 +279,7 @@ def _gemini_thinking(effort: str) -> Any:
     return types.ThinkingConfig(thinking_level=level)
 
 
-def _gemini_ask(prompt, system, effort, max_tokens, schema, model) -> str:
+def _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
     from google.genai import errors, types
 
     config = types.GenerateContentConfig(
@@ -207,7 +296,7 @@ def _gemini_ask(prompt, system, effort, max_tokens, schema, model) -> str:
         if e.code == 429:
             raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e.message}") from e
         raise
-    return _gemini_text(response)
+    return _finish(gen, response, gemini_usage, _gemini_text)
 
 
 def _gemini_agent(question, system, tools, max_iterations, on_tool_call) -> str:
