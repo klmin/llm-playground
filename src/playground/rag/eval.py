@@ -8,6 +8,7 @@
     uv run rag-eval --search vector # 검색 방식 바꿔 보기 (vector | keyword | hybrid)
     uv run rag-eval --rerank        # 후보 20개를 cross-encoder로 다시 정렬
     uv run rag-eval --limit 10      # 앞의 10개만 (무료 등급 하루 한도가 빠듯할 때)
+    uv run rag-eval --no-judge -k 2 --min-hit 0.85 --min-mrr 0.75  # 기준 미달이면 종료 코드 1 (CI)
 
 채점은 답한 모델과 다른 모델로 하는 게 좋다(자기 답에 후해지기 쉽다): .env의 JUDGE_MODEL.
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -273,6 +275,26 @@ def summarize(items: list[Item], results: list[Result]) -> dict[str, Any]:
     return summary
 
 
+def check_thresholds(
+    summary: dict[str, Any], min_hit: float | None = None, min_mrr: float | None = None
+) -> list[str]:
+    """전체 검색 점수가 기준에 못 미치면 그 이유들. 비어 있으면 통과.
+
+    검색 점수를 낼 질문이 없으면(전부 근거 없는 질문이거나 평가가 중간에 멈춤) 통과시키지 않는다.
+    """
+    total = summary.get("전체", {})
+    failures = []
+    for name, label, minimum in (("hit_rate", "검색 hit", min_hit), ("mrr", "MRR", min_mrr)):
+        if minimum is None:
+            continue
+        value = total.get(name)
+        if value is None:
+            failures.append(f"{label}: 잴 질문이 없습니다 (기준 {minimum:.2f})")
+        elif value < minimum:
+            failures.append(f"{label} {value:.3f} < 기준 {minimum:.2f}")
+    return failures
+
+
 def print_summary(summary: dict[str, Any], k: int) -> None:
     print(f"\n{'유형':<14}{'질문':>4}{f'검색 hit@{k}':>12}{'MRR':>8}{'답 점수':>10}")
     for name in sorted(summary, key=lambda n: (n == "전체", n)):
@@ -324,6 +346,8 @@ def main() -> None:
     parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
     parser.add_argument("--rerank", action="store_true", help="후보를 cross-encoder로 다시 정렬")
     parser.add_argument("--no-judge", action="store_true", help="검색만 채점 (LLM 호출 없음)")
+    parser.add_argument("--min-hit", type=float, help="전체 검색 hit가 이보다 낮으면 실패 (0~1)")
+    parser.add_argument("--min-mrr", type=float, help="전체 MRR이 이보다 낮으면 실패 (0~1)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수만 (호출 한도가 빠듯할 때)")
     parser.add_argument(
         "--judge-model",
@@ -350,6 +374,8 @@ def main() -> None:
         "chunking": chunking,
         "questions": str(args.questions),
         "evaluated": len(results),
+        "min_hit": args.min_hit,
+        "min_mrr": args.min_mrr,
         "judge": with_judge,
         "provider": llm.PROVIDER if with_judge else None,
         "model": llm.MODEL if with_judge else None,
@@ -357,6 +383,13 @@ def main() -> None:
         "embedding_model": os.getenv("EMBEDDING_MODEL") or "chroma-default",
     }
     print(f"\n결과 저장: {save(results, summary, config)}")
+
+    failures = check_thresholds(summary, args.min_hit, args.min_mrr)
+    if failures:
+        print("\n기준 미달:\n" + "\n".join(f"  - {f}" for f in failures))
+        sys.exit(1)
+    if args.min_hit is not None or args.min_mrr is not None:
+        print("기준 통과")
 
 
 if __name__ == "__main__":

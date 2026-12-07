@@ -12,7 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # 한국어 문서를 넣을 거면 다국어 임베딩 모델을 쓰는 게 좋다 (torch 설치로 용량이 큼)
-local-embed = ["sentence-transformers>=3"]
+local-embed = ["sentence-transformers>=3", "torch"]  # torch는 아래 CPU 빌드 설정을 쓰려고 직접 적는다
 
 [project.scripts]
 rag-ingest = "playground.rag.ingest:main"
@@ -41,3 +41,13 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# Linux(CI)에서는 torch를 CPU 전용 빌드로 받는다. 기본 빌드는 CUDA 라이브러리까지 수 GB를 받는다.
+# Windows·macOS는 PyPI 기본 빌드가 이미 CPU용이라 그대로 둔다
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

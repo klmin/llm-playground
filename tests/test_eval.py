@@ -14,6 +14,7 @@ from playground.rag.eval import (
     DEFAULT_QUESTIONS,
     Item,
     Result,
+    check_thresholds,
     evidence_rank,
     load_items,
     summarize,
@@ -177,3 +178,18 @@ def test_평가_세트의_근거_문구는_실제_문서에_있다():
     items = load_items(DEFAULT_QUESTIONS)
     missing = [(i.id, e) for i in items for e in i.evidence if e not in docs]
     assert missing == []
+
+
+def test_기준을_넘으면_통과하고_못_미치면_이유를_돌려준다():
+    summary = {"전체": {"hit_rate": 0.9, "mrr": 0.7}}
+    assert check_thresholds(summary, min_hit=0.85, min_mrr=0.7) == []
+    assert check_thresholds(summary) == []  # 기준이 없으면 언제나 통과
+    failures = check_thresholds(summary, min_hit=0.95, min_mrr=0.75)
+    assert len(failures) == 2
+    assert "hit" in failures[0] and "MRR" in failures[1]
+
+
+def test_잴_질문이_없으면_통과시키지_않는다():
+    # 근거 있는 질문이 하나도 없거나 평가가 비면 점수가 None이다. 조용히 통과하면 안 된다
+    assert check_thresholds({"전체": {"hit_rate": None, "mrr": None}}, min_hit=0.5) != []
+    assert check_thresholds({}, min_mrr=0.5) != []
