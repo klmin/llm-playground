@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 
+from playground import tracing
 from playground.llm import run_agent
 from playground.rag.store import search
 
@@ -48,7 +49,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("question")
     args = parser.parse_args()
-    print(run(args.question))
+    with tracing.trace("wf-agent", input=args.question) as trace:
+        text = run(args.question)
+        trace.update(output=text)
+    print(text)
 
 
 if __name__ == "__main__":

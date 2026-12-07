@@ -93,6 +93,21 @@ CI(`.github/workflows/ci.yml`의 `retrieval-eval`)는 PR마다 검색만 채점�
 
 기준점 (2026-12-05, 청크 400/80, 다국어 임베딩, k=4, 답 `gemini-3.1-flash-lite`, 채점 `gemini-3.8-flash`): hit@4 100%, MRR 0.82, 답 점수 98%. 다만 문서 4개를 쪼갠 청크가 8개뿐이라 k=4면 절반을 가져오는 셈이어서 검색 점수가 후하다. 문서를 늘리거나 k를 줄여야(k=2: hit 92%, MRR 0.79) 차이가 보인다.
 
+## 트레이싱
+
+`.env`에 `LANGFUSE_PUBLIC_KEY`와 `LANGFUSE_SECRET_KEY`를 넣으면 [Langfuse](https://langfuse.com)에 요청마다 트레이스가 남는다. 키가 없으면 꺼져 있고 동작은 그대로다(`src/playground/tracing.py`).
+
+```
+rag-ask                 요청 하나 (질문 → 답)
+├─ search  [retriever]  검색 방식·k, 찾은 발췌의 출처·점수, 지연 시간
+│  └─ rerank            --rerank일 때 cross-encoder 단계
+└─ llm.ask [generation] 모델, 프롬프트(system + user), 답, 입력·출력 토큰 수
+```
+
+- `wf-agent`는 `llm.agent` 아래에 도구 호출(`search_docs`)이 하나씩 남는다. 토큰 수는 Claude만 에이전트 전체 합계로 남는다
+- `rag-eval`은 질문마다 트레이스 하나를 만들고 같은 세션(`rag-eval-날짜시각`)으로 묶는다. 트레이스에 검색 점수(`hit`, `reciprocal_rank`)와 채점 점수(`answer`)를 달아 Langfuse에서 틀린 질문만 골라 볼 수 있다. 결과 JSON의 `trace_id`로 해당 트레이스를 찾는다
+- 거절·잘림으로 실패한 호출도 `ERROR`로 남고 쓴 토큰 수가 기록된다
+
 ## 다음에 해 볼 실험
 
 - 청크 크기·overlap(`chunking.py`)을 바꿔 가며 `rag-eval` 점수 비교 (지금은 청크가 커서 문서당 2개)

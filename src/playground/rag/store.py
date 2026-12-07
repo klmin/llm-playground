@@ -11,6 +11,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
+from playground import tracing
 from playground.rag import rerank as reranking
 from playground.rag.chunking import Chunk
 from playground.rag.keyword import BM25, rrf
@@ -119,6 +120,14 @@ def search(
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
+    settings = {"k": k, "mode": mode, "rerank": rerank}
+    with tracing.observe("search", as_type="retriever", input=query, metadata=settings) as obs:
+        hits = _search_or_rerank(query, k, mode, rerank)
+        obs.update(output=[_trace_view(h) for h in hits])
+        return hits
+
+
+def _search_or_rerank(query: str, k: int, mode: str, rerank: bool) -> list[Hit]:
     col = collection()
     count = col.count()
     if count == 0 or k <= 0:
@@ -126,7 +135,25 @@ def search(
     if not rerank:
         return _search(col, query, k, mode, count)
     candidates = _search(col, query, max(k, CANDIDATES), mode, count)
-    return reranking.rerank(query, candidates, k)
+    with tracing.observe(
+        "rerank",
+        input={"candidates": len(candidates)},
+        metadata={"model": reranking.model_name()},  # span에는 model 필드가 없다
+    ) as obs:
+        hits = reranking.rerank(query, candidates, k)
+        obs.update(output=[_trace_view(h) for h in hits])
+        return hits
+
+
+def _trace_view(h: Hit) -> dict:
+    """트레이스에 남길 검색 결과. 본문 전체 대신 출처와 점수, 앞부분만 (트레이스 크기를 줄인다)."""
+    return {
+        "source": h.source,
+        "index": h.index,
+        "distance": h.distance,
+        "score": h.score,
+        "text": h.text[:200],
+    }
 
 
 def _search(col, query: str, k: int, mode: str, count: int) -> list[Hit]:

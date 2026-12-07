@@ -1,0 +1,42 @@
+import pytest
+from langfuse import Langfuse
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from playground import tracing
+
+# 실제 Langfuse 클라이언트를 쓰되 보내기(exporter)를 메모리로 바꿔 네트워크 없이 확인한다.
+# 같은 public_key의 클라이언트는 SDK 안에서 하나로 공유되므로 한 번만 만든다
+EXPORTER = InMemorySpanExporter()
+LANGFUSE = Langfuse(
+    public_key="pk-lf-test",
+    secret_key="sk-lf-test",
+    base_url="http://127.0.0.1:9",
+    span_exporter=EXPORTER,
+)
+
+
+@pytest.fixture(autouse=True)
+def tracing_off():
+    """.env에 Langfuse 키가 있어도 테스트가 트레이스를 보내지 않게 끈다."""
+    tracing.use_client(None)
+    yield
+    tracing.use_client(None)
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    """트레이싱을 켜고, 끝난 단계들을 {이름: 속성}으로 돌려주는 함수를 준다.
+
+    점수(create_score)는 보내지 않고 spans.scores에 모은다.
+    """
+    EXPORTER.clear()
+    scores: list[dict] = []
+    monkeypatch.setattr(LANGFUSE, "create_score", lambda **kw: scores.append(kw))
+    tracing.use_client(LANGFUSE)
+
+    def finished() -> dict[str, dict]:
+        LANGFUSE.flush()
+        return {s.name: dict(s.attributes) for s in EXPORTER.get_finished_spans()}
+
+    finished.scores = scores
+    return finished
