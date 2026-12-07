@@ -25,3 +25,27 @@ jobs:
       - run: uv sync --group dev
       - run: uv run ruff check .
       - run: uv run pytest
+
+  # 검색 평가: 평가 세트로 검색만 채점해(LLM 호출 없음, API 키 불필요) 기준점보다 떨어지면 실패한다.
+  # 청크·검색·임베딩 코드를 바꿨을 때 검색 품질이 조용히 나빠지는 것을 막는다.
+  # 기준점: 청크 400/80, hybrid, k=2에서 hit 85%, MRR 0.78 (docs/progress.md). 바꾸려면 근거를 PR에 남긴다
+  retrieval-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+      CHROMA_PATH: ${{ runner.temp }}/chroma
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra local-embed
+      # 임베딩 모델(약 470MB)을 매번 받지 않게 캐시한다
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ env.EMBEDDING_MODEL }}
+      - run: uv run rag-ingest
+      - run: uv run rag-eval --no-judge --search hybrid -k 2 --min-hit 0.85 --min-mrr 0.75
