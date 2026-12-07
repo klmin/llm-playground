@@ -40,7 +40,7 @@ SCORES = {"correct": 1.0, "partial": 0.5, "wrong": 0.0}
 @dataclass(frozen=True)
 class Item:
     id: str
-    type: str  # single | confusable | multi | unanswerable
+    type: str  # single | confusable | multi | unanswerable | paraphrase
     question: str
     answer: str  # 기대 답
     evidence: list[str] = field(default_factory=list)  # 검색 결과에 있어야 하는 문구

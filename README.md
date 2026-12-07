@@ -65,7 +65,7 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 
 ## 평가
 
-`data/eval/questions.jsonl`의 질문 27개(유형: single, confusable(비슷한 규정이 다른 문서에 있음), multi(여러 문서에 걸침), unanswerable(문서에 없음))로 잰다.
+`data/eval/questions.jsonl`의 질문 37개(유형: single, confusable(비슷한 규정이 다른 문서에 있음), multi(여러 문서에 걸침), unanswerable(문서에 없음), paraphrase(문서와 다른 표현으로 물음))로 잰다.
 
 ```powershell
 uv run rag-eval --no-judge          # 검색만 (LLM 호출 없음)
