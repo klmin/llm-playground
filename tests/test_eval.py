@@ -167,7 +167,8 @@ def test_한도에_걸리면_그때까지만_평가하고_묶어서_채점한다
 def test_저장소의_평가_세트는_읽힌다():
     items = load_items(DEFAULT_QUESTIONS)
     assert len({i.id for i in items}) == len(items)
-    assert {i.type for i in items} <= {"single", "confusable", "multi", "unanswerable"}
+    types = {"single", "confusable", "multi", "unanswerable", "paraphrase"}
+    assert {i.type for i in items} <= types
 
 
 def test_평가_세트의_근거_문구는_실제_문서에_있다():

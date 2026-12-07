@@ -25,3 +25,13 @@
 {"id": "none-01", "type": "unanswerable", "question": "육아휴직은 최대 몇 년이야?", "answer": "문서에 없다", "evidence": []}
 {"id": "none-02", "type": "unanswerable", "question": "사내 식당 점심 가격은 얼마야?", "answer": "문서에 없다", "evidence": []}
 {"id": "none-03", "type": "unanswerable", "question": "연봉 협상은 몇 월에 해?", "answer": "문서에 없다", "evidence": []}
+{"id": "para-01", "type": "paraphrase", "question": "아파서 쉬면 월급 안 깎이고 며칠 쉴 수 있어?", "answer": "병가는 1년에 최대 10일까지 유급", "evidence": ["최대 10일까지 유급"]}
+{"id": "para-02", "type": "paraphrase", "question": "집에서 일하는 건 한 주에 몇 번 돼?", "answer": "팀장 승인을 받아 주 2회까지 재택근무", "evidence": ["주 2회까지 재택근무"]}
+{"id": "para-03", "type": "paraphrase", "question": "로그인 암호 길이 규칙이 뭐야?", "answer": "12자 이상", "evidence": ["12자 이상"]}
+{"id": "para-04", "type": "paraphrase", "question": "업무용 컴퓨터가 없어졌어. 어떻게 해?", "answer": "1시간 안에 보안팀(내선 1234)에 신고한다", "evidence": ["1시간 안에 보안팀"]}
+{"id": "para-05", "type": "paraphrase", "question": "올해 못 쓴 휴가는 해가 바뀌면 어떻게 돼?", "answer": "다음 해 3월 31일까지 이월되고 그 뒤에는 사라진다", "evidence": ["3월 31일까지 이월"]}
+{"id": "para-06", "type": "paraphrase", "question": "부산 가서 호텔 잡으면 하룻밤에 얼마까지 회사가 내줘?", "answer": "국내 출장 숙박비는 1박에 10만 원까지", "evidence": ["1박에 10만 원"]}
+{"id": "para-07", "type": "paraphrase", "question": "장가가면 회사에서 뭐 받아?", "answer": "경조 휴가 5일과 축하금 100만 원", "evidence": ["축하금 100만 원"]}
+{"id": "para-08", "type": "paraphrase", "question": "늦게까지 일하고 집에 갈 때 차비 나와?", "answer": "밤 10시 이후 퇴근하면 택시비를 실비로 지원한다", "evidence": ["택시비를 실비로"]}
+{"id": "para-09", "type": "paraphrase", "question": "외국 가는 비행기가 엄청 오래 걸리면 더 좋은 자리 앉아도 돼?", "answer": "비행시간이 10시간을 넘으면 프리미엄 이코노미까지 허용", "evidence": ["프리미엄 이코노미까지 허용"]}
+{"id": "para-10", "type": "paraphrase", "question": "챗봇에 손님 명단 붙여넣고 정리시켜도 돼?", "answer": "고객 정보는 회사가 승인하지 않은 외부 AI 서비스에 입력하면 안 된다", "evidence": ["승인하지 않은 외부 AI 서비스"]}
