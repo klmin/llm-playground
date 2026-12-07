@@ -34,7 +34,6 @@ jobs:
     timeout-minutes: 20
     env:
       EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
-      CHROMA_PATH: ${{ runner.temp }}/chroma
       HF_HUB_DISABLE_TELEMETRY: "1"
     steps:
       - uses: actions/checkout@v4
@@ -47,5 +46,10 @@ jobs:
         with:
           path: ~/.cache/huggingface
           key: hf-${{ env.EMBEDDING_MODEL }}
+      # runner 컨텍스트는 작업(job) 단위 env에서 쓸 수 없어 스텝마다 둔다
       - run: uv run rag-ingest
+        env:
+          CHROMA_PATH: ${{ runner.temp }}/chroma
       - run: uv run rag-eval --no-judge --search hybrid -k 2 --min-hit 0.85 --min-mrr 0.75
+        env:
+          CHROMA_PATH: ${{ runner.temp }}/chroma
