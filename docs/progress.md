@@ -16,6 +16,7 @@
 | [#9](https://github.com/klmin/llm-playground/pull/9) | LangGraph 에이전트(`wf-graph`)와 그래프용 한 턴 `llm.chat` |
 | [#10](https://github.com/klmin/llm-playground/pull/10) | MCP 티켓 서버(`tickets-mcp`), 쓰기 도구 사람 승인(`interrupt`), 가드레일 |
 | [#11](https://github.com/klmin/llm-playground/pull/11) | 에이전트 API(`agent-api`): SSE 이벤트, HTTP 승인 |
+| [#12](https://github.com/klmin/llm-playground/pull/12) | Kafka 비동기 작업(`jobs-api`, `jobs-worker`), SQLite 체크포인터 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
