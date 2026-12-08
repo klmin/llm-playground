@@ -134,7 +134,8 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
    - ~~6-1. SSE 에이전트 API~~ (`agent-api`, README 「에이전트 API」). 승인이 필요하면 스트림을 끝내고 `POST /runs/{id}/approval`로 이어 간다. 테스트에서 `"yes"`가 `true`로 받아들여지는 것을 잡아 `StrictBool`로 막았다. 실제 모델로는 못 돌려 봤다(키 없음)
    - ~~6-2. Kafka 비동기 작업 + SQLite 체크포인터~~ (`jobs-api`, `jobs-worker`, README 「Kafka 비동기 작업」). 최소 한 번 전달을 조건부 상태 전이로 걸러 중복 실행을 막는다. Docker Kafka(`docker compose up -d kafka`)에 가짜 모델을 붙여 승인 → 작업자 재시작 → 이어 가기를 확인했다. 작업자가 승인 이벤트를 받자마자 스트림을 빠져나오면 체크포인트가 저장되지 않는 것을 테스트에서 잡았다. 실제 모델로는 못 돌려 봤다(키 없음)
    - ~~6-3. OpenTelemetry~~ (`telemetry.py`, README 「OpenTelemetry」). Kafka 헤더로 트레이스를 이어 `jobs-api` → Kafka → `jobs-worker` → 모델·도구가 한 트레이스가 된다. Docker Jaeger에 실제 두 프로세스를 띄워 확인했다. 모델 폴백보다 먼저 한 이유: 폴백은 실제 API의 한도·오류 응답을 봐야 하는데 키가 없고, 이쪽은 끝까지 확인할 수 있어서
-   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍), 회사 간 모델 폴백(Claude ↔ Gemini), 처리에 계속 실패하는 메시지를 따로 빼는 DLQ
+   - ~~6-4. DLQ~~ (`jobs-dlq`, README 「DLQ」). 처리에 계속 실패하는 메시지는 3번 해 보고 `<topic>.dlq`로 옮겨 뒤의 메시지가 막히지 않게 한다. 고친 뒤 `--replay`로 작업 상태를 되돌려 다시 넣는다. Docker Kafka로 독 메시지 → DLQ → 다시 넣기 → 완료를 확인했다
+   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍), 회사 간 모델 폴백(Claude ↔ Gemini). 둘 다 실제 API 응답을 봐야 해서 키가 생기면 한다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

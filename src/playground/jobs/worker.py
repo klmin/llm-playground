@@ -158,6 +158,22 @@ async def _saved_outcome(graph: Any, config: dict[str, Any]) -> dict[str, Any] |
     return None
 
 
+# DLQ로 옮긴 작업의 오류. jobs-dlq가 이 표시가 있는 작업만 다시 넣는다
+DEAD_LETTERED = "처리에 계속 실패해 DLQ로 옮겼습니다"
+
+
+async def dead_lettered(message: dict[str, Any], error_type: str, db_path: str) -> None:
+    """DLQ로 옮긴 메시지의 작업을 failed로 둔다. 그대로 두면 상태가 running 등에 멈춰 있다."""
+    job_id = message.get("job_id")
+    if not isinstance(job_id, str):
+        return
+    error = f"{DEAD_LETTERED} ({error_type})"
+    with closing(store.connect(db_path)) as conn:
+        for status in ("queued", "running", "resuming"):
+            if store.transition(conn, job_id, expect=status, to="failed", error=error):
+                return
+
+
 async def amain() -> None:
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -170,7 +186,10 @@ async def amain() -> None:
         tools = await graph_agent.default_tools(stack)
         graph = graph_agent.build(tools, checkpointer=checkpointer)
         log.info("작업을 기다립니다 (%s, topic %s)", bus.bootstrap(), bus.topic())
-        await bus.consume(lambda message: handle(message, graph=graph, db_path=db_path))
+        await bus.consume(
+            lambda message: handle(message, graph=graph, db_path=db_path),
+            on_dead=lambda message, error_type: dead_lettered(message, error_type, db_path),
+        )
 
 
 def main() -> None:

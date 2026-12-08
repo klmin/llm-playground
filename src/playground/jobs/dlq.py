@@ -1,0 +1,170 @@
+"""DLQ(<topic>.dlq)에 옮겨진 메시지를 보고, 원인을 고친 뒤 다시 넣는다.
+
+    uv run jobs-dlq                  # 목록: offset, 이유, 예외 종류, 원래 위치, 메시지
+    uv run jobs-dlq --replay 3 5     # DLQ offset 3, 5의 메시지를 원래 토픽에 다시 넣는다
+
+다시 넣을 때 작업 상태를 DLQ로 옮기기 전으로 되돌린다(start → queued, resume → resuming).
+그대로 넣으면 작업이 failed라 작업자가 이미 끝난 작업으로 보고 건너뛴다. DLQ로 옮겨진 작업
+(오류가 worker.DEAD_LETTERED로 시작)만 되돌린다. 모델 오류 등으로 정상적으로 실패한 작업은
+다시 돌리지 않는다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from contextlib import closing
+from dataclasses import dataclass
+from typing import Any
+
+from playground.jobs import bus, store, worker
+
+
+@dataclass(frozen=True)
+class Dead:
+    offset: int
+    key: str | None
+    value: bytes
+    headers: dict[str, str]
+
+
+async def read_all(timeout_ms: int = 3000) -> list[Dead]:
+    """DLQ를 처음부터 끝까지 읽는다. 커밋하지 않는다(그룹 없이 읽어 작업자에 영향이 없다)."""
+    from aiokafka import AIOKafkaConsumer, TopicPartition
+
+    name = bus.dlq_topic()
+    partitions = await _partitions(name)
+    if not partitions:
+        return []  # DLQ가 아직 없다(옮긴 적 없음)
+    tps = [TopicPartition(name, p) for p in partitions]
+    consumer = AIOKafkaConsumer(
+        bootstrap_servers=bus.bootstrap(), group_id=None, enable_auto_commit=False
+    )
+    await consumer.start()
+    try:
+        consumer.assign(tps)
+        await consumer.seek_to_beginning(*tps)
+        ends = await consumer.end_offsets(tps)
+        out: list[Dead] = []
+
+        async def unread() -> bool:
+            return any([await consumer.position(tp) < ends[tp] for tp in tps])
+
+        while await unread():
+            batch = await consumer.getmany(timeout_ms=timeout_ms)
+            if not batch:
+                break
+            for records in batch.values():
+                for r in records:
+                    headers = {k: v.decode(errors="replace") for k, v in r.headers or ()}
+                    key = r.key.decode(errors="replace") if r.key else None
+                    out.append(Dead(r.offset, key, r.value, headers))
+        return sorted(out, key=lambda d: d.offset)
+    finally:
+        await consumer.stop()
+
+
+async def _partitions(name: str) -> list[int]:
+    """토픽의 파티션 번호. 토픽이 없으면 빈 목록 (그룹 없는 consumer는 메타데이터를 받지 않는다)"""
+    from aiokafka.admin import AIOKafkaAdminClient
+
+    admin = AIOKafkaAdminClient(bootstrap_servers=bus.bootstrap())
+    await admin.start()
+    try:
+        [info] = await admin.describe_topics([name])
+    finally:
+        await admin.close()
+    if info["error_code"] != 0:  # 3: 없는 토픽
+        return []
+    return sorted(p["partition"] for p in info["partitions"])
+
+
+def _message(dead: Dead) -> dict[str, Any] | None:
+    try:
+        message = json.loads(dead.value)
+    except (TypeError, ValueError):
+        return None
+    return message if isinstance(message, dict) else None
+
+
+_RESET_TO = {"start": "queued", "resume": "resuming"}
+
+
+def reset_job(conn: Any, message: dict[str, Any]) -> str | None:
+    """DLQ로 옮겨져 failed가 된 작업을 옮기기 전 상태로 되돌린다. 되돌렸으면 그 상태."""
+    job_id, to = message.get("job_id"), _RESET_TO.get(message.get("type"))
+    if not isinstance(job_id, str) or to is None:
+        return None
+    job = store.get(conn, job_id)
+    if job is None or not (job["error"] or "").startswith(worker.DEAD_LETTERED):
+        return None
+    if to == "resuming":
+        # 그 사이 다른 승인을 기다리게 됐다면 되돌리지 않는다
+        approval_id = message.get("approval_id")
+        if (job["approval"] or {}).get("id") != approval_id:
+            return None
+    if store.transition(conn, job_id, expect="failed", to=to, error=None):
+        return to
+    return None
+
+
+async def replay(offsets: set[int], db_path: str) -> list[str]:
+    """고른 offset의 메시지를 원래 토픽에 다시 넣는다. 결과 한 줄씩."""
+    lines = []
+    chosen = [d for d in await read_all() if d.offset in offsets]
+    missing = offsets - {d.offset for d in chosen}
+    lines += [f"{o}: DLQ에 없음" for o in sorted(missing)]
+    async with bus.producer() as publish:
+        for dead in chosen:
+            message = _message(dead)
+            if message is None or not isinstance(message.get("job_id"), str):
+                lines.append(f"{dead.offset}: 읽을 수 없는 메시지라 다시 넣지 않음")
+                continue
+            with closing(store.connect(db_path)) as conn:
+                to = reset_job(conn, message)
+            if to is None:
+                lines.append(
+                    f"{dead.offset}: 작업 상태를 되돌릴 수 없어 넣지 않음"
+                    " (이미 처리됐거나 다른 실패)"
+                )
+                continue
+            try:
+                await publish(message)
+            except Exception as e:
+                # 넣지 못했으면 다시 시도할 수 있게 failed로 되돌린다
+                with closing(store.connect(db_path)) as conn:
+                    error = f"{worker.DEAD_LETTERED} (다시 넣기 실패)"
+                    store.transition(conn, message["job_id"], expect=to, to="failed", error=error)
+                lines.append(f"{dead.offset}: 넣지 못함 ({type(e).__name__})")
+                continue
+            lines.append(f"{dead.offset}: 다시 넣음 (작업 {message['job_id']} → {to})")
+    return lines
+
+
+def describe(dead: Dead) -> str:
+    h = dead.headers
+    origin = f"{h.get('dlq.topic')}[{h.get('dlq.partition')}]@{h.get('dlq.offset')}"
+    reason = h.get("dlq.reason", "?")
+    if h.get("dlq.error_type"):
+        reason += f" ({h['dlq.error_type']}, {h.get('dlq.attempts')}회)"
+    return f"{dead.offset}: {reason}  {origin}  {dead.value[:200].decode(errors='replace')}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--replay", type=int, nargs="+", metavar="OFFSET", help="다시 넣을 offset")
+    args = parser.parse_args()
+    if args.replay:
+        for line in asyncio.run(replay(set(args.replay), worker.jobs_db())):
+            print(line)
+        return
+    deads = asyncio.run(read_all())
+    if not deads:
+        print(f"{bus.dlq_topic()}: 비어 있음")
+    for dead in deads:
+        print(describe(dead))
+
+
+if __name__ == "__main__":
+    main()

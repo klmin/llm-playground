@@ -14,6 +14,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `agent-api` | `wf-graph` 에이전트를 HTTP로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
 | `jobs-api` | 작업을 Kafka에 넣고 상태를 보는 API. 에이전트는 돌리지 않는다 | `src/playground/jobs/api.py` |
 | `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
+| `jobs-dlq` | 처리에 계속 실패해 DLQ로 옮겨진 메시지를 보고, 고친 뒤 다시 넣는다 | `src/playground/jobs/dlq.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 
 ## 준비
@@ -145,6 +146,22 @@ curl.exe -X POST localhost:8001/jobs/<job_id>/approval -H "Content-Type: applica
 - **승인 중복:** API가 `waiting_approval` → `resuming`을 먼저 바꾸므로 같은 승인을 두 번 보내면 두 번째는 409. 메시지를 보내지 못하면 상태를 되돌리고 503
 - **작업자 재시작:** 체크포인터가 SQLite라 작업자가 다시 떠도 승인을 기다리던 작업을 이어 간다. 처리 도중 죽었다면 체크포인트에서 이어 가고(첫 체크포인트 전이면 질문으로 처음부터, 이미 끝났으면 저장된 답·승인 요청으로 상태를 확정), 도구 노드 도중이었다면 그 도구가 다시 돈다(쓰기 도구는 한 번 더 실행될 수 있다)
 - 상태를 바꾸기 전에 그래프 스트림을 끝까지 읽는다. 멈춤 이벤트를 받자마자 빠져나오면 체크포인트가 다 저장되기 전에 끊겨 승인 뒤 이어 가지 못한다(테스트에서 잡았다)
+
+#### DLQ (처리에 계속 실패하는 메시지)
+
+모델 오류처럼 예상한 실패는 작업을 `failed`로 두고 끝난다. 그 밖의 예외(DB 잠김, 버그 등)로 처리 자체가 실패하면 그대로는 커밋하지 못해, 작업자가 재시작할 때마다 같은 메시지에서 멈추고 뒤의 메시지도 모두 막힌다. 그래서:
+
+1. 1초, 2초 기다리며 다시 한다(모두 3번, `bus.MAX_ATTEMPTS`)
+2. 그래도 안 되면 원래 메시지를 그대로 `<topic>.dlq`에 옮기고 커밋한다. 헤더에 이유(`dlq.reason`), 예외 종류, 시도 횟수, 원래 위치를 적는다. JSON이 아닌 메시지는 다시 하지 않고 바로 옮긴다
+3. 작업은 `failed`(오류: "처리에 계속 실패해 DLQ로 옮겼습니다")로 둔다
+4. DLQ로 옮기지 못하면 커밋하지 않고 멈춘다(메시지를 잃지 않게)
+
+```powershell
+uv run jobs-dlq                  # 0: handler_error (OSError, 3회)  agent-jobs[0]@12  {"type": "start", ...}
+uv run jobs-dlq --replay 0       # 원인을 고친 뒤 다시 넣는다
+```
+
+다시 넣으면 작업 상태를 옮기기 전으로 되돌린다(start → `queued`, resume → `resuming`). DLQ로 옮겨진 작업만 되돌리므로, 모델 오류로 정상적으로 실패한 작업이나 이미 다시 넣은 작업은 다시 돌지 않는다.
 
 ## 평가
 

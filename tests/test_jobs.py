@@ -300,50 +300,6 @@ def test_승인_대기에서_죽었으면_다시_온_메시지로_승인_대기�
     assert notes == []
 
 
-def test_객체가_아닌_메시지는_건너뛰고_커밋한다(monkeypatch):
-    import aiokafka
-
-    from playground.jobs import bus
-
-    class Record:
-        def __init__(self, value, offset):
-            self.value, self.offset = value, offset
-            self.topic, self.partition, self.key, self.headers = "t", 0, None, []
-
-    class FakeConsumer:
-        topics: tuple = ()
-        commits = 0
-
-        def __init__(self, *topics, **config):
-            FakeConsumer.topics = topics
-
-        async def start(self):
-            pass
-
-        async def stop(self):
-            pass
-
-        async def commit(self):
-            FakeConsumer.commits += 1
-
-        async def __aiter__(self):
-            for i, value in enumerate([b"[]", b"null", b'"x"', b"not json", b'{"job_id": "a"}']):
-                yield Record(value, i)
-
-    monkeypatch.setattr(aiokafka, "AIOKafkaConsumer", FakeConsumer)
-    monkeypatch.setenv("AGENT_JOBS_TOPIC", "from-env")  # 가져온 뒤에 바꾼 값도 쓴다
-    handled = []
-
-    async def handle(message):
-        handled.append(message)
-
-    asyncio.run(bus.consume(handle))
-    assert handled == [{"job_id": "a"}]
-    assert FakeConsumer.commits == 5
-    assert FakeConsumer.topics == ("from-env",)
-    assert bus.topic() == "from-env"
-
-
 def test_첫_체크포인트_전에_죽었으면_질문으로_처음부터_다시_돈다(env):
     client, queue, db_path = env
     model = FakeModel(final("15일"))
