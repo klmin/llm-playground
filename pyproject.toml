@@ -9,6 +9,7 @@ dependencies = [
     "google-genai>=1.0",
     "langfuse>=5",
     "langgraph>=1",
+    "mcp>=1",
     "python-dotenv>=1.0",
 ]
 
@@ -23,6 +24,7 @@ rag-eval = "playground.rag.eval:main"
 wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
 wf-graph = "playground.workflows.graph_agent:main"
+tickets-mcp = "playground.tickets.server:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]

@@ -1,13 +1,19 @@
-"""LangGraph 에이전트와 한 턴 chat (가짜 모델·가짜 SDK 응답으로, API 호출 없음)."""
+"""LangGraph 에이전트: 도구 루프, 사람 승인, 상한, MCP 티켓 도구 (가짜 모델, API 호출 없음).
 
-from types import SimpleNamespace as NS
+MCP 서버는 프로세스 안에서 바로 붙인다(mcp.Client(server)). 네트워크·하위 프로세스 없음.
+"""
+
+import asyncio
+import json
 
 import pytest
-from anthropic.types.beta import BetaMessage
-from google.genai import types
+from mcp import Client
 
 from playground import llm
-from playground.workflows import graph_agent
+from playground.tickets import db
+from playground.tickets.server import create_server
+from playground.workflows import agent_tools, graph_agent
+from playground.workflows.agent_tools import local_tool
 
 
 @pytest.fixture(autouse=True)
@@ -25,8 +31,21 @@ def find(query: str) -> str:
     return f"{query}에 대한 발췌"
 
 
+written: list[str] = []
+
+
+def write_note(text: str) -> str:
+    """메모를 남긴다 (쓰기 도구).
+
+    Args:
+        text: 내용.
+    """
+    written.append(text)
+    return "저장함"
+
+
 class FakeModel:
-    """정해 둔 턴을 차례로 돌려주고, 받은 대화 기록을 남긴다."""
+    """정해 둔 턴을 차례로 돌려주고(마지막 턴은 계속 반복), 받은 대화 기록을 남긴다."""
 
     def __init__(self, *turns: llm.Turn) -> None:
         self.turns = list(turns)
@@ -36,6 +55,10 @@ class FakeModel:
         self.seen.append(list(messages))
         self.tools = tools
         return self.turns.pop(0) if len(self.turns) > 1 else self.turns[0]
+
+    def results(self, turn: int) -> list[dict]:
+        """turn번째 호출 때 받은 마지막 메시지(= 직전 도구 결과)."""
+        return self.seen[turn][-1]["content"]
 
 
 def calls(*pairs) -> llm.Turn:
@@ -47,17 +70,29 @@ def final(text: str) -> llm.Turn:
     return llm.Turn(text, [], {"role": "assistant", "content": text})
 
 
+def approve_all(answer: bool, asked: list | None = None):
+    async def approver(pending):
+        if asked is not None:
+            asked.extend(pending)
+        return [answer] * len(pending)
+
+    return approver
+
+
+def run(graph, question="?", **kwargs) -> str:
+    return asyncio.run(graph_agent.run(question, graph, **kwargs))
+
+
 def test_도구를_부른_뒤_결과를_보고_답한다():
     model = FakeModel(calls(("find", {"query": "연차"})), final("연차는 15일 [1]"))
-    graph = graph_agent.build([find], chat=model)
+    graph = graph_agent.build([local_tool(find)], chat=model)
     seen_calls = []
-    answer = graph_agent.run("연차?", graph, lambda name, args: seen_calls.append((name, args)))
+    answer = run(graph, on_tool_call=lambda name, args: seen_calls.append((name, args)))
 
     assert answer == "연차는 15일 [1]"
     assert seen_calls == [("find", {"query": "연차"})]
     assert [t.name for t in model.tools] == ["find"]
-    results = model.seen[1][-1]["content"]  # 두 번째 호출의 마지막 메시지 = 도구 결과
-    assert results == [
+    assert model.results(1) == [
         {
             "type": "tool_result",
             "tool_use_id": "id-0",
@@ -69,8 +104,8 @@ def test_도구를_부른_뒤_결과를_보고_답한다():
 
 def test_없는_도구와_잘못된_인자는_실패로_돌려주고_계속한다():
     model = FakeModel(calls(("nope", {}), ("find", {"wrong": 1})), final("못 찾음"))
-    assert graph_agent.run("?", graph_agent.build([find], chat=model)) == "못 찾음"
-    results = model.seen[1][-1]["content"]
+    assert run(graph_agent.build([local_tool(find)], chat=model)) == "못 찾음"
+    results = model.results(1)
     assert [r["is_error"] for r in results] == [True, True]
     assert [r["tool_use_id"] for r in results] == ["id-0", "id-1"]  # 호출마다 결과 하나
     assert "있는 도구: find" in results[0]["content"]
@@ -80,111 +115,131 @@ def test_없는_도구와_잘못된_인자는_실패로_돌려주고_계속한�
 @pytest.mark.parametrize("max_turns", [2, 20])
 def test_도구만_계속_부르면_상한에서_멈춘다(max_turns):
     model = FakeModel(calls(("find", {"query": "또"})))
-    graph = graph_agent.build([find], chat=model, max_turns=max_turns)
+    graph = graph_agent.build([local_tool(find)], chat=model, max_turns=max_turns)
     # LangGraph 자체 상한(GraphRecursionError)이 아니라 우리 상한에 걸려야 한다
     with pytest.raises(llm.LLMError, match="반복 상한"):
-        graph_agent.run("?", graph)
+        run(graph)
     assert len(model.seen) == max_turns
 
 
-def test_도구_설명은_타입_힌트와_docstring에서_만든다():
-    tool = llm.Tool.from_function(find)
-    assert tool.name == "find"
-    assert tool.description.startswith("문서를 찾는다")
-    assert tool.input_schema["properties"]["query"]["description"] == "검색어."
-    assert tool.input_schema["required"] == ["query"]
+def test_쓰기_도구는_승인하면_실행한다():
+    written.clear()
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("남겼습니다"))
+    graph = graph_agent.build([local_tool(write_note, read_only=False)], chat=model)
+    asked: list = []
+    assert run(graph, approver=approve_all(True, asked)) == "남겼습니다"
+    assert asked == [{"name": "write_note", "args": {"text": "메모"}}]
+    assert written == ["메모"]
 
 
-def test_gemini_도구_결과는_id가_없으면_이름으로_짝짓는다(monkeypatch):
-    monkeypatch.setattr(llm, "PROVIDER", "gemini")
-    message = llm.tool_results_message(
-        [(llm.ToolCall("", "find", {}), "결과", False), (llm.ToolCall("c1", "find", {}), "x", True)]
+def test_쓰기_도구를_거절하면_실행하지_않고_모델에_알린다():
+    written.clear()
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("거절됐습니다"))
+    graph = graph_agent.build([local_tool(write_note, read_only=False)], chat=model)
+    assert run(graph, approver=approve_all(False)) == "거절됐습니다"
+    assert written == []
+    assert model.results(1)[0]["is_error"] is True
+    assert model.results(1)[0]["content"] == graph_agent.DENIED
+
+
+def test_승인할_사람이_없으면_쓰기는_거절한다():
+    written.clear()
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("끝"))
+    graph = graph_agent.build([local_tool(write_note, read_only=False)], chat=model)
+    run(graph)  # approver 없음
+    assert written == []
+
+
+def test_읽기_도구는_묻지_않고_한_턴에_섞이면_쓰기만_묻는다():
+    written.clear()
+    model = FakeModel(
+        calls(("find", {"query": "연차"}), ("write_note", {"text": "메모"})), final("끝")
     )
-    assert message["parts"] == [
-        {"function_response": {"name": "find", "response": {"result": "결과"}}},
-        {"function_response": {"name": "find", "response": {"error": "x"}, "id": "c1"}},
-    ]
-    types.Content.model_validate(message)  # SDK가 받는 형식인지
+    tools = [local_tool(find), local_tool(write_note, read_only=False)]
+    asked: list = []
+    run(graph_agent.build(tools, chat=model), approver=approve_all(False, asked))
+    assert [a["name"] for a in asked] == ["write_note"]
+    assert [r["is_error"] for r in model.results(1)] == [False, True]
 
 
-def test_claude_한_턴은_도구_호출과_보낼_메시지를_꺼낸다(monkeypatch):
-    response = BetaMessage.model_validate(
-        {
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-test",
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 10, "output_tokens": 3},
-            "content": [
-                {"type": "thinking", "thinking": "찾아보자", "signature": "sig"},
-                {"type": "text", "text": "찾아볼게요"},
-                {"type": "tool_use", "id": "toolu_1", "name": "find", "input": {"query": "연차"}},
-            ],
-        }
+def test_도구_결과가_길면_잘라서_돌려준다(monkeypatch):
+    monkeypatch.setattr(agent_tools, "MAX_RESULT_CHARS", 10)
+    model = FakeModel(calls(("find", {"query": "아주 긴 검색어입니다"})), final("끝"))
+    run(graph_agent.build([local_tool(find)], chat=model))
+    content = model.results(1)[0]["content"]
+    assert content.startswith("아주 긴 검색어입니")
+    assert "잘랐습니다" in content
+
+
+# ---------------------------------------------------------------- MCP 티켓 도구
+
+
+def run_with_tickets(tmp_path, model, *, approve: bool, allow=graph_agent.TICKET_TOOLS):
+    async def go():
+        async with Client(create_server(tmp_path / "t.db")) as client:
+            tools = await agent_tools.mcp_tools(client, allow=allow)
+            graph = graph_agent.build(tools, chat=model)
+            return tools, await graph_agent.run("?", graph, approver=approve_all(approve))
+
+    return asyncio.run(go())
+
+
+def test_MCP_도구는_서버의_readOnlyHint를_따른다(tmp_path):
+    tools, _ = run_with_tickets(tmp_path, FakeModel(final("끝")), approve=False)
+    read_only = {t.spec.name: t.read_only for t in tools}
+    assert read_only == {
+        "search_tickets": True,
+        "get_ticket": True,
+        "create_ticket": False,
+        "update_ticket_status": False,
+    }
+    schema = next(t.spec for t in tools if t.spec.name == "create_ticket").input_schema
+    assert schema["properties"]["priority"]["enum"] == ["low", "normal", "high", "urgent"]
+
+
+def test_허용_목록에_없는_MCP_도구는_모델에_보이지_않는다(tmp_path):
+    model = FakeModel(final("끝"))
+    run_with_tickets(tmp_path, model, approve=False, allow=["search_tickets"])
+    assert [t.name for t in model.tools] == ["search_tickets"]
+
+
+def test_승인하면_MCP로_티켓_상태를_바꾼다(tmp_path):
+    model = FakeModel(
+        calls(
+            ("update_ticket_status", {"ticket_id": 1, "status": "in_progress", "comment": "확인"})
+        ),
+        final("바꿨습니다"),
     )
-    sent = {}
-
-    def create(**kwargs):
-        sent.update(kwargs)
-        return response
-
-    monkeypatch.setattr(llm, "_claude", lambda: NS(beta=NS(messages=NS(create=create))))
-    tools = [llm.Tool.from_function(find)]
-    turn = llm.chat([llm.user_message("연차?")], system="규칙", tools=tools)
-
-    assert turn.text == "찾아볼게요"
-    assert turn.tool_calls == [llm.ToolCall("toolu_1", "find", {"query": "연차"})]
-    assert sent["tools"][0]["name"] == "find"
-    # thinking 블록(서명 포함)까지 그대로 다음 요청에 돌려준다
-    assert turn.message["role"] == "assistant"
-    assert [b["type"] for b in turn.message["content"]] == ["thinking", "text", "tool_use"]
-    assert turn.message["content"][0]["signature"] == "sig"
+    _, answer = run_with_tickets(tmp_path, model, approve=True)
+    assert answer == "바꿨습니다"
+    result = json.loads(model.results(1)[0]["content"])
+    assert result["status"] == "in_progress"
+    ticket = db.get(db.connect(tmp_path / "t.db"), 1)
+    assert ticket["status"] == "in_progress"
+    assert [c["body"] for c in ticket["comments"]] == ["확인"]
 
 
-def test_claude_한_턴도_거절이면_에러(monkeypatch):
-    response = BetaMessage.model_validate(
-        {
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-test",
-            "stop_reason": "refusal",
-            "usage": {"input_tokens": 10, "output_tokens": 0},
-            "content": [],
-        }
+def test_거절하면_MCP_티켓은_그대로다(tmp_path):
+    model = FakeModel(
+        calls(("create_ticket", {"title": "새 티켓", "description": "내용"})), final("끝")
     )
-    client = NS(beta=NS(messages=NS(create=lambda **kw: response)))
-    monkeypatch.setattr(llm, "_claude", lambda: client)
-    with pytest.raises(llm.LLMError, match="거절"):
-        llm.chat([llm.user_message("?")], system="", tools=[])
+    run_with_tickets(tmp_path, model, approve=False)
+    titles = [t["title"] for t in db.search(db.connect(tmp_path / "t.db"))]
+    assert "새 티켓" not in titles
 
 
-def test_gemini_한_턴은_서명을_지켜_돌려준다(monkeypatch):
-    monkeypatch.setattr(llm, "PROVIDER", "gemini")
-    response = types.GenerateContentResponse(
-        candidates=[
-            types.Candidate(
-                finish_reason=types.FinishReason.STOP,
-                content=types.Content(
-                    role="model",
-                    parts=[
-                        types.Part(text="생각 중", thought=True),
-                        types.Part(text="찾아볼게요"),
-                        types.Part(
-                            function_call=types.FunctionCall(name="find", args={"query": "연차"}),
-                            thought_signature=b"\x00sig",
-                        ),
-                    ],
-                ),
-            )
-        ]
+def test_서버가_거부한_입력은_실패로_돌려준다(tmp_path):
+    model = FakeModel(
+        calls(
+            ("get_ticket", {"ticket_id": 999}),
+            ("search_tickets", {"status": "모름"}),
+            ("create_ticket", {"title": "키", "description": "sk-ant-api03-abcdefghijklmnopqrstu"}),
+        ),
+        final("끝"),
     )
-    client = NS(models=NS(generate_content=lambda **kw: response))
-    monkeypatch.setattr(llm, "_gemini", lambda: client)
-    turn = llm.chat([llm.user_message("연차?")], system="", tools=[llm.Tool.from_function(find)])
-
-    assert turn.text == "찾아볼게요"  # 생각(thought) 조각은 답에서 뺀다
-    assert turn.tool_calls == [llm.ToolCall("", "find", {"query": "연차"})]
-    restored = types.Content.model_validate(turn.message)
-    assert restored.parts[2].thought_signature == b"\x00sig"
+    run_with_tickets(tmp_path, model, approve=True)
+    results = model.results(1)
+    assert [r["is_error"] for r in results] == [True, True, True]
+    assert "999번 티켓이 없습니다" in results[0]["content"]
+    assert "API 키처럼 보이는 값" in results[2]["content"]
+    assert "sk-ant" not in results[2]["content"]  # 비밀값 자체는 되풀이하지 않는다
