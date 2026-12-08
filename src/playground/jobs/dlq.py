@@ -1,7 +1,7 @@
 """DLQ(<topic>.dlq)에 옮겨진 메시지를 보고, 원인을 고친 뒤 다시 넣는다.
 
-    uv run jobs-dlq                  # 목록: offset, 이유, 예외 종류, 원래 위치, 메시지
-    uv run jobs-dlq --replay 3 5     # DLQ offset 3, 5의 메시지를 원래 토픽에 다시 넣는다
+    uv run jobs-dlq                    # 목록: 파티션:offset, 이유, 예외 종류, 원래 위치, 메시지
+    uv run jobs-dlq --replay 0:3 1:5   # DLQ 파티션 0의 offset 3, 파티션 1의 offset 5를 다시 넣는다
 
 다시 넣을 때 작업 상태를 DLQ로 옮기기 전으로 되돌린다(start → queued, resume → resuming).
 그대로 넣으면 작업이 failed라 작업자가 이미 끝난 작업으로 보고 건너뛴다. DLQ로 옮겨진 작업
@@ -23,10 +23,15 @@ from playground.jobs import bus, store, worker
 
 @dataclass(frozen=True)
 class Dead:
+    partition: int  # DLQ 레코드 자신의 위치. 원래 위치는 headers의 dlq.partition/offset
     offset: int
     key: str | None
-    value: bytes
+    value: bytes | None  # 값이 null인 메시지(tombstone)도 DLQ로 온다
     headers: dict[str, str]
+
+    @property
+    def position(self) -> tuple[int, int]:
+        return self.partition, self.offset
 
 
 async def read_all(timeout_ms: int = 3000) -> list[Dead]:
@@ -59,8 +64,8 @@ async def read_all(timeout_ms: int = 3000) -> list[Dead]:
                 for r in records:
                     headers = {k: v.decode(errors="replace") for k, v in r.headers or ()}
                     key = r.key.decode(errors="replace") if r.key else None
-                    out.append(Dead(r.offset, key, r.value, headers))
-        return sorted(out, key=lambda d: d.offset)
+                    out.append(Dead(r.partition, r.offset, key, r.value, headers))
+        return sorted(out, key=lambda d: d.position)
     finally:
         await consumer.stop()
 
@@ -109,23 +114,39 @@ def reset_job(conn: Any, message: dict[str, Any]) -> str | None:
     return None
 
 
-async def replay(offsets: set[int], db_path: str) -> list[str]:
-    """고른 offset의 메시지를 원래 토픽에 다시 넣는다. 결과 한 줄씩."""
+def parse_position(text: str) -> tuple[int, int]:
+    """'파티션:offset'. 파티션마다 offset이 0부터라 offset만으로는 한 메시지를 고를 수 없다"""
+    partition, sep, offset = text.partition(":")
+    if not sep:
+        raise argparse.ArgumentTypeError(f"파티션:offset 꼴이어야 합니다: {text}")
+    try:
+        return int(partition), int(offset)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"파티션:offset 꼴이어야 합니다: {text}") from None
+
+
+def _at(position: tuple[int, int]) -> str:
+    return f"{position[0]}:{position[1]}"
+
+
+async def replay(positions: set[tuple[int, int]], db_path: str) -> list[str]:
+    """고른 (파티션, offset)의 메시지를 원래 토픽에 다시 넣는다. 결과 한 줄씩."""
     lines = []
-    chosen = [d for d in await read_all() if d.offset in offsets]
-    missing = offsets - {d.offset for d in chosen}
-    lines += [f"{o}: DLQ에 없음" for o in sorted(missing)]
+    chosen = [d for d in await read_all() if d.position in positions]
+    missing = positions - {d.position for d in chosen}
+    lines += [f"{_at(p)}: DLQ에 없음" for p in sorted(missing)]
     async with bus.producer() as publish:
         for dead in chosen:
+            at = _at(dead.position)
             message = _message(dead)
             if message is None or not isinstance(message.get("job_id"), str):
-                lines.append(f"{dead.offset}: 읽을 수 없는 메시지라 다시 넣지 않음")
+                lines.append(f"{at}: 읽을 수 없는 메시지라 다시 넣지 않음")
                 continue
             with closing(store.connect(db_path)) as conn:
                 to = reset_job(conn, message)
             if to is None:
                 lines.append(
-                    f"{dead.offset}: 작업 상태를 되돌릴 수 없어 넣지 않음"
+                    f"{at}: 작업 상태를 되돌릴 수 없어 넣지 않음"
                     " (이미 처리됐거나 다른 실패)"
                 )
                 continue
@@ -136,9 +157,9 @@ async def replay(offsets: set[int], db_path: str) -> list[str]:
                 with closing(store.connect(db_path)) as conn:
                     error = f"{worker.DEAD_LETTERED} (다시 넣기 실패)"
                     store.transition(conn, message["job_id"], expect=to, to="failed", error=error)
-                lines.append(f"{dead.offset}: 넣지 못함 ({type(e).__name__})")
+                lines.append(f"{at}: 넣지 못함 ({type(e).__name__})")
                 continue
-            lines.append(f"{dead.offset}: 다시 넣음 (작업 {message['job_id']} → {to})")
+            lines.append(f"{at}: 다시 넣음 (작업 {message['job_id']} → {to})")
     return lines
 
 
@@ -148,12 +169,19 @@ def describe(dead: Dead) -> str:
     reason = h.get("dlq.reason", "?")
     if h.get("dlq.error_type"):
         reason += f" ({h['dlq.error_type']}, {h.get('dlq.attempts')}회)"
-    return f"{dead.offset}: {reason}  {origin}  {dead.value[:200].decode(errors='replace')}"
+    body = "(null)" if dead.value is None else dead.value[:200].decode(errors="replace")
+    return f"{_at(dead.position)}: {reason}  {origin}  {body}"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--replay", type=int, nargs="+", metavar="OFFSET", help="다시 넣을 offset")
+    parser.add_argument(
+        "--replay",
+        type=parse_position,
+        nargs="+",
+        metavar="PARTITION:OFFSET",
+        help="다시 넣을 DLQ 위치 (목록의 맨 앞)",
+    )
     args = parser.parse_args()
     if args.replay:
         for line in asyncio.run(replay(set(args.replay), worker.jobs_db())):

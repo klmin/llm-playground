@@ -157,11 +157,11 @@ curl.exe -X POST localhost:8001/jobs/<job_id>/approval -H "Content-Type: applica
 4. DLQ로 옮기지 못하면 커밋하지 않고 멈춘다(메시지를 잃지 않게)
 
 ```powershell
-uv run jobs-dlq                  # 0: handler_error (OSError, 3회)  agent-jobs[0]@12  {"type": "start", ...}
-uv run jobs-dlq --replay 0       # 원인을 고친 뒤 다시 넣는다
+uv run jobs-dlq                  # 0:0: handler_error (OSError, 3회)  agent-jobs[0]@12  {"type": "start", ...}
+uv run jobs-dlq --replay 0:0     # 원인을 고친 뒤 DLQ 파티션:offset으로 골라 다시 넣는다
 ```
 
-다시 넣으면 작업 상태를 옮기기 전으로 되돌린다(start → `queued`, resume → `resuming`). DLQ로 옮겨진 작업만 되돌리므로, 모델 오류로 정상적으로 실패한 작업이나 이미 다시 넣은 작업은 다시 돌지 않는다.
+다시 넣으면 작업 상태를 옮기기 전으로 되돌린다(start → `queued`, resume → `resuming`). DLQ로 옮겨진 작업만 되돌리므로, 모델 오류로 정상적으로 실패한 작업이나 이미 다시 넣은 작업은 다시 돌지 않는다. 다시 넣은 resume은 체크포인트가 지금 그 승인을 기다릴 때만 결정을 쓴다. 그래프가 이미 다음 승인으로 넘어가 있으면 결정을 버리고 그 승인을 다시 묻는다(예전 결정이 다른 쓰기 도구를 승인하지 않게).
 
 ## 평가
 

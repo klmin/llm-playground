@@ -1,5 +1,6 @@
 """DLQ: 다시 하기, 독 메시지 옮기기, 작업 상태 정리, 다시 넣기 (가짜 Kafka, 네트워크 없음)."""
 
+import argparse
 import asyncio
 import json
 from contextlib import asynccontextmanager, closing
@@ -186,7 +187,8 @@ def test_다시_넣으면_상태를_되돌리고_원래_토픽에_넣는다(tmp_
     approval = {"id": "a1", "calls": []}
     resumed = new_job(db_path, "resuming", approval=approval)
     model_failed = new_job(db_path, "running")
-    for job_id in (started, resumed):
+    other = new_job(db_path, "running")  # 다른 파티션의 같은 offset 0
+    for job_id in (started, resumed, other):
         asyncio.run(worker.dead_lettered({"job_id": job_id}, "OSError", db_path))
     with closing(store.connect(db_path)) as conn:  # 모델 오류로 정상적으로 실패한 작업
         store.transition(conn, model_failed, expect="running", to="failed", error="반복 상한")
@@ -200,9 +202,9 @@ def test_다시_넣으면_상태를_되돌리고_원래_토픽에_넣는다(tmp_
 
     async def read_all():
         return [
-            dlq.Dead(o, None, json.dumps(m).encode() if isinstance(m, dict) else m.encode(), {})
+            dlq.Dead(0, o, None, json.dumps(m).encode() if isinstance(m, dict) else m.encode(), {})
             for o, m in messages.items()
-        ]
+        ] + [dlq.Dead(1, 0, None, json.dumps({"type": "start", "job_id": other}).encode(), {})]
 
     published = []
 
@@ -215,17 +217,33 @@ def test_다시_넣으면_상태를_되돌리고_원래_토픽에_넣는다(tmp_
 
     monkeypatch.setattr(dlq, "read_all", read_all)
     monkeypatch.setattr(bus, "producer", producer)
-    lines = asyncio.run(dlq.replay({0, 1, 2, 3, 9}, db_path))
+    lines = asyncio.run(dlq.replay({(0, 0), (0, 1), (0, 2), (0, 3), (0, 9)}, db_path))
 
     assert published == [messages[0], messages[1]]
     assert get(db_path, started)["status"] == "queued"
     assert get(db_path, started)["error"] is None
     assert get(db_path, resumed)["status"] == "resuming"
     assert get(db_path, model_failed)["status"] == "failed"  # 다시 돌리지 않는다
-    assert lines[0] == "9: DLQ에 없음"
+    assert get(db_path, other)["status"] == "failed"  # 고르지 않은 파티션은 건드리지 않는다
+    assert lines[0] == "0:9: DLQ에 없음"
     assert "되돌릴 수 없어" in lines[3] and "읽을 수 없는" in lines[4]
 
     # 한 번 더 넣어도 이미 되돌렸으므로 다시 넣지 않는다
     published.clear()
-    asyncio.run(dlq.replay({0}, db_path))
+    asyncio.run(dlq.replay({(0, 0)}, db_path))
     assert published == []
+
+
+def test_목록은_null_메시지도_보이고_위치는_파티션과_offset이다():
+    headers = {
+        "dlq.reason": "invalid_message",
+        "dlq.topic": "t",
+        "dlq.partition": "2",
+        "dlq.offset": "7",
+    }
+    assert (
+        dlq.describe(dlq.Dead(1, 4, None, None, headers)) == "1:4: invalid_message  t[2]@7  (null)"
+    )
+    assert dlq.parse_position("1:4") == (1, 4)
+    with pytest.raises(argparse.ArgumentTypeError):
+        dlq.parse_position("4")

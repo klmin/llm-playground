@@ -312,3 +312,33 @@ def test_첫_체크포인트_전에_죽었으면_질문으로_처음부터_다�
     done = job(client, job_id)
     assert (done["status"], done["answer"]) == ("done", "15일")
     assert model.seen[0] == [{"role": "user", "content": "연차?"}]
+
+
+def test_체크포인트가_다른_승인을_기다리면_예전_결정을_쓰지_않는다(env):
+    client, queue, db_path = env
+    model = FakeModel(
+        calls(("write_note", {"text": "첫째"})),
+        calls(("write_note", {"text": "둘째"})),
+        final("끝"),
+    )
+    graph = graph_agent.build(TOOLS, chat=model)
+    job_id = submit(client)
+    deliver(queue.sent[0], graph, db_path)
+    first = job(client, job_id)["approval"]
+    assert approve(client, job_id, [True], first["id"]).status_code == 202
+    resume_first = queue.sent[-1]
+    deliver(resume_first, graph, db_path)
+    second = job(client, job_id)["approval"]
+    assert second["id"] != first["id"] and notes == ["첫째"]
+
+    # 둘째 승인을 저장하기 전에 실패해 DLQ에서 첫째 resume을 다시 넣은 상황을 만든다
+    with closing(store.connect(db_path)) as conn:
+        assert store.transition(
+            conn, job_id, expect="waiting_approval", to="resuming", approval=first
+        )
+    deliver(resume_first, graph, db_path)
+
+    waiting = job(client, job_id)
+    assert waiting["status"] == "waiting_approval"
+    assert waiting["approval"]["calls"] == [{"name": "write_note", "args": {"text": "둘째"}}]
+    assert notes == ["첫째"]  # 첫째 결정이 둘째 쓰기를 승인하지 않았다

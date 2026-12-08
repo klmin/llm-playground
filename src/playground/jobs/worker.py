@@ -51,6 +51,11 @@ async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
             return
         if inputs is _CONTINUE:
             inputs = await _continue(conn, job_id, graph)
+        elif isinstance(inputs, Command) and not await _awaits(graph, job_id, message):
+            # 체크포인트가 이미 이 승인을 지나 다른 승인을 기다리는 경우(예: 다음 승인을 저장하기
+            # 전에 실패해 DLQ에서 다시 넣은 resume). 이 결정을 다른 쓰기 도구에 쓰면 안 된다
+            log.warning("작업 %s: 기다리는 승인이 아니라 결정을 쓰지 않고 이어 감", job_id)
+            inputs = await _continue(conn, job_id, graph)
         # 승인으로 나뉜 실행들을 Langfuse에서 한 세션으로 묶는다
         with tracing.trace("jobs-worker", session_id=job_id):
             await _run(conn, job_id, graph, inputs)
@@ -96,6 +101,12 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
         return _CONTINUE
     log.info("작업 %s: 이미 처리한 %s 메시지를 건너뜀 (%s)", job_id, kind, job["status"])
     return _SKIP
+
+
+async def _awaits(graph: Any, job_id: str, message: dict[str, Any]) -> bool:
+    """체크포인트가 지금 이 resume의 승인을 기다리는가"""
+    snapshot = await graph.aget_state({"configurable": {"thread_id": job_id}})
+    return any(pause.id == message.get("approval_id") for pause in snapshot.interrupts)
 
 
 async def _continue(conn: Any, job_id: str, graph: Any) -> Any:
