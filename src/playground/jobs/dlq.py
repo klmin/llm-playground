@@ -62,12 +62,17 @@ async def read_all(timeout_ms: int = 3000) -> list[Dead]:
                 break
             for records in batch.values():
                 for r in records:
-                    headers = {k: v.decode(errors="replace") for k, v in r.headers or ()}
+                    headers = _headers(r.headers)
                     key = r.key.decode(errors="replace") if r.key else None
                     out.append(Dead(r.partition, r.offset, key, r.value, headers))
         return sorted(out, key=lambda d: d.position)
     finally:
         await consumer.stop()
+
+
+def _headers(raw: Any) -> dict[str, str]:
+    """값이 null인 헤더도 있을 수 있다(bus._dead_letter는 원래 헤더를 그대로 옮긴다)"""
+    return {k: "" if v is None else v.decode(errors="replace") for k, v in raw or ()}
 
 
 async def _partitions(name: str) -> list[int]:
@@ -146,8 +151,7 @@ async def replay(positions: set[tuple[int, int]], db_path: str) -> list[str]:
                 to = reset_job(conn, message)
             if to is None:
                 lines.append(
-                    f"{at}: 작업 상태를 되돌릴 수 없어 넣지 않음"
-                    " (이미 처리됐거나 다른 실패)"
+                    f"{at}: 작업 상태를 되돌릴 수 없어 넣지 않음 (이미 처리됐거나 다른 실패)"
                 )
                 continue
             try:

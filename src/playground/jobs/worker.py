@@ -78,7 +78,9 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
     kind = message.get("type")
     if kind == "start":
         if store.transition(conn, job_id, expect="queued", to="running"):
-            return graph_agent.initial_state(job["question"])
+            # 보통은 체크포인트가 없어 질문으로 시작한다. DLQ에서 다시 넣은 start라면 그래프가
+            # 이미 진행했을 수 있으니(예: 승인에서 멈춤) 질문을 덧붙이지 않고 거기서 이어 간다
+            return _CONTINUE
     elif kind == "resume":
         approval_id = message.get("approval_id")
         decisions = message.get("decisions")

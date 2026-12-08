@@ -247,3 +247,8 @@ def test_목록은_null_메시지도_보이고_위치는_파티션과_offset이�
     assert dlq.parse_position("1:4") == (1, 4)
     with pytest.raises(argparse.ArgumentTypeError):
         dlq.parse_position("4")
+
+
+def test_값이_null인_헤더도_읽는다():
+    assert dlq._headers([("a", None), ("b", b"x")]) == {"a": "", "b": "x"}
+    assert dlq._headers(None) == {}
