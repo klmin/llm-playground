@@ -252,3 +252,39 @@ def test_목록은_null_메시지도_보이고_위치는_파티션과_offset이�
 def test_값이_null인_헤더도_읽는다():
     assert dlq._headers([("a", None), ("b", b"x")]) == {"a": "", "b": "x"}
     assert dlq._headers(None) == {}
+
+
+def test_정리에_실패해_남은_작업은_force로만_되돌리고_잘못된_type은_건너뛴다(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "j.db")
+    stuck = new_job(db_path, "running")  # dead_lettered까지 실패해 running에 남음
+    messages = [
+        {"type": "start", "job_id": stuck},
+        {"type": [], "job_id": stuck},
+        {"type": {}, "job_id": stuck},
+    ]
+
+    async def read_all():
+        return [dlq.Dead(0, o, None, json.dumps(m).encode(), {}) for o, m in enumerate(messages)]
+
+    published = []
+
+    @asynccontextmanager
+    async def producer():
+        async def publish(message):
+            published.append(message)
+
+        yield publish
+
+    monkeypatch.setattr(dlq, "read_all", read_all)
+    monkeypatch.setattr(bus, "producer", producer)
+
+    lines = asyncio.run(dlq.replay({(0, 0), (0, 1), (0, 2)}, db_path))
+    assert published == []
+    assert "--force" in lines[0] and "읽을 수 없는" in lines[1] and "읽을 수 없는" in lines[2]
+    assert get(db_path, stuck)["status"] == "running"
+
+    lines = asyncio.run(dlq.replay({(0, 0)}, db_path, force=True))
+    assert published == [messages[0]]
+    assert get(db_path, stuck)["status"] == "queued"
+    with closing(store.connect(db_path)) as conn:
+        assert dlq.reset_job(conn, {"type": [], "job_id": stuck}) is None

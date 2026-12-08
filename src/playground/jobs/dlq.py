@@ -7,6 +7,9 @@
 그대로 넣으면 작업이 failed라 작업자가 이미 끝난 작업으로 보고 건너뛴다. DLQ로 옮겨진 작업
 (오류가 worker.DEAD_LETTERED로 시작)만 되돌린다. 모델 오류 등으로 정상적으로 실패한 작업은
 다시 돌리지 않는다.
+
+DLQ로 옮긴 뒤 상태 정리까지 실패하면 작업이 queued·running·resuming에 남는다. 처리 중인 작업과
+구별할 수 없으므로, 처리 중인 작업자가 없는 것을 확인한 뒤 --force로 되돌린다.
 """
 
 from __future__ import annotations
@@ -101,11 +104,48 @@ def _message(dead: Dead) -> dict[str, Any] | None:
 _RESET_TO = {"start": "queued", "resume": "resuming"}
 
 
-def reset_job(conn: Any, message: dict[str, Any]) -> str | None:
-    """DLQ로 옮겨져 failed가 된 작업을 옮기기 전 상태로 되돌린다. 되돌렸으면 그 상태."""
-    job_id, to = message.get("job_id"), _RESET_TO.get(message.get("type"))
-    if not isinstance(job_id, str) or to is None:
+# DLQ로 옮긴 뒤 작업 상태 정리(worker.dead_lettered)까지 실패했다면 작업이 이 상태에 남는다
+_IN_PROGRESS = {"start": ("queued", "running"), "resume": ("resuming", "running")}
+
+
+def _target(message: dict[str, Any]) -> tuple[str, str] | None:
+    """(작업 id, 메시지 종류). 다시 넣을 수 없는 꼴이면 None"""
+    job_id, kind = message.get("job_id"), message.get("type")
+    if not isinstance(job_id, str) or not isinstance(kind, str) or kind not in _RESET_TO:
         return None
+    return job_id, kind
+
+
+def stuck(conn: Any, message: dict[str, Any]) -> str | None:
+    """정리에 실패해 진행 중 상태로 남은 작업이면 그 상태. --force로만 되돌린다.
+
+    처리 중인 작업자가 있어도 같은 상태로 보이므로 자동으로 판단하지 않는다.
+    """
+    target = _target(message)
+    if target is None:
+        return None
+    job_id, kind = target
+    job = store.get(conn, job_id)
+    if job is None or job["status"] not in _IN_PROGRESS[kind]:
+        return None
+    if kind == "resume" and (job["approval"] or {}).get("id") != message.get("approval_id"):
+        return None  # 다른 승인의 resume이 진행 중이다
+    return job["status"]
+
+
+def reset_job(conn: Any, message: dict[str, Any], *, force: bool = False) -> str | None:
+    """DLQ로 옮겨져 failed가 된 작업을 옮기기 전 상태로 되돌린다. 되돌렸으면 그 상태.
+
+    force면 정리에 실패해 진행 중 상태로 남은 작업(stuck)도 되돌린다.
+    """
+    target = _target(message)
+    if target is None:
+        return None
+    job_id, kind = target
+    to = _RESET_TO[kind]
+    if force and (status := stuck(conn, message)):
+        error = f"{worker.DEAD_LETTERED} (정리 실패를 jobs-dlq --force로 복구)"
+        store.transition(conn, job_id, expect=status, to="failed", error=error)
     job = store.get(conn, job_id)
     if job is None or not (job["error"] or "").startswith(worker.DEAD_LETTERED):
         return None
@@ -134,7 +174,9 @@ def _at(position: tuple[int, int]) -> str:
     return f"{position[0]}:{position[1]}"
 
 
-async def replay(positions: set[tuple[int, int]], db_path: str) -> list[str]:
+async def replay(
+    positions: set[tuple[int, int]], db_path: str, *, force: bool = False
+) -> list[str]:
     """고른 (파티션, offset)의 메시지를 원래 토픽에 다시 넣는다. 결과 한 줄씩."""
     lines = []
     chosen = [d for d in await read_all() if d.position in positions]
@@ -144,11 +186,18 @@ async def replay(positions: set[tuple[int, int]], db_path: str) -> list[str]:
         for dead in chosen:
             at = _at(dead.position)
             message = _message(dead)
-            if message is None or not isinstance(message.get("job_id"), str):
+            if message is None or _target(message) is None:
                 lines.append(f"{at}: 읽을 수 없는 메시지라 다시 넣지 않음")
                 continue
             with closing(store.connect(db_path)) as conn:
-                to = reset_job(conn, message)
+                to = reset_job(conn, message, force=force)
+                status = None if to else stuck(conn, message)
+            if status:
+                lines.append(
+                    f"{at}: 작업이 아직 {status}라 넣지 않음. DLQ로 옮긴 뒤 상태 정리에 실패했을 수"
+                    " 있음. 처리 중인 작업자가 없는지 확인한 뒤 --force로 다시 넣으세요"
+                )
+                continue
             if to is None:
                 lines.append(
                     f"{at}: 작업 상태를 되돌릴 수 없어 넣지 않음 (이미 처리됐거나 다른 실패)"
@@ -186,9 +235,14 @@ def main() -> None:
         metavar="PARTITION:OFFSET",
         help="다시 넣을 DLQ 위치 (목록의 맨 앞)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="상태 정리에 실패해 진행 중으로 남은 작업도 되돌린다 (처리 중인 작업자가 없을 때만)",
+    )
     args = parser.parse_args()
     if args.replay:
-        for line in asyncio.run(replay(set(args.replay), worker.jobs_db())):
+        for line in asyncio.run(replay(set(args.replay), worker.jobs_db(), force=args.force)):
             print(line)
         return
     deads = asyncio.run(read_all())
