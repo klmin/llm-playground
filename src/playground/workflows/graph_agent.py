@@ -23,7 +23,7 @@ import operator
 import os
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import Annotated, Any, TypedDict
 
@@ -153,6 +153,32 @@ def initial_state(question: str) -> State:
     }
 
 
+async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    """그래프를 한 번 돌리며 바깥에 알릴 일을 이벤트로 낸다. CLI와 API 서버(api.py)가 같이 쓴다.
+
+    {"type": "tool_call", "name", "args"}  모델이 도구를 불렀다
+    {"type": "approval", "id", "calls"}    쓰기 도구 승인을 기다리며 멈췄다. 여기서 끝난다.
+                                           id는 멈춘 지점(interrupt)마다 다르다
+    {"type": "answer", "text"}             최종 답
+
+    inputs: 처음이면 initial_state(...), 승인 뒤 이어 갈 때는 Command(resume=[bool, ...])
+    config: {"configurable": {"thread_id": ...}}. 같은 스레드여야 멈춘 곳에서 이어 간다
+    """
+    # astream은 노드가 끝날 때마다 그 노드가 바꾼 값을 준다. 도구 호출을 바로 알릴 수 있다
+    async for update in graph.astream(inputs, config, stream_mode="updates"):
+        if "__interrupt__" in update:
+            pause = update["__interrupt__"][0]
+            yield {"type": "approval", "id": pause.id, "calls": pause.value["calls"]}
+            continue
+        changes = update.get("model")
+        if not changes:
+            continue
+        for call in changes["pending"]:
+            yield {"type": "tool_call", "name": call["name"], "args": call["args"]}
+        if not changes["pending"]:
+            yield {"type": "answer", "text": changes["answer"]}
+
+
 async def run(
     question: str,
     graph: Any,
@@ -169,22 +195,17 @@ async def run(
     inputs: Any = initial_state(question)
     answer = ""
     while True:
-        asked: dict[str, Any] | None = None
-        # stream은 노드가 끝날 때마다 그 노드가 바꾼 값을 준다. 도구 호출을 바로 보여 줄 수 있다
-        async for update in graph.astream(inputs, config, stream_mode="updates"):
-            if "__interrupt__" in update:
-                asked = update["__interrupt__"][0].value
-                continue
-            changes = update.get("model")
-            if changes:
-                answer = changes["answer"]
-                for call in changes["pending"]:
-                    if on_tool_call:
-                        on_tool_call(call["name"], call["args"])
+        asked: list[dict[str, Any]] | None = None
+        async for event in events(graph, inputs, config):
+            if event["type"] == "tool_call" and on_tool_call:
+                on_tool_call(event["name"], event["args"])
+            elif event["type"] == "approval":
+                asked = event["calls"]
+            elif event["type"] == "answer":
+                answer = event["text"]
         if asked is None:
             return answer
-        calls = asked["calls"]
-        decisions = await approver(calls) if approver else [False] * len(calls)
+        decisions = await approver(asked) if approver else [False] * len(asked)
         inputs = Command(resume=decisions)
 
 

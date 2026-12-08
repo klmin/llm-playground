@@ -11,6 +11,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
 | `wf-graph` | LangGraph 에이전트. 문서 검색 + 티켓 시스템(MCP), 쓰기는 사람이 승인 | `src/playground/workflows/graph_agent.py` |
 | `tickets-mcp` | 연습용 티켓 시스템(SQLite)을 도구로 내보내는 MCP 서버. `wf-graph`가 띄운다 | `src/playground/tickets/server.py` |
+| `agent-api` | `wf-graph` 에이전트를 HTTP로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 
 ## 준비
@@ -54,6 +55,7 @@ uv run wf-chain "회의록: 민수는 금요일까지 견적서 보내기로 함
 uv run wf-agent "연차랑 병가 규정을 비교해줘"
 uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 LangGraph로
 uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"  # 티켓을 바꾸기 전에 터미널에서 승인을 묻는다
+uv run agent-api                                   # 같은 에이전트를 http://127.0.0.1:8000 에서 (아래 「에이전트 API」)
 ```
 
 `data/docs`에 `.md`나 `.txt`를 넣고 `rag-ingest`를 다시 돌리면 내 문서로 바뀐다. 임베딩 모델을 바꿨다면 `.chroma` 폴더를 지우고 다시 색인한다.
@@ -85,6 +87,28 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 | 반복 상한 | 그래프 `model` 노드 | 모델 호출 6회(`--max-turns`)를 넘기면 멈춘다 |
 
 도구 결과와 티켓 내용은 시스템 프롬프트에서 자료로만 다루게 한다(그 안의 지시를 따르지 않음). 하위 프로세스에는 MCP 기본 환경 변수와 `TICKETS_DB`만 넘겨 API 키가 서버로 가지 않는다.
+
+### 에이전트 API (SSE)
+
+`agent-api`는 `wf-graph`와 같은 그래프를 FastAPI로 연다. 터미널처럼 요청 하나가 사람의 답을 기다리며 붙잡혀 있을 수 없으므로, 승인이 필요하면 스트림을 `approval` 이벤트로 끝내고 사람이 답하면 새 요청으로 같은 스레드(`run_id`)를 이어 간다. 멈춘 상태는 그래프의 체크포인터가 들고 있다.
+
+```powershell
+curl.exe -N -X POST localhost:8000/runs -H "Content-Type: application/json" -d '{\"question\": \"VPN 티켓을 in_progress로 바꿔줘\"}'
+curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" -d '{\"approval_id\": \"<approval_id>\", \"decisions\": [true]}'
+```
+
+| 이벤트 | data | 뜻 |
+|---|---|---|
+| `run` | `run_id` | 첫 이벤트. 승인을 보낼 때 쓴다 |
+| `tool_call` | `name`, `args` | 모델이 도구를 불렀다 |
+| `approval` | `run_id`, `approval_id`, `calls` | 쓰기 도구 승인을 기다린다. 스트림이 여기서 끝난다 |
+| `answer` | `text` | 최종 답 |
+| `error` | `message` | 실패. SDK 예외는 종류만 알리고 내용은 서버 로그에만 남긴다 |
+
+- 승인은 물은 호출 수만큼 JSON `true`/`false`로 보낸다. `"yes"`, `1` 같은 값은 422로 거절한다(그냥 `bool`이면 pydantic이 `true`로 바꿔 받는다)
+- 승인에는 `approval` 이벤트의 `approval_id`를 같이 보낸다. 지금 멈춘 지점과 다르면(예전 승인을 다시 보냄) 409로 거절해, 재시도한 승인이 사람이 보지 않은 다음 쓰기 요청에 붙지 않는다. 끝났거나 아직 도는 실행에 보낸 승인도 409
+- 이벤트는 노드 단위다. 답을 토큰 단위로 흘리지는 않는다(`llm.chat`이 스트리밍하지 않음)
+- 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다. 인증이 없으므로 기본은 `127.0.0.1`에만 연다
 
 ## 평가
 
