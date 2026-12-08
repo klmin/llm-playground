@@ -308,6 +308,7 @@ def test_객체가_아닌_메시지는_건너뛰고_커밋한다(monkeypatch):
     class Record:
         def __init__(self, value, offset):
             self.value, self.offset = value, offset
+            self.topic, self.partition, self.key, self.headers = "t", 0, None, []
 
     class FakeConsumer:
         topics: tuple = ()

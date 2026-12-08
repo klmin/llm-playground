@@ -19,8 +19,9 @@ from contextlib import AsyncExitStack, closing
 from typing import Any
 
 from langgraph.types import Command
+from opentelemetry import trace
 
-from playground import guardrails, llm, tracing
+from playground import guardrails, llm, telemetry, tracing
 from playground.jobs import bus, store
 from playground.workflows import graph_agent
 
@@ -41,6 +42,9 @@ async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
     if not isinstance(job_id, str):
         log.warning("job_id 없는 메시지를 건너뜀")
         return
+    # Kafka 처리 스팬(bus.consume) 안이면 거기에 작업 id를 붙여 작업으로 트레이스를 찾게 한다
+    current = trace.get_current_span()
+    current.set_attribute("job.id", job_id)
     with closing(store.connect(db_path)) as conn:
         inputs = _inputs(conn, job_id, message)
         if inputs is _SKIP:
@@ -50,6 +54,10 @@ async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
         # 승인으로 나뉜 실행들을 Langfuse에서 한 세션으로 묶는다
         with tracing.trace("jobs-worker", session_id=job_id):
             await _run(conn, job_id, graph, inputs)
+        job = store.get(conn, job_id)
+        current.set_attribute("job.status", job["status"] if job else "missing")
+        if job and job["status"] == "failed":
+            telemetry.fail(current, "job_failed")
 
 
 _SKIP = object()
@@ -167,6 +175,7 @@ async def amain() -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    telemetry.setup("jobs-worker")
     asyncio.run(amain())
 
 

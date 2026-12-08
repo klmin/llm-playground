@@ -1,8 +1,17 @@
-# 비동기 작업(jobs-api, jobs-worker)용 Kafka. 브로커 하나짜리 KRaft 모드(ZooKeeper 없음)
-#   docker compose up -d kafka
-#   docker compose down        # 멈추고 지움 (메시지도 사라진다)
+# 로컬 실험용 인프라. 모두 이 PC(127.0.0.1)에서만 연다
+#   docker compose up -d kafka jaeger
+#   docker compose down        # 멈추고 지움 (메시지·트레이스도 사라진다)
 services:
+  # 비동기 작업(jobs-api, jobs-worker)용 Kafka. 브로커 하나짜리 KRaft 모드(ZooKeeper 없음)
   kafka:
     image: apache/kafka:4.1.1
     ports:
-      - "127.0.0.1:9092:9092"   # 이 PC에서만 연다
+      - "127.0.0.1:9092:9092"
+
+  # OpenTelemetry 트레이스를 받아 보여 준다. OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+  jaeger:
+    image: jaegertracing/jaeger:2.12.0
+    ports:
+      - "127.0.0.1:16686:16686"   # UI
+      # OTLP (HTTP). 4318을 이미 쓰고 있으면 OTLP_HTTP_PORT로 바꾼다
+      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"

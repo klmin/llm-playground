@@ -13,6 +13,9 @@ dependencies = [
     "langgraph>=1",
     "langgraph-checkpoint-sqlite>=2",
     "mcp>=1",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+    "opentelemetry-instrumentation-fastapi>=0.51b0",
+    "opentelemetry-sdk>=1.30",
     "python-dotenv>=1.0",
     "uvicorn>=0.30",
 ]

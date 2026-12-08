@@ -18,6 +18,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+from opentelemetry.trace import SpanKind
+
+from playground import telemetry
+
 log = logging.getLogger(__name__)
 
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
@@ -49,11 +53,18 @@ async def producer() -> AsyncIterator[Publish]:
     name = topic()
 
     async def publish(message: dict[str, Any]) -> None:
-        await kafka.send_and_wait(
-            name,
-            json.dumps(message, ensure_ascii=False).encode(),
-            key=message["job_id"].encode(),
-        )
+        attributes = _attributes(name, "send", message.get("job_id"))
+        attributes["jobs.message.type"] = message.get("type")
+        with telemetry.span(f"send {name}", attributes, kind=SpanKind.PRODUCER):
+            # 트레이스 정보(traceparent)를 헤더에 실어 작업자가 같은 트레이스로 잇게 한다
+            carrier: dict[str, str] = {}
+            telemetry.inject(carrier)
+            await kafka.send_and_wait(
+                name,
+                json.dumps(message, ensure_ascii=False).encode(),
+                key=message["job_id"].encode(),
+                headers=[(k, v.encode()) for k, v in carrier.items()],
+            )
 
     try:
         yield publish
@@ -75,16 +86,53 @@ async def consume(handle: Handle) -> None:
     await consumer.start()
     try:
         async for record in consumer:
-            try:
-                message = json.loads(record.value)
-            except (TypeError, ValueError):
-                message = None
-            if isinstance(message, dict):
-                await handle(message)
-            else:
-                # 읽을 수 없는 메시지(JSON이 아니거나 객체가 아님)는 다시 받아도 마찬가지다.
-                # 여기서 멈추면 커밋하지 못해 재시작할 때마다 같은 메시지에서 멈추므로 건너뛴다
-                log.warning("읽을 수 없는 메시지를 건너뜀 (offset %s)", record.offset)
+            with telemetry.extracted(_headers(record)), _process_span(record) as current:
+                try:
+                    message = json.loads(record.value)
+                except (TypeError, ValueError):
+                    message = None
+                if isinstance(message, dict):
+                    current.set_attribute("jobs.message.type", str(message.get("type")))
+                    await handle(message)
+                else:
+                    # 읽을 수 없는 메시지(JSON이 아니거나 객체가 아님)는 다시 받아도 마찬가지다.
+                    # 여기서 멈추면 커밋하지 못해 재시작할 때마다 같은 메시지에서 멈추므로 건너뛴다
+                    log.warning("읽을 수 없는 메시지를 건너뜀 (offset %s)", record.offset)
+                    telemetry.fail(current, "invalid_message")
             await consumer.commit()
     finally:
         await consumer.stop()
+
+
+def _attributes(name: str, operation: str, key: Any) -> dict[str, Any]:
+    return {
+        "messaging.system": "kafka",
+        "messaging.destination.name": name,
+        "messaging.operation.type": operation,
+        "messaging.kafka.message.key": key if isinstance(key, str) else None,
+    }
+
+
+def _headers(record: Any) -> dict[str, str]:
+    headers = {}
+    for key, value in record.headers or ():
+        try:
+            headers[key] = value.decode()
+        except (AttributeError, UnicodeDecodeError):
+            continue  # 트레이스 정보가 아닌 헤더는 무시한다
+    return headers
+
+
+def _process_span(record: Any) -> Any:
+    """메시지 하나를 처리하는 스팬. 헤더의 트레이스를 이어 보낸 쪽(API 요청)의 자식이 된다."""
+    attributes = _attributes(record.topic, "process", _key(record))
+    attributes["messaging.destination.partition.id"] = str(record.partition)
+    attributes["messaging.kafka.offset"] = record.offset
+    return telemetry.span(f"process {record.topic}", attributes, kind=SpanKind.CONSUMER)
+
+
+def _key(record: Any) -> str | None:
+    try:
+        return record.key.decode() if record.key else None
+    except (AttributeError, UnicodeDecodeError):
+        return None
