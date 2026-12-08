@@ -67,12 +67,15 @@ def build(
     system: str = SYSTEM,
     max_turns: int = 6,
     chat: Chat | None = None,
+    checkpointer: Any = None,
 ) -> Any:
     """에이전트 그래프를 만든다.
 
     max_turns: 모델 호출 상한. 넘기면 LLMError.
                없으면 모델이 도구를 계속 부를 때 비용이 끝없이 는다.
     chat: 모델 한 턴 (테스트에서 가짜로 바꾼다). 기본 llm.chat
+    checkpointer: 멈춘 상태를 저장할 곳. 기본은 메모리(프로세스가 끝나면 사라짐).
+                  작업자(jobs/worker.py)는 다시 떠도 이어 가도록 SQLite를 넘긴다
     """
     chat = chat or llm.chat
     by_name = {t.spec.name: t for t in tools}
@@ -137,7 +140,7 @@ def build(
     graph.add_edge("approve", "tools")
     graph.add_edge("tools", "model")
     # interrupt로 멈췄다가 이어 가려면 상태를 저장해 둘 체크포인터가 있어야 한다
-    compiled = graph.compile(checkpointer=InMemorySaver())
+    compiled = graph.compile(checkpointer=checkpointer or InMemorySaver())
     # LangGraph의 자체 상한(recursion_limit, 기본 25단계)에 먼저 걸리지 않게 max_turns에 맞춘다.
     # model·approve·tools가 max_turns번씩 + 상한을 알리는 마지막 model 노드
     return compiled.with_config(recursion_limit=3 * max_turns + 2)
@@ -224,22 +227,31 @@ TICKET_SERVER = [sys.executable, "-m", "playground.tickets.server"]
 TICKET_TOOLS = ("search_tickets", "get_ticket", "create_ticket", "update_ticket_status")
 
 
-async def amain(args: argparse.Namespace) -> str:
+async def default_tools(stack: AsyncExitStack, *, tickets: bool = True) -> list[AgentTool]:
+    """문서 검색 + 티켓 MCP 서버(stdio). CLI, API 서버, 작업자가 같이 쓴다.
+
+    MCP 연결은 stack에 올린다. stack을 닫을 때 서버 프로세스도 내려간다.
+    """
     from mcp import Client, StdioServerParameters
     from mcp.client.stdio import get_default_environment
 
+    tools = [agent_tools.local_tool(search_docs)]
+    if not tickets:
+        return tools
+    command, *rest = TICKET_SERVER
+    # MCP는 하위 프로세스에 최소한의 환경 변수만 넘긴다(비밀값이 새지 않게).
+    # 서버는 .env를 직접 읽고, 셸에서 바꾼 DB 경로만 따로 넘긴다
+    env = get_default_environment()
+    if db_path := os.getenv("TICKETS_DB"):
+        env["TICKETS_DB"] = db_path
+    server = StdioServerParameters(command=command, args=rest, env=env)
+    client = await stack.enter_async_context(Client(server))
+    return tools + await agent_tools.mcp_tools(client, allow=TICKET_TOOLS)
+
+
+async def amain(args: argparse.Namespace) -> str:
     async with AsyncExitStack() as stack:
-        tools = [agent_tools.local_tool(search_docs)]
-        if not args.no_tickets:
-            command, *rest = TICKET_SERVER
-            # MCP는 하위 프로세스에 최소한의 환경 변수만 넘긴다(비밀값이 새지 않게).
-            # 서버는 .env를 직접 읽고, 셸에서 바꾼 DB 경로만 따로 넘긴다
-            env = get_default_environment()
-            if db_path := os.getenv("TICKETS_DB"):
-                env["TICKETS_DB"] = db_path
-            server = StdioServerParameters(command=command, args=rest, env=env)
-            client = await stack.enter_async_context(Client(server))
-            tools += await agent_tools.mcp_tools(client, allow=TICKET_TOOLS)
+        tools = await default_tools(stack, tickets=not args.no_tickets)
         graph = build(tools, max_turns=args.max_turns)
         return await run(
             args.question,

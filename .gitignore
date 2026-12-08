@@ -18,6 +18,8 @@ build/
 
 # 연습용 티켓 DB (tickets-mcp)
 .tickets.db
+.jobs.db*
+.checkpoints.db*
 
 # 평가 결과 (rag-eval)
 eval-results/

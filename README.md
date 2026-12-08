@@ -12,6 +12,8 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `wf-graph` | LangGraph 에이전트. 문서 검색 + 티켓 시스템(MCP), 쓰기는 사람이 승인 | `src/playground/workflows/graph_agent.py` |
 | `tickets-mcp` | 연습용 티켓 시스템(SQLite)을 도구로 내보내는 MCP 서버. `wf-graph`가 띄운다 | `src/playground/tickets/server.py` |
 | `agent-api` | `wf-graph` 에이전트를 HTTP로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
+| `jobs-api` | 작업을 Kafka에 넣고 상태를 보는 API. 에이전트는 돌리지 않는다 | `src/playground/jobs/api.py` |
+| `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 
 ## 준비
@@ -56,6 +58,7 @@ uv run wf-agent "연차랑 병가 규정을 비교해줘"
 uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 LangGraph로
 uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"  # 티켓을 바꾸기 전에 터미널에서 승인을 묻는다
 uv run agent-api                                   # 같은 에이전트를 http://127.0.0.1:8000 에서 (아래 「에이전트 API」)
+docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 「Kafka 비동기 작업」)
 ```
 
 `data/docs`에 `.md`나 `.txt`를 넣고 `rag-ingest`를 다시 돌리면 내 문서로 바뀐다. 임베딩 모델을 바꿨다면 `.chroma` 폴더를 지우고 다시 색인한다.
@@ -109,6 +112,39 @@ curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: appl
 - 승인에는 `approval` 이벤트의 `approval_id`를 같이 보낸다. 지금 멈춘 지점과 다르면(예전 승인을 다시 보냄) 409로 거절해, 재시도한 승인이 사람이 보지 않은 다음 쓰기 요청에 붙지 않는다. 끝났거나 아직 도는 실행에 보낸 승인도 409
 - 이벤트는 노드 단위다. 답을 토큰 단위로 흘리지는 않는다(`llm.chat`이 스트리밍하지 않음)
 - 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다. 인증이 없으므로 기본은 `127.0.0.1`에만 연다
+
+### Kafka 비동기 작업
+
+`agent-api`는 답이 나올 때까지 연결을 붙잡는다. 오래 걸리거나 클라이언트가 기다릴 수 없는 일은 `jobs-api`로 작업을 넣고 작업 id로 상태를 묻는다. 에이전트는 API가 아니라 별도 프로세스인 `jobs-worker`가 돌린다.
+
+```
+jobs-api ─(start / resume 메시지, key=job_id)→ Kafka topic agent-jobs ─→ jobs-worker ─→ 그래프(wf-graph)
+   │                                                                          │
+   └──────────────── 작업 상태 (SQLite .jobs.db) ←─────────────────────────────┘
+                                                      체크포인트 (SQLite .checkpoints.db)
+```
+
+```powershell
+docker compose up -d kafka            # 브로커 하나짜리 Kafka (127.0.0.1:9092)
+uv run jobs-worker                    # 터미널 1
+uv run jobs-api                       # 터미널 2, http://127.0.0.1:8001
+curl.exe -X POST localhost:8001/jobs -H "Content-Type: application/json" -d '{\"question\": \"VPN 티켓을 in_progress로 바꿔줘\"}'
+curl.exe localhost:8001/jobs/<job_id>                       # status, approval, answer
+curl.exe -X POST localhost:8001/jobs/<job_id>/approval -H "Content-Type: application/json" -d '{\"approval_id\": \"<approval.id>\", \"decisions\": [true]}'
+```
+
+| 상태 | 뜻 |
+|---|---|
+| `queued` → `running` | 작업자가 메시지를 받아 그래프를 돌린다 |
+| `waiting_approval` | 쓰기 도구 승인을 기다린다. `approval`에 `id`와 `calls` |
+| `resuming` | API가 승인을 받아 resume 메시지를 보냈다 |
+| `done` / `failed` | `answer` / `error`. SDK 예외는 종류만 남기고 로그는 비밀값을 가린다 |
+
+- **최소 한 번 전달:** 작업자는 메시지를 다 처리한 뒤 오프셋을 커밋한다. 도중에 죽으면 같은 메시지가 다시 오므로, 상태를 "지금 이 상태일 때만" 바꾸는 조건부 UPDATE(`store.transition`)로 중복을 거른다. 끝난 작업의 start, 이미 처리한 승인의 resume은 건너뛴다
+- **순서:** 메시지 key가 `job_id`라 한 작업의 메시지는 같은 파티션에 들어가 순서대로 처리된다
+- **승인 중복:** API가 `waiting_approval` → `resuming`을 먼저 바꾸므로 같은 승인을 두 번 보내면 두 번째는 409. 메시지를 보내지 못하면 상태를 되돌리고 503
+- **작업자 재시작:** 체크포인터가 SQLite라 작업자가 다시 떠도 승인을 기다리던 작업을 이어 간다. 처리 도중 죽었다면 체크포인트에서 이어 가고(첫 체크포인트 전이면 질문으로 처음부터, 이미 끝났으면 저장된 답·승인 요청으로 상태를 확정), 도구 노드 도중이었다면 그 도구가 다시 돈다(쓰기 도구는 한 번 더 실행될 수 있다)
+- 상태를 바꾸기 전에 그래프 스트림을 끝까지 읽는다. 멈춤 이벤트를 받자마자 빠져나오면 체크포인트가 다 저장되기 전에 끊겨 승인 뒤 이어 가지 못한다(테스트에서 잡았다)
 
 ## 평가
 
