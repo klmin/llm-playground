@@ -45,12 +45,15 @@ async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
         inputs = _inputs(conn, job_id, message)
         if inputs is _SKIP:
             return
+        if inputs is _CONTINUE:
+            inputs = await _continue(conn, job_id, graph)
         # 승인으로 나뉜 실행들을 Langfuse에서 한 세션으로 묶는다
         with tracing.trace("jobs-worker", session_id=job_id):
             await _run(conn, job_id, graph, inputs)
 
 
 _SKIP = object()
+_CONTINUE = object()  # 다시 온 메시지: 체크포인트가 있으면 이어 가고, 없으면 처음부터
 
 
 def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
@@ -81,10 +84,24 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
     if job["status"] == "running":
         # 처리 도중 작업자가 죽어 같은 메시지가 다시 온 경우. 체크포인트에서 이어 간다.
         # 승인 노드에서 멈춰 있었다면 승인을 다시 묻고, 도구 노드 도중이었다면 그 도구가 다시 돈다
-        log.info("작업 %s: 다시 온 메시지, 체크포인트에서 이어 감", job_id)
-        return None
+        log.info("작업 %s: 다시 온 메시지, 이어 감", job_id)
+        return _CONTINUE
     log.info("작업 %s: 이미 처리한 %s 메시지를 건너뜀 (%s)", job_id, kind, job["status"])
     return _SKIP
+
+
+async def _continue(conn: Any, job_id: str, graph: Any) -> Any:
+    """running인 작업을 이어 갈 입력. 체크포인트가 있으면 None(거기서 이어 감).
+
+    running으로 바꾼 직후, 그래프가 첫 체크포인트를 쓰기 전에 죽었다면 이어 갈 곳이 없다.
+    그때는 저장된 질문으로 처음부터 다시 돈다(아직 아무 도구도 실행되지 않았다)
+    """
+    snapshot = await graph.aget_state({"configurable": {"thread_id": job_id}})
+    if snapshot.values:
+        return None
+    job = store.get(conn, job_id)
+    assert job is not None
+    return graph_agent.initial_state(job["question"])
 
 
 async def _run(conn: Any, job_id: str, graph: Any, inputs: Any) -> None:

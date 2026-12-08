@@ -341,3 +341,17 @@ def test_객체가_아닌_메시지는_건너뛰고_커밋한다(monkeypatch):
     assert FakeConsumer.commits == 5
     assert FakeConsumer.topics == ("from-env",)
     assert bus.topic() == "from-env"
+
+
+def test_첫_체크포인트_전에_죽었으면_질문으로_처음부터_다시_돈다(env):
+    client, queue, db_path = env
+    model = FakeModel(final("15일"))
+    graph = graph_agent.build(TOOLS, chat=model)
+    job_id = submit(client, "연차?")
+    with closing(store.connect(db_path)) as conn:  # running으로 바꾼 직후 죽은 상황
+        assert store.transition(conn, job_id, expect="queued", to="running")
+
+    deliver(queue.sent[0], graph, db_path)
+    done = job(client, job_id)
+    assert (done["status"], done["answer"]) == ("done", "15일")
+    assert model.seen[0] == [{"role": "user", "content": "연차?"}]
