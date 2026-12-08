@@ -5,13 +5,13 @@
 새 요청으로 같은 스레드를 이어 간다. 멈춘 상태는 그래프의 체크포인터가 들고 있다.
 
     POST /runs                 {"question"}       → SSE: run, tool_call…, approval | answer
-    POST /runs/{id}/approval   {"decisions"}      → SSE: tool_call…, approval | answer
+    POST /runs/{id}/approval   {"approval_id", "decisions"} → SSE: tool_call…, approval | answer
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
     run        {"run_id"}                  첫 이벤트. 승인을 보낼 때 쓴다
     tool_call  {"name", "args"}            모델이 도구를 불렀다
-    approval   {"run_id", "calls"}         쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다
+    approval   {"run_id", "approval_id", "calls"}  쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다
     answer     {"text"}                    최종 답
     error      {"message"}                 실패. 내부 예외 내용은 서버 로그에만 남긴다
 
@@ -19,7 +19,7 @@ SSE 이벤트 (event: 이름, data: JSON)
     curl -N -X POST localhost:8000/runs -H "Content-Type: application/json" \\
          -d '{"question": "VPN 티켓을 in_progress로 바꿔줘"}'
     curl -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" \\
-         -d '{"decisions": [true]}'
+         -d '{"approval_id": "<approval_id>", "decisions": [true]}'
 
 메모리 체크포인터를 쓰므로 서버를 다시 띄우면 멈춰 있던 실행은 사라진다.
 """
@@ -55,9 +55,13 @@ class RunRequest(BaseModel):
 
 
 class ApprovalRequest(BaseModel):
+    # 사람이 본 approval 이벤트의 approval_id. 같은 실행에서 다음 승인 요청이 와도
+    # 예전 승인을 다시 보낸 것이 거기에 붙지 않게, 이 값이 지금 멈춘 지점과 같을 때만 이어 간다
+    approval_id: Annotated[str, Field(min_length=1, max_length=100)]
     # 승인을 물은 호출마다 하나씩, 같은 순서로. JSON true만 승인
-    # (StrictBool: 그냥 bool이면 "yes"·"1"·"on" 같은 문자열도 true로 바꿔 받는다)
-    decisions: Annotated[list[StrictBool], Field(max_length=20)]
+    # (StrictBool: 그냥 bool이면 "yes"·"1"·"on" 같은 문자열도 true로 바꿔 받는다).
+    # 개수 상한은 두지 않는다. 물은 호출 수와 같아야 하므로 그 검사가 상한이 된다
+    decisions: list[StrictBool]
 
 
 def sse(event: str, data: dict[str, Any]) -> str:
@@ -103,7 +107,11 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
                     async for event in graph_agent.events(app.state.graph, inputs, config):
                         kind = event.pop("type")
                         if kind == "approval":
-                            event["run_id"] = run_id
+                            event = {
+                                "run_id": run_id,
+                                "approval_id": event["id"],
+                                "calls": event["calls"],
+                            }
                         yield sse(kind, event)
             except llm.LLMError as e:
                 # 우리가 만든 메시지(상한, 거절, 한도)라 그대로 보여 줘도 된다
@@ -152,10 +160,13 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
             raise HTTPException(404, "없는 실행입니다")
         if not snapshot.interrupts:
             raise HTTPException(409, "승인을 기다리는 실행이 아닙니다")
-        asked = snapshot.interrupts[0].value["calls"]
+        pause = snapshot.interrupts[0]
+        if req.approval_id != pause.id:
+            raise HTTPException(409, "지금 기다리는 승인이 아닙니다(이미 처리된 승인)")
+        asked = pause.value["calls"]
         if len(req.decisions) != len(asked):
             raise HTTPException(422, f"승인할 호출이 {len(asked)}개입니다")
-        return stream(run_id, Command(resume=req.decisions), interrupt_id=snapshot.interrupts[0].id)
+        return stream(run_id, Command(resume=req.decisions), interrupt_id=pause.id)
 
     return app
 

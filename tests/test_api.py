@@ -51,8 +51,16 @@ def start(client, question="?") -> list[tuple[str, dict]]:
     return events(client.post("/runs", json={"question": question}))
 
 
-def approve(client, run_id, decisions):
-    return client.post(f"/runs/{run_id}/approval", json={"decisions": decisions})
+def approve(client, run_id, decisions, approval_id):
+    body = {"approval_id": approval_id, "decisions": decisions}
+    return client.post(f"/runs/{run_id}/approval", json=body)
+
+
+def paused(got) -> tuple[str, str]:
+    """approval 이벤트에서 (run_id, approval_id)."""
+    kind, data = got[-1]
+    assert kind == "approval"
+    return data["run_id"], data["approval_id"]
 
 
 def test_도구_호출과_답을_이벤트로_흘려보낸다():
@@ -69,28 +77,58 @@ def test_쓰기_도구는_멈췄다가_승인하면_실행한다():
     model = FakeModel(calls(("write_note", {"text": "메모"})), final("남겼습니다"))
     with client_for(model) as client:
         got = start(client)
-        run_id = got[0][1]["run_id"]
-        assert got[-1] == (
-            "approval",
-            {"calls": [{"name": "write_note", "args": {"text": "메모"}}], "run_id": run_id},
-        )
+        run_id, approval_id = paused(got)
+        assert run_id == got[0][1]["run_id"]
+        assert got[-1][1]["calls"] == [{"name": "write_note", "args": {"text": "메모"}}]
         assert notes == []  # 승인 전에는 실행하지 않는다
 
-        resumed = events(approve(client, run_id, [True]))
+        resumed = events(approve(client, run_id, [True], approval_id))
         assert resumed == [("answer", {"text": "남겼습니다"})]
         assert notes == ["메모"]
 
         # 끝난 실행에 같은 승인을 다시 보내도 두 번 실행하지 않는다
-        assert approve(client, run_id, [True]).status_code == 409
+        assert approve(client, run_id, [True], approval_id).status_code == 409
     assert notes == ["메모"]
+
+
+def test_예전_승인을_다시_보내도_다음_승인_요청에_붙지_않는다():
+    notes.clear()
+    model = FakeModel(
+        calls(("write_note", {"text": "A"})),
+        calls(("write_note", {"text": "B"})),
+        final("끝"),
+    )
+    with client_for(model) as client:
+        run_id, first = paused(start(client))
+        run_id, second = paused(events(approve(client, run_id, [True], first)))
+        assert second != first
+        assert notes == ["A"]
+
+        # A의 승인을 재전송(응답 유실 뒤 재시도 등)해도 B는 실행하지 않는다
+        assert approve(client, run_id, [True], first).status_code == 409
+        assert notes == ["A"]
+
+        assert events(approve(client, run_id, [False], second))[-1] == ("answer", {"text": "끝"})
+    assert notes == ["A"]
+
+
+def test_쓰기_호출이_많아도_한꺼번에_승인한다():
+    notes.clear()
+    many = [("write_note", {"text": str(i)}) for i in range(25)]
+    model = FakeModel(calls(*many), final("끝"))
+    with client_for(model) as client:
+        run_id, approval_id = paused(start(client))
+        assert events(approve(client, run_id, [True] * 25, approval_id))[-1][0] == "answer"
+    assert len(notes) == 25
 
 
 def test_거절하면_실행하지_않고_모델에_알린다():
     notes.clear()
     model = FakeModel(calls(("write_note", {"text": "메모"})), final("취소했습니다"))
     with client_for(model) as client:
-        run_id = start(client)[0][1]["run_id"]
-        assert events(approve(client, run_id, [False]))[-1] == ("answer", {"text": "취소했습니다"})
+        run_id, approval_id = paused(start(client))
+        resumed = events(approve(client, run_id, [False], approval_id))
+        assert resumed[-1] == ("answer", {"text": "취소했습니다"})
     assert notes == []
     assert model.results(1)[0]["content"] == graph_agent.DENIED
 
@@ -99,10 +137,13 @@ def test_잘못된_요청은_거른다():
     model = FakeModel(calls(("write_note", {"text": "메모"})), final("끝"))
     with client_for(model) as client:
         assert client.post("/runs", json={"question": ""}).status_code == 422
-        assert approve(client, "없는-실행", [True]).status_code == 404
-        run_id = start(client)[0][1]["run_id"]
-        assert approve(client, run_id, [True, True]).status_code == 422  # 물은 호출은 1개
-        assert approve(client, run_id, ["yes"]).status_code == 422
+        assert approve(client, "없는-실행", [True], "x").status_code == 404
+        run_id, approval_id = paused(start(client))
+        assert approve(client, run_id, [True], "다른-id").status_code == 409
+        assert approve(client, run_id, [True, True], approval_id).status_code == 422  # 물은 건 1개
+        assert approve(client, run_id, ["yes"], approval_id).status_code == 422
+        body = {"decisions": [True]}  # approval_id 없음
+        assert client.post(f"/runs/{run_id}/approval", json=body).status_code == 422
         assert client.get("/health").json() == {"status": "ok"}
 
 

@@ -94,19 +94,19 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 
 ```powershell
 curl.exe -N -X POST localhost:8000/runs -H "Content-Type: application/json" -d '{\"question\": \"VPN 티켓을 in_progress로 바꿔줘\"}'
-curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" -d '{\"decisions\": [true]}'
+curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" -d '{\"approval_id\": \"<approval_id>\", \"decisions\": [true]}'
 ```
 
 | 이벤트 | data | 뜻 |
 |---|---|---|
 | `run` | `run_id` | 첫 이벤트. 승인을 보낼 때 쓴다 |
 | `tool_call` | `name`, `args` | 모델이 도구를 불렀다 |
-| `approval` | `run_id`, `calls` | 쓰기 도구 승인을 기다린다. 스트림이 여기서 끝난다 |
+| `approval` | `run_id`, `approval_id`, `calls` | 쓰기 도구 승인을 기다린다. 스트림이 여기서 끝난다 |
 | `answer` | `text` | 최종 답 |
 | `error` | `message` | 실패. SDK 예외는 종류만 알리고 내용은 서버 로그에만 남긴다 |
 
 - 승인은 물은 호출 수만큼 JSON `true`/`false`로 보낸다. `"yes"`, `1` 같은 값은 422로 거절한다(그냥 `bool`이면 pydantic이 `true`로 바꿔 받는다)
-- 승인을 기다리지 않는 실행(끝났거나 아직 도는 중)에 보낸 승인은 409로 거절한다. 같은 승인을 두 번 보내도 쓰기가 두 번 실행되지 않는다
+- 승인에는 `approval` 이벤트의 `approval_id`를 같이 보낸다. 지금 멈춘 지점과 다르면(예전 승인을 다시 보냄) 409로 거절해, 재시도한 승인이 사람이 보지 않은 다음 쓰기 요청에 붙지 않는다. 끝났거나 아직 도는 실행에 보낸 승인도 409
 - 이벤트는 노드 단위다. 답을 토큰 단위로 흘리지는 않는다(`llm.chat`이 스트리밍하지 않음)
 - 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다. 인증이 없으므로 기본은 `127.0.0.1`에만 연다
 

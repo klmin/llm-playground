@@ -157,7 +157,8 @@ async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterat
     """그래프를 한 번 돌리며 바깥에 알릴 일을 이벤트로 낸다. CLI와 API 서버(api.py)가 같이 쓴다.
 
     {"type": "tool_call", "name", "args"}  모델이 도구를 불렀다
-    {"type": "approval", "calls": [...]}   쓰기 도구 승인을 기다리며 멈췄다. 여기서 끝난다
+    {"type": "approval", "id", "calls"}    쓰기 도구 승인을 기다리며 멈췄다. 여기서 끝난다.
+                                           id는 멈춘 지점(interrupt)마다 다르다
     {"type": "answer", "text"}             최종 답
 
     inputs: 처음이면 initial_state(...), 승인 뒤 이어 갈 때는 Command(resume=[bool, ...])
@@ -166,7 +167,8 @@ async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterat
     # astream은 노드가 끝날 때마다 그 노드가 바꾼 값을 준다. 도구 호출을 바로 알릴 수 있다
     async for update in graph.astream(inputs, config, stream_mode="updates"):
         if "__interrupt__" in update:
-            yield {"type": "approval", "calls": update["__interrupt__"][0].value["calls"]}
+            pause = update["__interrupt__"][0]
+            yield {"type": "approval", "id": pause.id, "calls": pause.value["calls"]}
             continue
         changes = update.get("model")
         if not changes:
