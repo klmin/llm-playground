@@ -18,6 +18,7 @@
 | [#11](https://github.com/klmin/llm-playground/pull/11) | 에이전트 API(`agent-api`): SSE 이벤트, HTTP 승인 |
 | [#12](https://github.com/klmin/llm-playground/pull/12) | Kafka 비동기 작업(`jobs-api`, `jobs-worker`), SQLite 체크포인터 |
 | [#13](https://github.com/klmin/llm-playground/pull/13) | OpenTelemetry: HTTP → Kafka → 작업자 → 모델·도구를 한 트레이스로 (Jaeger) |
+| [#14](https://github.com/klmin/llm-playground/pull/14) | DLQ: 처리에 계속 실패하는 메시지를 옮기고 `jobs-dlq`로 다시 넣기 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
