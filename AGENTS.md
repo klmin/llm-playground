@@ -19,6 +19,7 @@ src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 에이전트 HTTP API(SSE)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
 src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
+src/playground/jobs/           Kafka 비동기 작업: 작업 상태(SQLite), 메시지, 작업자, 작업 API
 src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한
 data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)

@@ -4,12 +4,14 @@ version = "0.1.0"
 description = "RAG와 AI 워크플로 연습"
 requires-python = ">=3.12"
 dependencies = [
+    "aiokafka>=0.11",
     "anthropic>=1.1",
     "chromadb>=1.0",
     "fastapi>=0.115",
     "google-genai>=1.0",
     "langfuse>=5",
     "langgraph>=1",
+    "langgraph-checkpoint-sqlite>=2",
     "mcp>=1",
     "python-dotenv>=1.0",
     "uvicorn>=0.30",
@@ -27,6 +29,8 @@ wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
 wf-graph = "playground.workflows.graph_agent:main"
 agent-api = "playground.workflows.api:main"
+jobs-api = "playground.jobs.api:main"
+jobs-worker = "playground.jobs.worker:main"
 tickets-mcp = "playground.tickets.server:main"
 
 [dependency-groups]

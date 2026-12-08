@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -42,8 +41,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field, StrictBool
 
 from playground import guardrails, llm, tracing
-from playground.workflows import agent_tools, graph_agent
-from playground.workflows.agent import search_docs
+from playground.workflows import graph_agent
 
 log = logging.getLogger(__name__)
 
@@ -176,19 +174,7 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
 
 async def default_graph(stack: AsyncExitStack) -> Any:
     """문서 검색 + 티켓 MCP 서버(stdio). wf-graph와 같은 구성"""
-    from mcp import Client, StdioServerParameters
-    from mcp.client.stdio import get_default_environment
-
-    command, *rest = graph_agent.TICKET_SERVER
-    env = get_default_environment()  # 하위 프로세스에 API 키를 넘기지 않는다
-    if db_path := os.getenv("TICKETS_DB"):
-        env["TICKETS_DB"] = db_path
-    client = await stack.enter_async_context(
-        Client(StdioServerParameters(command=command, args=rest, env=env))
-    )
-    tools = [agent_tools.local_tool(search_docs)]
-    tools += await agent_tools.mcp_tools(client, allow=graph_agent.TICKET_TOOLS)
-    return graph_agent.build(tools)
+    return graph_agent.build(await graph_agent.default_tools(stack))
 
 
 def main() -> None:

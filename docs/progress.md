@@ -130,7 +130,8 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
    - 남은 것: 실제 모델로 승인 흐름 확인, 대화를 이어 가는 멀티턴(지금은 질문 하나에 스레드 하나), DB처럼 다른 실제 시스템 MCP 서버 연결
 6. **에이전트 백엔드:** SSE 스트리밍, Kafka 비동기 작업, 모델 폴백, OpenTelemetry. commerce-saga에서 쓴 경험을 살리는 차별화 포인트다
    - ~~6-1. SSE 에이전트 API~~ (`agent-api`, README 「에이전트 API」). 승인이 필요하면 스트림을 끝내고 `POST /runs/{id}/approval`로 이어 간다. 테스트에서 `"yes"`가 `true`로 받아들여지는 것을 잡아 `StrictBool`로 막았다. 실제 모델로는 못 돌려 봤다(키 없음)
-   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍), 재시작해도 남는 체크포인터(SQLite), Kafka로 긴 작업 비동기 처리, 회사 간 모델 폴백(Claude ↔ Gemini), OpenTelemetry로 HTTP 요청부터 도구 호출까지 한 트레이스
+   - ~~6-2. Kafka 비동기 작업 + SQLite 체크포인터~~ (`jobs-api`, `jobs-worker`, README 「Kafka 비동기 작업」). 최소 한 번 전달을 조건부 상태 전이로 걸러 중복 실행을 막는다. Docker Kafka(`docker compose up -d kafka`)에 가짜 모델을 붙여 승인 → 작업자 재시작 → 이어 가기를 확인했다. 작업자가 승인 이벤트를 받자마자 스트림을 빠져나오면 체크포인트가 저장되지 않는 것을 테스트에서 잡았다. 실제 모델로는 못 돌려 봤다(키 없음)
+   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍), 회사 간 모델 폴백(Claude ↔ Gemini), OpenTelemetry로 HTTP 요청부터 Kafka·도구 호출까지 한 트레이스, 처리에 계속 실패하는 메시지를 따로 빼는 DLQ
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 
