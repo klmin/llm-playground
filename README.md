@@ -209,15 +209,15 @@ jobs-api     POST /jobs
 jobs-api     └─ send agent-jobs                    Kafka로 보냄 (헤더에 traceparent)
 jobs-worker     └─ process agent-jobs              job.id, job.status
 jobs-worker        ├─ chat claude-opus-5-5         모델 한 턴 (gen_ai.* 속성, 도구 호출 수)
-jobs-worker        │  └─ anthropic.messages.create Anthropic SDK가 남기는 스팬
 jobs-worker        └─ execute_tool search_docs     도구 한 번 (실패면 ERROR)
 ```
 
 - 스팬에는 이름·id·상태만 넣고 질문·문서·도구 인자는 넣지 않는다. 예외는 종류(`error.type`)만 남기고 메시지는 남기지 않는다(인증 헤더가 섞일 수 있다)
-- Anthropic SDK도 OpenTelemetry 스팬을 남긴다. 기본은 메타데이터만이고(`ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content`면 내용까지), 요청 헤더로 트레이스 정보를 Anthropic에 보낸다(`ANTHROPIC_OPEN_TELEMETRY_PROPAGATION=false`로 끈다)
+- **전역 TracerProvider는 쓰지 않는다.** Langfuse도 OpenTelemetry로 동작해 전역 provider에 프롬프트·문서·도구 결과가 담긴 스팬을 올린다. 같은 provider에 OTLP를 붙이면 그 내용이 OTLP 서버로 복제되므로, 여기서는 전용 provider를 만든다. 반대로 우리 스팬도 Langfuse로 가지 않는다. provider가 달라도 부모·자식은 컨텍스트로 이어진다
+- 켜지 않았으면 스팬을 아예 만들지 않는다(Langfuse만 켠 사용자에게 스팬이 더 가지 않게)
+- Anthropic SDK가 스스로 남기는 스팬(`anthropic.messages.create`)은 전역 provider로 가므로 Jaeger에는 나오지 않는다. SDK는 요청 헤더로 트레이스 정보를 Anthropic에 보낸다(`ANTHROPIC_OPEN_TELEMETRY_PROPAGATION=false`로 끈다)
 - 승인으로 이어 가는 작업은 승인 요청(`POST /jobs/{id}/approval`)마다 새 트레이스다. 같은 작업은 `job.id` 속성으로 찾는다
 - `/health`는 트레이스를 남기지 않는다. 보내기는 백그라운드에서 모아서 하므로, 프로세스를 강제로 끝내면 마지막 몇 초 스팬은 사라진다(Ctrl+C는 남은 것을 보내고 끝낸다)
-- Langfuse도 OpenTelemetry로 동작해 같은 전역 TracerProvider를 쓴다. 둘 다 켜면 Langfuse 스팬도 같은 트레이스에 이어질 수 있다(키가 없어 확인 못 함)
 - 4318 포트를 이미 다른 프로그램이 쓰면 `$env:OTLP_HTTP_PORT = "14318"`로 띄우고 주소도 그 포트로 바꾼다
 
 ## 다음에 해 볼 실험

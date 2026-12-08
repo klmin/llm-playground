@@ -9,9 +9,9 @@ from contextlib import asynccontextmanager
 import pytest
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import NoOpTracer, StatusCode
 
-from playground import llm, telemetry
+from playground import llm, telemetry, tracing
 from playground.jobs import api as jobs_api
 from playground.jobs import bus
 from playground.workflows import graph_agent
@@ -161,7 +161,26 @@ def test_HTTP_요청마다_경로_틀로_서버_스팬을_남긴다(tmp_path):
     assert "GET /jobs/{job_id}" in names  # 경로의 id 대신 경로 틀로 묶인다
 
 
-def test_보낼_곳이_없으면_켜지지_않는다(monkeypatch):
+def test_보낼_곳이_없으면_켜지지_않고_스팬도_만들지_않는다(monkeypatch, spans):
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
-    monkeypatch.setattr(telemetry, "_configured", False)
+    monkeypatch.setattr(telemetry, "_provider", None)
+    monkeypatch.setattr(telemetry, "_tracer", NoOpTracer())
     assert telemetry.setup("x") is False
+
+    # Langfuse가 켜져 전역 provider가 있어도 우리 스팬은 Langfuse로 가지 않는다
+    with telemetry.span("chat x", {"gen_ai.operation.name": "chat"}) as current:
+        assert not current.is_recording()
+    assert "chat x" not in spans()
+
+
+def test_Langfuse_스팬은_OTLP로_복제하지_않는다(spans):
+    # 둘 다 켠 경우: Langfuse 관측(프롬프트·결과가 담김)은 우리 exporter로 가지 않고,
+    # 우리 스팬은 Langfuse로 가지 않는다. 부모·자식은 컨텍스트로 이어진다
+    with telemetry.span("request") as outer:
+        with tracing.observe("llm.ask", as_type="generation", input="비밀 프롬프트"):
+            with telemetry.span("inner") as inner:
+                pass
+    ours = finished()
+    assert set(ours) == {"request", "inner"}
+    assert "llm.ask" in spans() and "request" not in spans()
+    assert inner.parent is not None and inner.context.trace_id == outer.context.trace_id

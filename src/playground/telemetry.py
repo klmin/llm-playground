@@ -22,9 +22,10 @@ from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 
 log = logging.getLogger(__name__)
 
-tracer = trace.get_tracer("playground")
-
-_configured = False
+# 켜기 전에는 아무것도 하지 않는 tracer. 전역 tracer를 쓰면 Langfuse가 전역 provider를
+# 만든 뒤에는 이 스팬들이 Langfuse로 간다(OTLP를 켜지 않은 사용자에게 관측 비용이 생긴다)
+_tracer: trace.Tracer = trace.NoOpTracer()
+_provider: Any = None
 
 
 def setup(service_name: str, exporter: Any = None) -> bool:
@@ -32,12 +33,13 @@ def setup(service_name: str, exporter: Any = None) -> bool:
 
     exporter: 직접 넘기면(테스트) 환경 변수와 상관없이 그리로 바로 보낸다.
 
-    Langfuse도 OpenTelemetry로 동작해 전역 TracerProvider를 쓴다. 이미 있으면 새로 만들지 않고
-    거기에 보낼 곳만 붙인다(전역 provider는 한 번만 정할 수 있다). 그래서 여기를 먼저 불러야
-    service.name이 붙는다.
+    전역 TracerProvider는 쓰지 않고 이 모듈 전용 provider를 만든다. Langfuse도 OpenTelemetry로
+    동작해 전역 provider에 프롬프트·문서·도구 결과를 담은 스팬을 올리는데, 같은 provider에
+    OTLP를 붙이면 그 내용이 OTLP 서버로 복제된다. provider가 달라도 부모·자식은 컨텍스트로
+    이어지므로 트레이스는 끊기지 않는다.
     """
-    global _configured
-    if _configured:
+    global _tracer, _provider
+    if _provider is not None:
         return True
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
@@ -53,21 +55,25 @@ def setup(service_name: str, exporter: Any = None) -> bool:
     else:
         return False
 
-    provider = trace.get_tracer_provider()
-    if not isinstance(provider, TracerProvider):
-        provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
-        trace.set_tracer_provider(provider)
+    # 프로세스가 정상 종료할 때(atexit) 남은 스팬을 보낸다
+    provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
     provider.add_span_processor(processor)
-    _configured = True
+    _provider = provider
+    _tracer = provider.get_tracer("playground")
     log.info("OpenTelemetry 트레이스를 보냅니다 (service %s)", service_name)
     return True
 
 
 def instrument_app(app: Any) -> None:
-    """FastAPI 요청마다 서버 스팬. 상태 확인(/health)은 빼서 트레이스가 묻히지 않게 한다."""
+    """FastAPI 요청마다 서버 스팬. 상태 확인(/health)은 빼서 트레이스가 묻히지 않게 한다.
+
+    setup 뒤에 불러야 한다. 켜지 않았으면 아무것도 하지 않는다.
+    """
+    if _provider is None:
+        return
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-    FastAPIInstrumentor.instrument_app(app, excluded_urls="health")
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="health", tracer_provider=_provider)
 
 
 @contextmanager
@@ -80,7 +86,7 @@ def span(
 
     예외 메시지는 남기지 않는다(SDK 예외에 인증 헤더 등이 섞일 수 있다). 종류만 남긴다.
     """
-    with tracer.start_as_current_span(
+    with _tracer.start_as_current_span(
         name,
         kind=kind,
         attributes={k: v for k, v in (attributes or {}).items() if v is not None},
