@@ -37,7 +37,7 @@ def checkpoint_db() -> str:
 
 async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
     """메시지 하나를 처리한다. 같은 메시지가 다시 와도 한 번만 실행되게 상태로 거른다."""
-    job_id = message.get("job_id")
+    job_id = message.get("job_id") if isinstance(message, dict) else None
     if not isinstance(job_id, str):
         log.warning("job_id 없는 메시지를 건너뜀")
         return
@@ -108,6 +108,10 @@ async def _run(conn: Any, job_id: str, graph: Any, inputs: Any) -> None:
         error = f"에이전트 실행 중 오류가 났습니다 ({type(e).__name__})"
         store.transition(conn, job_id, expect="running", to="failed", error=error)
         return
+    if outcome is None:
+        # 다시 온 메시지로 이어 갔는데 그래프가 이미 끝나 있었던 경우(답을 저장한 뒤 상태를
+        # 바꾸기 전에 작업자가 죽음). 낼 이벤트가 없으므로 체크포인트에서 결과를 읽는다
+        outcome = await _saved_outcome(graph, config)
     # 상태는 체크포인트가 저장된 뒤에 바꾼다. 그래야 API가 받은 승인을 이어 갈 수 있다
     if outcome and outcome["type"] == "approval":
         approval = {"id": outcome["id"], "calls": outcome["calls"]}
@@ -116,6 +120,17 @@ async def _run(conn: Any, job_id: str, graph: Any, inputs: Any) -> None:
         store.transition(conn, job_id, expect="running", to="done", answer=outcome["text"])
     else:
         store.transition(conn, job_id, expect="running", to="failed", error="답 없이 끝났습니다")
+
+
+async def _saved_outcome(graph: Any, config: dict[str, Any]) -> dict[str, Any] | None:
+    snapshot = await graph.aget_state(config)
+    if snapshot.interrupts:
+        pause = snapshot.interrupts[0]
+        return {"type": "approval", "id": pause.id, "calls": pause.value["calls"]}
+    values = snapshot.values or {}
+    if not snapshot.next and values.get("messages") and not values.get("pending"):
+        return {"type": "answer", "text": values.get("answer", "")}
+    return None
 
 
 async def amain() -> None:
@@ -129,7 +144,7 @@ async def amain() -> None:
         )
         tools = await graph_agent.default_tools(stack)
         graph = graph_agent.build(tools, checkpointer=checkpointer)
-        log.info("작업을 기다립니다 (%s, topic %s)", bus.bootstrap(), bus.TOPIC)
+        log.info("작업을 기다립니다 (%s, topic %s)", bus.bootstrap(), bus.topic())
         await bus.consume(lambda message: handle(message, graph=graph, db_path=db_path))
 
 

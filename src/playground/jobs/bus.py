@@ -23,8 +23,13 @@ log = logging.getLogger(__name__)
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
 Handle = Callable[[dict[str, Any]], Awaitable[None]]
 
-TOPIC = os.getenv("AGENT_JOBS_TOPIC", "agent-jobs")
 GROUP = "agent-workers"
+
+
+# 환경 변수는 쓸 때 읽는다. 모듈을 가져올 때 읽으면 .env를 읽기 전에 값이 굳어,
+# .env를 먼저 읽는 프로세스(작업자)와 아닌 프로세스(API)가 다른 토픽을 쓰게 된다
+def topic() -> str:
+    return os.getenv("AGENT_JOBS_TOPIC", "agent-jobs")
 
 
 def bootstrap() -> str:
@@ -41,10 +46,11 @@ async def producer() -> AsyncIterator[Publish]:
         enable_idempotence=True,  # 재시도해도 같은 메시지가 두 번 쌓이지 않게
     )
     await kafka.start()
+    name = topic()
 
     async def publish(message: dict[str, Any]) -> None:
         await kafka.send_and_wait(
-            TOPIC,
+            name,
             json.dumps(message, ensure_ascii=False).encode(),
             key=message["job_id"].encode(),
         )
@@ -60,7 +66,7 @@ async def consume(handle: Handle) -> None:
     from aiokafka import AIOKafkaConsumer
 
     consumer = AIOKafkaConsumer(
-        TOPIC,
+        topic(),
         bootstrap_servers=bootstrap(),
         group_id=GROUP,
         enable_auto_commit=False,
@@ -72,10 +78,13 @@ async def consume(handle: Handle) -> None:
             try:
                 message = json.loads(record.value)
             except (TypeError, ValueError):
-                # 읽을 수 없는 메시지는 다시 받아도 마찬가지라 건너뛴다
-                log.warning("읽을 수 없는 메시지를 건너뜀 (offset %s)", record.offset)
-            else:
+                message = None
+            if isinstance(message, dict):
                 await handle(message)
+            else:
+                # 읽을 수 없는 메시지(JSON이 아니거나 객체가 아님)는 다시 받아도 마찬가지다.
+                # 여기서 멈추면 커밋하지 못해 재시작할 때마다 같은 메시지에서 멈추므로 건너뛴다
+                log.warning("읽을 수 없는 메시지를 건너뜀 (offset %s)", record.offset)
             await consumer.commit()
     finally:
         await consumer.stop()

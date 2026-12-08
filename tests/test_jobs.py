@@ -257,3 +257,87 @@ def test_상태는_기대한_상태일_때만_바뀐다(tmp_path):
         assert got["events"] == [{"type": "tool_call", "name": "find", "args": {}}]
         with pytest.raises(ValueError):
             store.transition(conn, job_id, expect="resuming", to="done", status="x")
+
+
+def test_답을_저장한_뒤_죽었으면_다시_온_메시지로_답을_복원한다(env):
+    client, queue, db_path = env
+    model = FakeModel(final("15일"))
+    graph = graph_agent.build(TOOLS, chat=model)
+    job_id = submit(client)
+
+    async def crash_after_graph():
+        # 작업자가 그래프를 끝까지 돌리고(체크포인트에 답 저장) 상태를 바꾸기 전에 죽은 상황
+        with closing(store.connect(db_path)) as conn:
+            store.transition(conn, job_id, expect="queued", to="running")
+        config = {"configurable": {"thread_id": job_id}}
+        async for _ in graph_agent.events(graph, graph_agent.initial_state("?"), config):
+            pass
+
+    asyncio.run(crash_after_graph())
+    deliver(queue.sent[0], graph, db_path)  # Kafka가 같은 start를 다시 준다
+    done = job(client, job_id)
+    assert (done["status"], done["answer"]) == ("done", "15일")
+    assert len(model.seen) == 1  # 모델을 다시 부르지 않는다
+
+
+def test_승인_대기에서_죽었으면_다시_온_메시지로_승인_대기를_복원한다(env):
+    client, queue, db_path = env
+    graph = graph_agent.build(TOOLS, chat=FakeModel(calls(("write_note", {"text": "메모"}))))
+    job_id = submit(client)
+
+    async def crash_at_approval():
+        with closing(store.connect(db_path)) as conn:
+            store.transition(conn, job_id, expect="queued", to="running")
+        config = {"configurable": {"thread_id": job_id}}
+        async for _ in graph_agent.events(graph, graph_agent.initial_state("?"), config):
+            pass
+
+    asyncio.run(crash_at_approval())
+    deliver(queue.sent[0], graph, db_path)
+    waiting = job(client, job_id)
+    assert waiting["status"] == "waiting_approval"
+    assert waiting["approval"]["calls"] == [{"name": "write_note", "args": {"text": "메모"}}]
+    assert notes == []
+
+
+def test_객체가_아닌_메시지는_건너뛰고_커밋한다(monkeypatch):
+    import aiokafka
+
+    from playground.jobs import bus
+
+    class Record:
+        def __init__(self, value, offset):
+            self.value, self.offset = value, offset
+
+    class FakeConsumer:
+        topics: tuple = ()
+        commits = 0
+
+        def __init__(self, *topics, **config):
+            FakeConsumer.topics = topics
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def commit(self):
+            FakeConsumer.commits += 1
+
+        async def __aiter__(self):
+            for i, value in enumerate([b"[]", b"null", b'"x"', b"not json", b'{"job_id": "a"}']):
+                yield Record(value, i)
+
+    monkeypatch.setattr(aiokafka, "AIOKafkaConsumer", FakeConsumer)
+    monkeypatch.setenv("AGENT_JOBS_TOPIC", "from-env")  # 가져온 뒤에 바꾼 값도 쓴다
+    handled = []
+
+    async def handle(message):
+        handled.append(message)
+
+    asyncio.run(bus.consume(handle))
+    assert handled == [{"job_id": "a"}]
+    assert FakeConsumer.commits == 5
+    assert FakeConsumer.topics == ("from-env",)
+    assert bus.topic() == "from-env"
