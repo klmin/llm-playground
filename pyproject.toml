@@ -6,11 +6,13 @@ requires-python = ">=3.12"
 dependencies = [
     "anthropic>=1.1",
     "chromadb>=1.0",
+    "fastapi>=0.115",
     "google-genai>=1.0",
     "langfuse>=5",
     "langgraph>=1",
     "mcp>=1",
     "python-dotenv>=1.0",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
@@ -24,10 +26,15 @@ rag-eval = "playground.rag.eval:main"
 wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
 wf-graph = "playground.workflows.graph_agent:main"
+agent-api = "playground.workflows.api:main"
 tickets-mcp = "playground.tickets.server:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = [
+    "httpx>=0.27",
+    "pytest>=8",
+    "ruff>=0.6",
+]
 
 [build-system]
 requires = ["hatchling"]

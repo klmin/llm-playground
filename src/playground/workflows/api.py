@@ -1,0 +1,192 @@
+"""wf-graph 에이전트를 HTTP로 여는 서버. 진행 상황은 SSE로 흘려보내고, 쓰기 승인은 HTTP로 받는다.
+
+터미널 CLI(wf-graph)는 승인을 input()으로 기다리지만, 웹에서는 요청 하나가 사람의 답을
+기다리며 붙잡혀 있을 수 없다. 그래서 승인이 필요하면 스트림을 끝내고, 사람이 답하면
+새 요청으로 같은 스레드를 이어 간다. 멈춘 상태는 그래프의 체크포인터가 들고 있다.
+
+    POST /runs                 {"question"}       → SSE: run, tool_call…, approval | answer
+    POST /runs/{id}/approval   {"decisions"}      → SSE: tool_call…, approval | answer
+    GET  /health
+
+SSE 이벤트 (event: 이름, data: JSON)
+    run        {"run_id"}                  첫 이벤트. 승인을 보낼 때 쓴다
+    tool_call  {"name", "args"}            모델이 도구를 불렀다
+    approval   {"run_id", "calls"}         쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다
+    answer     {"text"}                    최종 답
+    error      {"message"}                 실패. 내부 예외 내용은 서버 로그에만 남긴다
+
+    uv run agent-api                 # http://127.0.0.1:8000
+    curl -N -X POST localhost:8000/runs -H "Content-Type: application/json" \\
+         -d '{"question": "VPN 티켓을 in_progress로 바꿔줘"}'
+    curl -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" \\
+         -d '{"decisions": [true]}'
+
+메모리 체크포인터를 쓰므로 서버를 다시 띄우면 멈춰 있던 실행은 사라진다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Annotated, Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from langgraph.types import Command
+from pydantic import BaseModel, Field, StrictBool
+
+from playground import llm, tracing
+from playground.workflows import agent_tools, graph_agent
+from playground.workflows.agent import search_docs
+
+log = logging.getLogger(__name__)
+
+# 서버가 뜰 때 그래프를 만든다. MCP 연결처럼 서버가 내려갈 때 닫을 것은 stack에 올린다
+GraphFactory = Callable[[AsyncExitStack], Awaitable[Any]]
+
+
+class RunRequest(BaseModel):
+    question: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class ApprovalRequest(BaseModel):
+    # 승인을 물은 호출마다 하나씩, 같은 순서로. JSON true만 승인
+    # (StrictBool: 그냥 bool이면 "yes"·"1"·"on" 같은 문자열도 true로 바꿔 받는다)
+    decisions: Annotated[list[StrictBool], Field(max_length=20)]
+
+
+def sse(event: str, data: dict[str, Any]) -> str:
+    """SSE 한 건. data는 한 줄 JSON이라 줄바꿈이 섞이지 않는다."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
+    """make_graph: 그래프를 만드는 함수. 테스트에서 가짜 모델 그래프로 바꾼다(기본: 문서 + 티켓)"""
+    make_graph = make_graph or default_graph
+    running: set[str] = set()  # 지금 스트림을 돌고 있는 run_id
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        async with AsyncExitStack() as stack:
+            app.state.graph = await make_graph(stack)
+            yield
+
+    app = FastAPI(title="llm-playground agent", lifespan=lifespan)
+
+    def stream(
+        run_id: str, inputs: Any, *, first: tuple[str, ...] = (), interrupt_id: str | None = None
+    ) -> StreamingResponse:
+        """interrupt_id: 승인으로 이어 갈 때 확인해 둔 멈춤 지점. 그새 바뀌었으면 잇지 않는다"""
+
+        async def body() -> AsyncIterator[str]:
+            # 확인과 표시 사이에 await가 없어 같은 run_id 스트림이 둘 돌 수 없다.
+            # 표시는 스트림 안에서 한다: 응답을 시작하지 못하고 끊기면 finally가 돌지 않기 때문
+            if run_id in running:
+                yield sse("error", {"message": "이 실행은 아직 진행 중입니다"})
+                return
+            running.add(run_id)
+            config = {"configurable": {"thread_id": run_id}}
+            try:
+                if interrupt_id is not None and await _waiting_on(config) != interrupt_id:
+                    # 같은 승인을 두 번 보낸 경우. 두 번째가 다음 승인 요청에 잘못 붙지 않게 한다
+                    yield sse("error", {"message": "이미 처리된 승인입니다"})
+                    return
+                for chunk in first:
+                    yield chunk
+                # 승인으로 나뉜 요청들을 Langfuse에서 한 세션으로 묶는다
+                with tracing.trace("agent-api", session_id=run_id):
+                    async for event in graph_agent.events(app.state.graph, inputs, config):
+                        kind = event.pop("type")
+                        if kind == "approval":
+                            event["run_id"] = run_id
+                        yield sse(kind, event)
+            except llm.LLMError as e:
+                # 우리가 만든 메시지(상한, 거절, 한도)라 그대로 보여 줘도 된다
+                yield sse("error", {"message": str(e)})
+            except Exception as e:
+                # SDK 예외에는 요청 내용 등이 섞일 수 있어 종류만 알린다
+                log.exception("run %s 실패", run_id)
+                message = f"에이전트 실행 중 오류가 났습니다 ({type(e).__name__})"
+                yield sse("error", {"message": message})
+            finally:
+                running.discard(run_id)
+
+        return StreamingResponse(
+            body(),
+            media_type="text/event-stream",
+            # 프록시가 모아 두지 않고 바로 흘려보내게
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def _waiting_on(config: dict[str, Any]) -> str | None:
+        snapshot = await app.state.graph.aget_state(config)
+        return snapshot.interrupts[0].id if snapshot.interrupts else None
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/runs")
+    async def start(req: RunRequest) -> StreamingResponse:
+        run_id = str(uuid.uuid4())
+        return stream(
+            run_id,
+            graph_agent.initial_state(req.question),
+            first=(sse("run", {"run_id": run_id}),),
+        )
+
+    @app.post("/runs/{run_id}/approval")
+    async def approve(run_id: str, req: ApprovalRequest) -> StreamingResponse:
+        # 같은 승인을 두 번 보내면 쓰기가 두 번 실행될 수 있다. 돌고 있는 실행은 받지 않는다
+        # (여기서 거르고, 동시에 들어온 경우는 스트림 안에서 한 번 더 거른다)
+        if run_id in running:
+            raise HTTPException(409, "이 실행은 아직 진행 중입니다")
+        config = {"configurable": {"thread_id": run_id}}
+        snapshot = await app.state.graph.aget_state(config)
+        if not snapshot.values:
+            raise HTTPException(404, "없는 실행입니다")
+        if not snapshot.interrupts:
+            raise HTTPException(409, "승인을 기다리는 실행이 아닙니다")
+        asked = snapshot.interrupts[0].value["calls"]
+        if len(req.decisions) != len(asked):
+            raise HTTPException(422, f"승인할 호출이 {len(asked)}개입니다")
+        return stream(run_id, Command(resume=req.decisions), interrupt_id=snapshot.interrupts[0].id)
+
+    return app
+
+
+async def default_graph(stack: AsyncExitStack) -> Any:
+    """문서 검색 + 티켓 MCP 서버(stdio). wf-graph와 같은 구성"""
+    from mcp import Client, StdioServerParameters
+    from mcp.client.stdio import get_default_environment
+
+    command, *rest = graph_agent.TICKET_SERVER
+    env = get_default_environment()  # 하위 프로세스에 API 키를 넘기지 않는다
+    if db_path := os.getenv("TICKETS_DB"):
+        env["TICKETS_DB"] = db_path
+    client = await stack.enter_async_context(
+        Client(StdioServerParameters(command=command, args=rest, env=env))
+    )
+    tools = [agent_tools.local_tool(search_docs)]
+    tools += await agent_tools.mcp_tools(client, allow=graph_agent.TICKET_TOOLS)
+    return graph_agent.build(tools)
+
+
+def main() -> None:
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # 승인 없이 쓰기를 막는 장치가 이 서버뿐이라 인증이 없다. 기본은 이 PC에서만 연다
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+    uvicorn.run(create_app(), host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

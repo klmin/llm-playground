@@ -1,0 +1,126 @@
+"""에이전트 API: SSE 이벤트, HTTP 승인, 잘못된 요청 (가짜 모델, API 호출 없음)."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from playground import llm
+from playground.workflows import api, graph_agent
+from playground.workflows.agent_tools import local_tool
+from test_graph_agent import FakeModel, calls, final, find
+
+
+@pytest.fixture(autouse=True)
+def claude_provider(monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "claude")
+
+
+notes: list[str] = []
+
+
+def write_note(text: str) -> str:
+    """메모를 남긴다 (쓰기 도구).
+
+    Args:
+        text: 내용.
+    """
+    notes.append(text)
+    return "저장함"
+
+
+def client_for(model) -> TestClient:
+    async def make_graph(stack):
+        tools = [local_tool(find), local_tool(write_note, read_only=False)]
+        return graph_agent.build(tools, chat=model)
+
+    return TestClient(api.create_app(make_graph))
+
+
+def events(response) -> list[tuple[str, dict]]:
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    out = []
+    for block in response.text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        out.append((lines["event"], json.loads(lines["data"])))
+    return out
+
+
+def start(client, question="?") -> list[tuple[str, dict]]:
+    return events(client.post("/runs", json={"question": question}))
+
+
+def approve(client, run_id, decisions):
+    return client.post(f"/runs/{run_id}/approval", json={"decisions": decisions})
+
+
+def test_도구_호출과_답을_이벤트로_흘려보낸다():
+    model = FakeModel(calls(("find", {"query": "연차"})), final("15일"))
+    with client_for(model) as client:
+        got = start(client, "연차?")
+    assert [kind for kind, _ in got] == ["run", "tool_call", "answer"]
+    assert got[1][1] == {"name": "find", "args": {"query": "연차"}}
+    assert got[2][1] == {"text": "15일"}
+
+
+def test_쓰기_도구는_멈췄다가_승인하면_실행한다():
+    notes.clear()
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("남겼습니다"))
+    with client_for(model) as client:
+        got = start(client)
+        run_id = got[0][1]["run_id"]
+        assert got[-1] == (
+            "approval",
+            {"calls": [{"name": "write_note", "args": {"text": "메모"}}], "run_id": run_id},
+        )
+        assert notes == []  # 승인 전에는 실행하지 않는다
+
+        resumed = events(approve(client, run_id, [True]))
+        assert resumed == [("answer", {"text": "남겼습니다"})]
+        assert notes == ["메모"]
+
+        # 끝난 실행에 같은 승인을 다시 보내도 두 번 실행하지 않는다
+        assert approve(client, run_id, [True]).status_code == 409
+    assert notes == ["메모"]
+
+
+def test_거절하면_실행하지_않고_모델에_알린다():
+    notes.clear()
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("취소했습니다"))
+    with client_for(model) as client:
+        run_id = start(client)[0][1]["run_id"]
+        assert events(approve(client, run_id, [False]))[-1] == ("answer", {"text": "취소했습니다"})
+    assert notes == []
+    assert model.results(1)[0]["content"] == graph_agent.DENIED
+
+
+def test_잘못된_요청은_거른다():
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("끝"))
+    with client_for(model) as client:
+        assert client.post("/runs", json={"question": ""}).status_code == 422
+        assert approve(client, "없는-실행", [True]).status_code == 404
+        run_id = start(client)[0][1]["run_id"]
+        assert approve(client, run_id, [True, True]).status_code == 422  # 물은 호출은 1개
+        assert approve(client, run_id, ["yes"]).status_code == 422
+        assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다():
+    def limit(messages, *, system, tools):
+        raise llm.LLMError("반복 상한(6회)까지 도구만 부르다 끝났습니다")
+
+    with client_for(limit) as client:
+        assert start(client)[-1] == (
+            "error",
+            {"message": "반복 상한(6회)까지 도구만 부르다 끝났습니다"},
+        )
+
+    def crash(messages, *, system, tools):
+        raise RuntimeError("Authorization: Bearer sk-ant-secret")
+
+    with client_for(crash) as client:
+        kind, data = start(client)[-1]
+    assert kind == "error"
+    assert data["message"] == "에이전트 실행 중 오류가 났습니다 (RuntimeError)"
+    assert "sk-ant" not in data["message"]
