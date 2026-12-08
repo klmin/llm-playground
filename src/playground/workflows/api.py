@@ -40,7 +40,7 @@ from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field, StrictBool
 
-from playground import guardrails, llm, tracing
+from playground import guardrails, llm, telemetry, tracing
 from playground.workflows import graph_agent
 
 log = logging.getLogger(__name__)
@@ -80,6 +80,7 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
             yield
 
     app = FastAPI(title="llm-playground agent", lifespan=lifespan)
+    telemetry.instrument_app(app)
 
     def stream(
         run_id: str, inputs: Any, *, first: tuple[str, ...] = (), interrupt_id: str | None = None
@@ -185,6 +186,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+    telemetry.setup("agent-api")
     uvicorn.run(create_app(), host=args.host, port=args.port)
 
 

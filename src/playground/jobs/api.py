@@ -21,6 +21,7 @@ from typing import Annotated, Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, StrictBool
 
+from playground import telemetry
 from playground.jobs import bus, store, worker
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ def create_app(db_path: str | None = None, make_publisher: MakePublisher | None 
             yield
 
     app = FastAPI(title="llm-playground jobs", lifespan=lifespan)
+    telemetry.instrument_app(app)
 
     async def publish(message: dict[str, Any]) -> bool:
         try:
@@ -123,6 +125,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")  # 인증이 없어 기본은 이 PC에서만
     parser.add_argument("--port", type=int, default=8001)
     args = parser.parse_args()
+    telemetry.setup("jobs-api")
     uvicorn.run(create_app(), host=args.host, port=args.port)
 
 

@@ -192,6 +192,34 @@ rag-ask                 요청 하나 (질문 → 답)
 - `rag-eval`은 질문마다 트레이스 하나를 만들고 같은 세션(`rag-eval-날짜시각`)으로 묶는다. 트레이스에 검색 점수(`hit`, `reciprocal_rank`)와 채점 점수(`answer`)를 달아 Langfuse에서 틀린 질문만 골라 볼 수 있다. 결과 JSON의 `trace_id`로 해당 트레이스를 찾는다
 - 거절·잘림으로 실패한 호출도 `ERROR`로 남고 쓴 토큰 수가 기록된다
 
+### OpenTelemetry (서비스 사이의 흐름)
+
+Langfuse는 LLM 호출의 프롬프트·토큰을 보고, OpenTelemetry는 서비스를 건너는 흐름과 지연 시간을 본다(`src/playground/telemetry.py`). `OTEL_EXPORTER_OTLP_ENDPOINT`가 있을 때만 켜진다.
+
+```powershell
+docker compose up -d kafka jaeger                     # UI: http://localhost:16686
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318"
+uv run jobs-worker                                    # 다른 터미널에서 uv run jobs-api
+```
+
+작업 하나가 두 프로세스를 건너 한 트레이스가 된다. Kafka 메시지 헤더에 트레이스 정보(`traceparent`)를 실어 작업자가 이어 받는다.
+
+```
+jobs-api     POST /jobs
+jobs-api     └─ send agent-jobs                    Kafka로 보냄 (헤더에 traceparent)
+jobs-worker     └─ process agent-jobs              job.id, job.status
+jobs-worker        ├─ chat claude-opus-5-5         모델 한 턴 (gen_ai.* 속성, 도구 호출 수)
+jobs-worker        │  └─ anthropic.messages.create Anthropic SDK가 남기는 스팬
+jobs-worker        └─ execute_tool search_docs     도구 한 번 (실패면 ERROR)
+```
+
+- 스팬에는 이름·id·상태만 넣고 질문·문서·도구 인자는 넣지 않는다. 예외는 종류(`error.type`)만 남기고 메시지는 남기지 않는다(인증 헤더가 섞일 수 있다)
+- Anthropic SDK도 OpenTelemetry 스팬을 남긴다. 기본은 메타데이터만이고(`ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content`면 내용까지), 요청 헤더로 트레이스 정보를 Anthropic에 보낸다(`ANTHROPIC_OPEN_TELEMETRY_PROPAGATION=false`로 끈다)
+- 승인으로 이어 가는 작업은 승인 요청(`POST /jobs/{id}/approval`)마다 새 트레이스다. 같은 작업은 `job.id` 속성으로 찾는다
+- `/health`는 트레이스를 남기지 않는다. 보내기는 백그라운드에서 모아서 하므로, 프로세스를 강제로 끝내면 마지막 몇 초 스팬은 사라진다(Ctrl+C는 남은 것을 보내고 끝낸다)
+- Langfuse도 OpenTelemetry로 동작해 같은 전역 TracerProvider를 쓴다. 둘 다 켜면 Langfuse 스팬도 같은 트레이스에 이어질 수 있다(키가 없어 확인 못 함)
+- 4318 포트를 이미 다른 프로그램이 쓰면 `$env:OTLP_HTTP_PORT = "14318"`로 띄우고 주소도 그 포트로 바꾼다
+
 ## 다음에 해 볼 실험
 
 - 청크 크기·overlap(`chunking.py`)을 바꿔 가며 `rag-eval` 점수 비교 (지금은 청크가 커서 문서당 2개)

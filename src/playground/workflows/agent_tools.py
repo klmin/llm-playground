@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from playground import guardrails, llm, tracing
+from playground import guardrails, llm, telemetry, tracing
 
 # 도구 결과 최대 길이. 결과는 대화 기록에 쌓여 이후 매 턴 다시 보내지므로 비용을 막는다
 MAX_RESULT_CHARS = 4000
@@ -72,8 +72,19 @@ def _mcp_tool(client: Any, tool: Any) -> AgentTool:
 
 async def call(tools: dict[str, AgentTool], tool_call: dict[str, Any]) -> tuple[str, bool]:
     """도구 하나를 실행한다. 실패해도 멈추지 않고 실패 내용을 모델에 돌려준다 (고쳐 부르게)."""
-    tool = tools.get(tool_call["name"])
-    if tool is None:
-        return f"없는 도구입니다: {tool_call['name']}. 있는 도구: {', '.join(tools)}", True
-    text, failed = await tool.run(tool_call["args"])
-    return guardrails.clip(text, MAX_RESULT_CHARS), failed
+    name = tool_call["name"]
+    attributes = {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": name,
+        "gen_ai.tool.call.id": tool_call.get("id") or None,
+    }
+    # 인자와 결과는 스팬에 넣지 않는다(내용은 Langfuse 쪽에서 본다)
+    with telemetry.span(f"execute_tool {name}", attributes) as current:
+        tool = tools.get(name)
+        if tool is None:
+            telemetry.fail(current, "unknown_tool")
+            return f"없는 도구입니다: {name}. 있는 도구: {', '.join(tools)}", True
+        text, failed = await tool.run(tool_call["args"])
+        if failed:
+            telemetry.fail(current, "tool_error")
+        return guardrails.clip(text, MAX_RESULT_CHARS), failed

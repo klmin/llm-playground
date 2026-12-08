@@ -17,6 +17,7 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 src/playground/llm.py          Claude 호출 래퍼 (모델·fallback·거절 처리를 한 곳에)
 src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 에이전트 HTTP API(SSE)
+src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
 src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
 src/playground/jobs/           Kafka 비동기 작업: 작업 상태(SQLite), 메시지, 작업자, 작업 API

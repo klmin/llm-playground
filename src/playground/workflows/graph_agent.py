@@ -30,8 +30,9 @@ from typing import Annotated, Any, TypedDict
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
+from opentelemetry.trace import SpanKind
 
-from playground import llm, tracing
+from playground import llm, telemetry, tracing
 from playground.workflows import agent_tools
 from playground.workflows.agent import search_docs
 from playground.workflows.agent_tools import AgentTool
@@ -84,8 +85,17 @@ def build(
     async def model(state: State) -> dict[str, Any]:
         if state["turns"] >= max_turns:
             raise llm.LLMError(f"반복 상한({max_turns}회)까지 도구만 부르다 끝났습니다")
-        # chat은 동기 함수라 스레드에서 돌린다 (MCP 연결 같은 다른 비동기 작업을 막지 않게)
-        turn = await asyncio.to_thread(chat, state["messages"], system=system, tools=specs)
+        attributes = {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": llm.PROVIDER,
+            "gen_ai.request.model": llm.MODEL,
+            "agent.turn": state["turns"] + 1,
+        }
+        with telemetry.span(f"chat {llm.MODEL}", attributes, kind=SpanKind.CLIENT) as current:
+            # chat은 동기 함수라 스레드에서 돌린다 (MCP 연결 같은 다른 비동기 작업을 막지 않게).
+            # to_thread는 컨텍스트를 복사해 넘기므로 그 안의 스팬도 이 트레이스에 붙는다
+            turn = await asyncio.to_thread(chat, state["messages"], system=system, tools=specs)
+            current.set_attribute("agent.tool_calls", len(turn.tool_calls))
         return {
             "messages": [turn.message],
             "pending": [{"id": c.id, "name": c.name, "args": c.args} for c in turn.tool_calls],
@@ -268,6 +278,7 @@ def main() -> None:
     parser.add_argument("--no-tickets", action="store_true", help="티켓(MCP) 도구 없이")
     args = parser.parse_args()
 
+    telemetry.setup("wf-graph")
     with tracing.trace("wf-graph", input=args.question) as trace:
         text = asyncio.run(amain(args))
         trace.update(output=text)
