@@ -1,6 +1,7 @@
 """에이전트 API: SSE 이벤트, HTTP 승인, 잘못된 요청 (가짜 모델, API 호출 없음)."""
 
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
@@ -147,7 +148,7 @@ def test_잘못된_요청은_거른다():
         assert client.get("/health").json() == {"status": "ok"}
 
 
-def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다():
+def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다(caplog):
     def limit(messages, *, system, tools):
         raise llm.LLMError("반복 상한(6회)까지 도구만 부르다 끝났습니다")
 
@@ -160,8 +161,13 @@ def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다():
     def crash(messages, *, system, tools):
         raise RuntimeError("Authorization: Bearer sk-ant-secret")
 
-    with client_for(crash) as client:
-        kind, data = start(client)[-1]
+    with caplog.at_level(logging.ERROR, logger="playground.workflows.api"):
+        with client_for(crash) as client:
+            kind, data = start(client)[-1]
+    # 로그에는 남기되 비밀값은 가린다
+    assert "RuntimeError" in caplog.text
+    assert "sk-ant-secret" not in caplog.text
+    assert "[가림: Bearer 토큰]" in caplog.text
     assert kind == "error"
     assert data["message"] == "에이전트 실행 중 오류가 났습니다 (RuntimeError)"
     assert "sk-ant" not in data["message"]

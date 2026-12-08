@@ -30,6 +30,7 @@ import argparse
 import json
 import logging
 import os
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -40,7 +41,7 @@ from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field, StrictBool
 
-from playground import llm, tracing
+from playground import guardrails, llm, tracing
 from playground.workflows import agent_tools, graph_agent
 from playground.workflows.agent import search_docs
 
@@ -117,8 +118,10 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
                 # 우리가 만든 메시지(상한, 거절, 한도)라 그대로 보여 줘도 된다
                 yield sse("error", {"message": str(e)})
             except Exception as e:
-                # SDK 예외에는 요청 내용 등이 섞일 수 있어 종류만 알린다
-                log.exception("run %s 실패", run_id)
+                # SDK 예외에는 요청 내용·인증 헤더가 섞일 수 있다. 응답에는 종류만 알리고,
+                # 로그에는 비밀값을 가린 traceback을 남긴다(log.exception은 원문을 그대로 쓴다)
+                detail = "".join(traceback.format_exception(e))
+                log.error("run %s 실패\n%s", run_id, guardrails.redact(detail))
                 message = f"에이전트 실행 중 오류가 났습니다 ({type(e).__name__})"
                 yield sse("error", {"message": message})
             finally:
