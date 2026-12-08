@@ -13,6 +13,7 @@
 | [#6](https://github.com/klmin/llm-playground/pull/6) | cross-encoder 리랭킹(`--rerank`, 기본 `BAAI/bge-reranker-v2-m3`) |
 | [#7](https://github.com/klmin/llm-playground/pull/7) | 검색 평가를 CI에 추가(`retrieval-eval`, hit 0.85·MRR 0.75 기준) |
 | [#8](https://github.com/klmin/llm-playground/pull/8) | Langfuse 트레이싱(`tracing.py`): 검색·리랭킹·LLM 호출·도구 호출 단계, 토큰 수, 평가 점수 |
+| [#9](https://github.com/klmin/llm-playground/pull/9) | LangGraph 에이전트(`wf-graph`)와 그래프용 한 턴 `llm.chat` |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
@@ -122,6 +123,8 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
 3. ~~**평가를 CI에 넣기**~~ (완료). CI의 `retrieval-eval` 작업이 청크 400/80, hybrid, k=2로 검색만 채점하고 hit 0.85·MRR 0.75 아래면 실패한다(지금 0.853 / 0.779). hit는 근거 있는 34문항 중 하나만 더 놓쳐도(0.82) 걸린다. k=4는 청크 8개 중 절반을 가져와 점수가 거의 늘 100%라 기준으로 쓰지 않는다. 리랭킹은 모델이 2.3GB라 CI에서 돌리지 않는다
 4. ~~**트레이싱**~~ (코드 완료, README 「트레이싱」). 키가 있을 때만 켜지고, 테스트는 메모리 exporter로 네트워크 없이 확인한다. 남은 것: Langfuse 키를 넣고 실제 답·채점을 한 번 돌려 화면에서 확인한다(여기엔 LLM·Langfuse 키가 없어 못 했다). Gemini 에이전트는 자동 함수 호출이 중간 호출의 토큰 수를 주지 않아 도구 호출만 남는데, 5번에서 에이전트를 다시 만들 때 모델 호출마다 남긴다
 5. **LangGraph로 에이전트를 다시 만들기 + MCP:** 실제 시스템(DB, 티켓)을 MCP 서버로 연결하고, 사람 승인 단계와 가드레일을 넣는다
+   - ~~5-1. LangGraph 에이전트~~ (`wf-graph`). LangChain 모델 클래스 대신 `llm.chat`을 노드에서 불러 LLM 호출 규칙을 지킨다. 실제 모델로는 못 돌려 봤다(키 없음)
+   - 5-2. MCP 티켓 서버(SQLite)를 만들어 그래프에 연결한다. 쓰기 도구(`readOnlyHint`가 아닌 것)는 LangGraph `interrupt`로 사람 승인을 받고, 입력 검증·도구 허용 목록·반복 상한을 가드레일로 둔다
 6. **에이전트 백엔드:** SSE 스트리밍, Kafka 비동기 작업, 모델 폴백, OpenTelemetry. commerce-saga에서 쓴 경험을 살리는 차별화 포인트다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)

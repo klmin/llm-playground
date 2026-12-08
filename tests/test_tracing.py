@@ -105,7 +105,7 @@ def test_도구를_감싸도_SDK가_읽는_이름_설명_인자는_그대로(spa
         """
         return f"{query}:{k}"
 
-    wrapped = llm._traced_tool(search_docs)
+    wrapped = tracing.traced_tool(search_docs)
     assert wrapped.__name__ == "search_docs"
     assert wrapped.__doc__ == search_docs.__doc__
     assert inspect.signature(wrapped) == inspect.signature(search_docs)
