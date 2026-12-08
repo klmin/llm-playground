@@ -18,6 +18,8 @@ src/playground/llm.py          Claude 호출 래퍼 (모델·fallback·거절 �
 src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
+src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
+src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한
 data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
 tests/                         API 키 없이 도는 단위 테스트
@@ -52,7 +54,7 @@ uv run pytest
 - 리뷰 코멘트와 요약은 반드시 한국어로 작성
 - 우선순위 (높은 순)
   1. 버그, 예외 처리 누락, null·빈 결과 처리(검색 결과 0건, 빈 문서 등)
-  2. 보안: API 키·토큰 노출(코드, 로그, 예외 메시지), 프롬프트 인젝션(문서·도구 결과를 지시로 취급), 도구 입력 검증 누락
+  2. 보안: API 키·토큰 노출(코드, 로그, 예외 메시지), 프롬프트 인젝션(문서·도구 결과를 지시로 취급), 도구 입력 검증 누락, 쓰기 도구가 사람 승인 없이 실행되는 경로
   3. LLM API 사용 오류: 잘못된 모델 ID, 종료 사유(Claude `stop_reason`, Gemini `finish_reason`·`block_reason`) 미확인, 도구 결과(`tool_use_id`) 짝 불일치, 끝나지 않는 에이전트 루프(반복 상한 없음)
   4. RAG 정확성: 청킹 경계·overlap 오류(off-by-one, 무한 루프), 출처(source)와 발췌가 어긋남, 재색인 시 이전 청크가 남음, 임베딩 모델을 바꿨는데 기존 컬렉션을 그대로 씀
   5. 비용: 불필요하게 큰 컨텍스트 반복 전송, 루프마다 같은 요청 재호출

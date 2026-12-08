@@ -14,6 +14,7 @@
 | [#7](https://github.com/klmin/llm-playground/pull/7) | 검색 평가를 CI에 추가(`retrieval-eval`, hit 0.85·MRR 0.75 기준) |
 | [#8](https://github.com/klmin/llm-playground/pull/8) | Langfuse 트레이싱(`tracing.py`): 검색·리랭킹·LLM 호출·도구 호출 단계, 토큰 수, 평가 점수 |
 | [#9](https://github.com/klmin/llm-playground/pull/9) | LangGraph 에이전트(`wf-graph`)와 그래프용 한 턴 `llm.chat` |
+| [#10](https://github.com/klmin/llm-playground/pull/10) | MCP 티켓 서버(`tickets-mcp`), 쓰기 도구 사람 승인(`interrupt`), 가드레일 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
@@ -124,7 +125,8 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
 4. ~~**트레이싱**~~ (코드 완료, README 「트레이싱」). 키가 있을 때만 켜지고, 테스트는 메모리 exporter로 네트워크 없이 확인한다. 남은 것: Langfuse 키를 넣고 실제 답·채점을 한 번 돌려 화면에서 확인한다(여기엔 LLM·Langfuse 키가 없어 못 했다). Gemini 에이전트는 자동 함수 호출이 중간 호출의 토큰 수를 주지 않아 도구 호출만 남는데, 5번에서 에이전트를 다시 만들 때 모델 호출마다 남긴다
 5. **LangGraph로 에이전트를 다시 만들기 + MCP:** 실제 시스템(DB, 티켓)을 MCP 서버로 연결하고, 사람 승인 단계와 가드레일을 넣는다
    - ~~5-1. LangGraph 에이전트~~ (`wf-graph`). LangChain 모델 클래스 대신 `llm.chat`을 노드에서 불러 LLM 호출 규칙을 지킨다. 실제 모델로는 못 돌려 봤다(키 없음)
-   - 5-2. MCP 티켓 서버(SQLite)를 만들어 그래프에 연결한다. 쓰기 도구(`readOnlyHint`가 아닌 것)는 LangGraph `interrupt`로 사람 승인을 받고, 입력 검증·도구 허용 목록·반복 상한을 가드레일로 둔다
+   - ~~5-2. MCP 티켓 서버 + 사람 승인 + 가드레일~~ (README 「MCP 티켓 서버와 사람 승인」). `mcp` 2.x(`MCPServer`, `Client`). 테스트는 서버를 프로세스 안에서 붙여 승인·거절·서버 검증까지 확인하고, stdio 연결은 손으로 확인했다. 실제 모델로는 못 돌려 봤다(키 없음)
+   - 남은 것: 실제 모델로 승인 흐름 확인, 대화를 이어 가는 멀티턴(지금은 질문 하나에 스레드 하나), DB처럼 다른 실제 시스템 MCP 서버 연결
 6. **에이전트 백엔드:** SSE 스트리밍, Kafka 비동기 작업, 모델 폴백, OpenTelemetry. commerce-saga에서 쓴 경험을 살리는 차별화 포인트다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)

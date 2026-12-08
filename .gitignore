@@ -16,6 +16,9 @@ build/
 # 로컬 벡터 DB
 .chroma/
 
+# 연습용 티켓 DB (tickets-mcp)
+.tickets.db
+
 # 평가 결과 (rag-eval)
 eval-results/
 

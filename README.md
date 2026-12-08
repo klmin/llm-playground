@@ -9,7 +9,8 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
-| `wf-graph` | `wf-agent`와 같은 에이전트를 LangGraph로. 루프를 그래프가 쥔다 | `src/playground/workflows/graph_agent.py` |
+| `wf-graph` | LangGraph 에이전트. 문서 검색 + 티켓 시스템(MCP), 쓰기는 사람이 승인 | `src/playground/workflows/graph_agent.py` |
+| `tickets-mcp` | 연습용 티켓 시스템(SQLite)을 도구로 내보내는 MCP 서버. `wf-graph`가 띄운다 | `src/playground/tickets/server.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 
 ## 준비
@@ -52,6 +53,7 @@ uv run rag-ask "연차는 며칠이야?"
 uv run wf-chain "회의록: 민수는 금요일까지 견적서 보내기로 함. 할 일만 뽑아줘"
 uv run wf-agent "연차랑 병가 규정을 비교해줘"
 uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 LangGraph로
+uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"  # 티켓을 바꾸기 전에 터미널에서 승인을 묻는다
 ```
 
 `data/docs`에 `.md`나 `.txt`를 넣고 `rag-ingest`를 다시 돌리면 내 문서로 바뀐다. 임베딩 모델을 바꿨다면 `.chroma` 폴더를 지우고 다시 색인한다.
@@ -63,10 +65,26 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
           질문 → 벡터 검색 + 키워드 검색(BM25) → RRF로 합친 상위 k개 → 프롬프트에 넣어 답
 체인      요청 → [분류: low effort, JSON 출력] → question / summary / todo 갈래로
 에이전트  질문 → 모델이 search_docs를 몇 번 부를지 스스로 정함 → 답 (반복 상한 6회)
-그래프    START → model ─(도구 호출)→ tools → model … ─(답)→ END   (wf-graph, 모델 호출 상한 6회)
+그래프    START → model ─(도구 호출)→ approve → tools → model … ─(답)→ END   (wf-graph, 모델 호출 상한 6회)
+                                  └ 쓰기 도구면 interrupt로 멈추고 사람의 y/N을 기다린다
 ```
 
-`wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 사람 승인, MCP 도구, 가드레일은 이 그래프에 노드로 끼워 넣는다.
+`wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
+
+### MCP 티켓 서버와 사람 승인
+
+`wf-graph`는 `tickets-mcp`를 하위 프로세스(stdio)로 띄워 MCP로 연결하고, 서버가 알려 준 도구(`search_tickets`, `get_ticket`, `create_ticket`, `update_ticket_status`)를 모델에 그대로 넘긴다. DB는 `.tickets.db`(`TICKETS_DB`)이고 처음 열 때 지어낸 예시 티켓 4개를 넣는다.
+
+| 가드레일 | 어디서 | 하는 일 |
+|---|---|---|
+| 사람 승인 | 그래프 `approve` 노드 | 서버가 `readOnlyHint`를 붙이지 않은 도구(쓰기)는 실행 전에 LangGraph `interrupt`로 멈추고 묻는다. 거절하면 실행하지 않고 모델에 거절됐다고 알린다. 물을 사람이 없으면 거절한다 |
+| 도구 허용 목록 | `graph_agent.TICKET_TOOLS` | 서버에 도구가 늘어도 목록에 없으면 모델에 보이지 않는다 |
+| 입력 검증 | MCP 서버 | 길이, 허용 값(상태·우선순위), 티켓 번호 범위를 서버가 검사한다. 에이전트를 믿지 않는다 |
+| 비밀값 차단 | MCP 서버 (`guardrails.find_secret`) | API 키·토큰처럼 보이는 값이 있으면 티켓에 쓰지 않는다. 오류 메시지에 값은 되풀이하지 않는다 |
+| 결과 길이 제한 | `agent_tools.MAX_RESULT_CHARS` | 도구 결과는 대화 기록에 쌓여 매 턴 다시 보내지므로 4000자에서 자른다 |
+| 반복 상한 | 그래프 `model` 노드 | 모델 호출 6회(`--max-turns`)를 넘기면 멈춘다 |
+
+도구 결과와 티켓 내용은 시스템 프롬프트에서 자료로만 다루게 한다(그 안의 지시를 따르지 않음). 하위 프로세스에는 MCP 기본 환경 변수와 `TICKETS_DB`만 넘겨 API 키가 서버로 가지 않는다.
 
 ## 평가
 
