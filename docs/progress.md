@@ -15,7 +15,7 @@
 | [#8](https://github.com/klmin/llm-playground/pull/8) | Langfuse 트레이싱(`tracing.py`): 검색·리랭킹·LLM 호출·도구 호출 단계, 토큰 수, 평가 점수 |
 | [#9](https://github.com/klmin/llm-playground/pull/9) | LangGraph 에이전트(`wf-graph`)와 그래프용 한 턴 `llm.chat` |
 | [#10](https://github.com/klmin/llm-playground/pull/10) | MCP 티켓 서버(`tickets-mcp`), 쓰기 도구 사람 승인(`interrupt`), 가드레일 |
-| 6-1 | 에이전트 API(`agent-api`): SSE 이벤트, HTTP 승인 |
+| [#11](https://github.com/klmin/llm-playground/pull/11) | 에이전트 API(`agent-api`): SSE 이벤트, HTTP 승인 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
