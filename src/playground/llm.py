@@ -1,4 +1,4 @@
-"""LLM 호출을 한 곳에 모은 얇은 래퍼. Claude와 Gemini를 `.env`의 LLM_PROVIDER로 고른다.
+"""LLM 호출을 한 곳에 모은 얇은 래퍼. Claude, Gemini, OpenAI를 `.env`의 LLM_PROVIDER로 고른다.
 
 모델 ID, 거절·잘림 처리, 도구 호출 루프를 여기서만 다룬다. 나머지 코드는
 `ask`, `ask_json`, `run_agent`만 부르고 어떤 회사 모델인지 몰라도 된다.
@@ -19,11 +19,17 @@ from playground import tracing
 load_dotenv()
 
 PROVIDER = os.getenv("LLM_PROVIDER", "claude").strip().lower()
-_DEFAULT_MODELS = {"claude": "claude-opus-5-5", "gemini": "gemini-3.6-flash"}
+_DEFAULT_MODELS = {
+    "claude": "claude-opus-5-5",
+    "gemini": "gemini-3.6-flash",
+    "openai": "gpt-6.2-sol",
+}
 if PROVIDER not in _DEFAULT_MODELS:
-    raise ValueError(f"LLM_PROVIDER는 claude 또는 gemini여야 합니다 (지금: {PROVIDER!r})")
+    raise ValueError(
+        f"LLM_PROVIDER는 claude, gemini, openai 중 하나여야 합니다 (지금: {PROVIDER!r})"
+    )
 
-# CLAUDE_MODEL / GEMINI_MODEL 로 바꿀 수 있다
+# CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL 로 바꿀 수 있다
 MODEL = os.getenv(f"{PROVIDER.upper()}_MODEL") or _DEFAULT_MODELS[PROVIDER]
 
 ToolCallback = Callable[[str, dict[str, Any]], None]
@@ -65,6 +71,8 @@ def ask(
     ) as gen:
         if PROVIDER == "gemini":
             return _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen)
+        if PROVIDER == "openai":
+            return _openai_ask(messages, effort, max_tokens, schema, model, gen)
         return _claude_ask(prompt, system, effort, max_tokens, schema, model, gen)
 
 
@@ -97,6 +105,8 @@ def run_agent(
         if PROVIDER == "gemini":
             # 자동 함수 호출(AFC)은 중간 호출의 토큰 수를 돌려주지 않아 도구 호출만 남는다
             text = _gemini_agent(question, system, tools, max_iterations, on_tool_call)
+        elif PROVIDER == "openai":
+            text = _openai_agent(question, system, tools, max_iterations, on_tool_call, obs)
         else:
             text = _claude_agent(question, system, tools, max_iterations, on_tool_call, obs)
         obs.update(output=text)
@@ -162,6 +172,17 @@ def tool_results_message(results: list[tuple[ToolCall, str, bool]]) -> dict[str,
                 response["id"] = call.id
             parts.append({"function_response": response})
         return {"role": "user", "parts": parts}
+    if PROVIDER == "openai":
+        # OpenAI는 결과마다 tool 메시지가 따로다. 기록에는 한 덩어리로 두고 보낼 때 펼친다
+        tool_messages = [
+            {
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": f"오류: {text}" if failed else text,
+            }
+            for call, text, failed in results
+        ]
+        return {"role": _TOOL_RESULTS, "messages": tool_messages}
     blocks = [
         {"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": failed}
         for call, text, failed in results
@@ -188,6 +209,8 @@ def chat(
     ) as gen:
         if PROVIDER == "gemini":
             turn = _gemini_chat(messages, system, tools, effort, max_tokens, gen)
+        elif PROVIDER == "openai":
+            turn = _openai_chat(messages, system, tools, effort, max_tokens, gen)
         else:
             turn = _claude_chat(messages, system, tools, effort, max_tokens, gen)
         gen.update(output=turn.message)
@@ -223,6 +246,24 @@ def gemini_usage(response: Any) -> dict[str, int]:
         "input_cached": cached,
         "output": usage.candidates_token_count or 0,
         "output_reasoning": usage.thoughts_token_count or 0,
+    }
+    return {k: n for k, n in counts.items() if n}
+
+
+def openai_usage(response: Any) -> dict[str, int]:
+    """OpenAI 응답의 토큰 수. prompt_tokens에는 캐시분이, completion_tokens에는 추론 토큰이
+    들어 있어서 Langfuse가 더할 때 두 번 세지 않게 나눠 둔다."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {}
+    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = getattr(details, "reasoning_tokens", None) or 0
+    counts = {
+        "input": (usage.prompt_tokens or 0) - cached,
+        "input_cached": cached,
+        "output": (usage.completion_tokens or 0) - reasoning,
+        "output_reasoning": reasoning,
     }
     return {k: n for k, n in counts.items() if n}
 
@@ -468,9 +509,7 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
     )
     try:
-        response = _gemini().models.generate_content(
-            model=MODEL, contents=messages, config=config
-        )
+        response = _gemini().models.generate_content(model=MODEL, contents=messages, config=config)
     except errors.ClientError as e:
         if e.code == 429:
             raise RateLimitError(f"{MODEL} 호출 한도에 걸렸습니다: {e.message}") from e
@@ -488,3 +527,169 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
     ]
     # thought_signature 같은 bytes는 base64 문자열이 된다. 다시 보낼 때 SDK가 bytes로 되돌린다
     return Turn(text, calls, content.model_dump(mode="json", exclude_none=True))
+
+
+# ---------------------------------------------------------------- OpenAI (Chat Completions)
+
+_TOOL_RESULTS = "tool_results"  # tool_results_message가 만든 묶음. 보낼 때 tool 메시지들로 펼친다
+
+_openai_client: Any = None
+
+
+def _openai() -> Any:
+    """인증은 OPENAI_API_KEY 환경 변수(.env)에서 자동으로 찾는다.
+
+    SDK가 429·5xx를 간격을 늘려 가며 다시 시도한다(max_retries).
+    """
+    global _openai_client
+    if _openai_client is None:
+        import openai
+
+        _openai_client = openai.OpenAI(max_retries=3)
+    return _openai_client
+
+
+def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = [{"role": "system", "content": system}] if system else []
+    for message in messages:
+        if message.get("role") == _TOOL_RESULTS:
+            out.extend(message["messages"])
+        else:
+            out.append(message)
+    return out
+
+
+def _openai_create(gen: Any, **params: Any) -> Any:
+    import openai
+
+    try:
+        response = _openai().chat.completions.create(**params)
+    except openai.RateLimitError as e:
+        raise RateLimitError(f"{params['model']} 호출 한도에 걸렸습니다: {e}") from e
+    gen.update(usage_details=openai_usage(response))
+    return response
+
+
+def _openai_check(response: Any) -> Any:
+    """거절, 빈 응답, 잘림, 필터면 LLMError. 아니면 첫 choice의 message."""
+    if not response.choices:
+        raise LLMError("모델 응답이 비어 있습니다")
+    choice = response.choices[0]
+    message = choice.message
+    if getattr(message, "refusal", None):
+        raise LLMError("모델이 응답을 거절했습니다")
+    reason = choice.finish_reason
+    if reason == "length":
+        raise LLMError("max_tokens에 걸려 답이 잘렸습니다. max_tokens를 늘려 보세요")
+    if reason == "content_filter":
+        raise LLMError("콘텐츠 필터에 걸려 답이 막혔습니다 (finish_reason=content_filter)")
+    if reason not in ("stop", "tool_calls"):
+        raise LLMError(f"모델이 답을 끝내지 못했습니다 (finish_reason={reason})")
+    return message
+
+
+def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
+    params: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_completion_tokens": max_tokens,
+        "reasoning_effort": effort,
+    }
+    if schema is not None:
+        # strict는 모든 속성이 required이고 additionalProperties가 false인 스키마만 받는다.
+        # 다른 회사와 같은 스키마를 쓰려고 끄고, 결과는 호출하는 쪽(json.loads)에서 확인한다
+        params["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": schema, "strict": False},
+        }
+    response = _openai_create(gen, **params)
+    text = _openai_check(response).content or ""
+    gen.update(output=text)
+    return text
+
+
+def _openai_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
+    params: dict[str, Any] = {
+        "model": MODEL,
+        "messages": _openai_messages(system, messages),
+        "max_completion_tokens": max_tokens,
+        "reasoning_effort": effort,
+    }
+    if tools:
+        params["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                },
+            }
+            for t in tools
+        ]
+    response = _openai_create(gen, **params)
+    message = _openai_check(response)  # 거절·잘림이면 여기서 LLMError
+    calls = []
+    for call in message.tool_calls or []:
+        if call.type != "function":
+            raise LLMError(f"모르는 도구 호출 종류입니다 ({call.type})")
+        try:
+            args = json.loads(call.function.arguments or "{}")
+        except ValueError:
+            args = None
+        if not isinstance(args, dict):
+            # 모델이 늘 올바른 JSON을 만들지는 않는다. 엉뚱한 인자로 도구를 부르지 않는다
+            raise LLMError(f"도구 {call.function.name}의 인자가 JSON 객체가 아닙니다")
+        calls.append(ToolCall(call.id, call.function.name, args))
+    record: dict[str, Any] = {"role": "assistant", "content": message.content}
+    if message.tool_calls:
+        record["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.function.name, "arguments": call.function.arguments},
+            }
+            for call in message.tool_calls
+        ]
+    return Turn(message.content or "", calls, record)
+
+
+class _UsageSum:
+    """에이전트 루프의 턴마다 토큰을 더한다 (_openai_create가 gen.update로 넘긴다)."""
+
+    def __init__(self) -> None:
+        self.usage: dict[str, int] = {}
+
+    def update(self, usage_details: dict[str, int] | None = None, **_: Any) -> None:
+        for key, n in (usage_details or {}).items():
+            self.usage[key] = self.usage.get(key, 0) + n
+
+
+def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs) -> str:
+    """도구 루프를 직접 돈다 (OpenAI SDK에는 Claude의 tool_runner 같은 것이 없다)."""
+    specs = [Tool.from_function(f) for f in tools]
+    funcs = {spec.name: f for spec, f in zip(specs, tools, strict=True)}
+    messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+    total = _UsageSum()
+    try:
+        for _ in range(max_iterations + 1):  # 도구를 부르는 턴 max_iterations번 + 마지막 답
+            turn = _openai_chat(messages, system, specs, "medium", 16000, total)
+            messages.append(turn.message)
+            if not turn.tool_calls:
+                return turn.text
+            results = []
+            for call in turn.tool_calls:
+                if on_tool_call:
+                    on_tool_call(call.name, call.args)
+                func = funcs.get(call.name)
+                if func is None:
+                    results.append((call, f"모르는 도구입니다: {call.name}", True))
+                    continue
+                try:
+                    results.append((call, str(func(**call.args)), False))
+                except Exception as e:  # 도구 실패는 모델에 알려 다른 방법을 찾게 한다
+                    results.append((call, f"{type(e).__name__}", True))
+            messages.append(tool_results_message(results))
+        raise LLMError(f"반복 상한({max_iterations}회)까지 도구만 부르다 끝났습니다")
+    finally:
+        obs.update(metadata={"usage": total.usage})
