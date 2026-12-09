@@ -199,3 +199,45 @@ def test_Gemini_서버_오류는_넘길_수_있는_오류다():
     with pytest.raises(errors.ClientError):  # 잘못된 요청은 그대로
         with llm._gemini_errors("m"):
             raise errors.ClientError(400, {"error": {"message": "bad"}})
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ReadTimeout("slow"),
+    ],
+)
+def test_Gemini_연결_실패도_넘길_수_있는_오류다(error):
+    with pytest.raises(llm.ModelUnavailableError):
+        with llm._gemini_errors("m"):
+            raise error
+
+
+def test_넘긴_모델이_막히면_원래_모델로_돌아간다(monkeypatch):
+    call = completion(
+        tool_calls=[("c1", "find", json.dumps({"query": "연차"}))], finish_reason="tool_calls"
+    )
+    models = Models(
+        monkeypatch,
+        main=[status_error(openai.InternalServerError, 503), completion("15일")],
+        backup=[call, status_error(openai.RateLimitError, 429)],
+    )
+    assert llm.run_agent("연차?", system="", tools=[find]) == "15일"
+    assert models.called == ["main", "backup", "backup", "main"]
+
+
+def test_평가는_폴백을_끈다(monkeypatch):
+    from playground.rag import eval as rag_eval
+
+    seen = []
+
+    def stop(*args, **kwargs):
+        seen.append(list(llm.FALLBACK_MODELS))
+        raise SystemExit
+
+    monkeypatch.setattr(rag_eval, "evaluate", stop)
+    monkeypatch.setattr("sys.argv", ["rag-eval", "--limit", "1"])
+    with pytest.raises(SystemExit):
+        rag_eval.main()
+    assert seen == [[]]  # 다른 모델의 답·채점이 섞이면 점수를 비교할 수 없다

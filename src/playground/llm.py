@@ -70,9 +70,12 @@ _COOLDOWN = 60.0
 _cooling: dict[str, float] = {}  # 모델 → 다시 써 볼 시각(time.monotonic)
 
 
-def _models(first: str) -> list[str]:
-    """first와 FALLBACK_MODELS를 시도할 순서로. 잠시 쉬는 모델은 뒤로 미룬다(모두 쉬어도 시도)."""
-    models = [first, *(m for m in FALLBACK_MODELS if m != first)]
+def _models(first: str, also: tuple[str, ...] = ()) -> list[str]:
+    """first, also, FALLBACK_MODELS를 시도할 순서로(겹치면 한 번만).
+
+    잠시 쉬는 모델은 뒤로 미룬다(모두 쉬어도 시도).
+    """
+    models = list(dict.fromkeys([first, *also, *FALLBACK_MODELS]))
     now = time.monotonic()
     return sorted(models, key=lambda m: _cooling.get(m, 0.0) > now)
 
@@ -83,15 +86,17 @@ def _with_fallback(
     call: Callable[[str], Any],
     *,
     can_retry: Callable[[], bool] = lambda: True,
+    also: tuple[str, ...] = (),
 ) -> tuple[Any, str]:
     """call(모델)을 부르고, 모델을 쓸 수 없으면 다음 모델로 같은 요청을 다시 보낸다.
 
     거절·잘림·잘못된 요청은 다른 모델로 바꿔도 같으니 넘기지 않는다.
     can_retry: 다시 보내도 되는지. 도구가 이미 실행된 에이전트를 처음부터 다시 돌리면
                도구도 다시 실행되므로(부작용이 두 번) False를 돌려 멈춘다.
+    also: first 다음에 해 볼 모델 (넘긴 뒤에도 원래 모델을 후보로 남길 때)
     돌려주는 값: (결과, 실제로 답한 모델)
     """
-    models = _models(first)
+    models = _models(first, also)
     for i, model in enumerate(models):
         try:
             result = call(model)
@@ -525,6 +530,22 @@ def _gemini_errors(model: str) -> Iterator[None]:
         raise
     except errors.ServerError as e:
         raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e.message}") from e
+    except _transport_errors() as e:  # 연결 실패, 시간 초과는 HTTP 응답 없이 전송 계층에서 난다
+        raise ModelUnavailableError(f"{model}에 연결하지 못했습니다: {type(e).__name__}") from e
+
+
+def _transport_errors() -> tuple[type[BaseException], ...]:
+    """google-genai가 쓰는 HTTP 라이브러리(httpx, 있으면 httpx2)의 전송 오류."""
+    import httpx
+
+    found: list[type[BaseException]] = [httpx.TransportError]
+    try:
+        import httpx2
+
+        found.append(httpx2.TransportError)
+    except ImportError:
+        pass
+    return tuple(found)
 
 
 def _gemini_agent(question, system, tools, max_iterations, on_tool_call, model) -> str:
@@ -794,6 +815,7 @@ def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs) ->
                 model,
                 obs,
                 lambda m: _openai_chat(messages, system, specs, "medium", 16000, total, m),
+                also=(MODEL,),  # 넘긴 모델마저 막히면 원래 모델이 풀렸을 수 있다
             )
             messages.append(turn.message)
             if not turn.tool_calls:

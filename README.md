@@ -92,6 +92,7 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 - `ask`·`chat`은 호출 한 번 단위로 넘긴다. `wf-graph`처럼 대화가 이어지는 중에 넘겨도 기록은 같은 회사 형식이라 그대로 보낸다
 - `run_agent`는 OpenAI면 루프를 직접 돌아 모델 호출마다 넘긴다. Claude·Gemini는 SDK가 루프를 돌아 중간에 끼어들 수 없어서, **도구가 아직 실행되지 않았을 때만** 다른 모델로 처음부터 다시 돈다(도구가 두 번 실행되지 않게)
 - 넘기면 경고 로그를 남기고, Langfuse에는 실제 모델과 `fallback_from`, OpenTelemetry 스팬에는 `gen_ai.response.model`이 남는다
+- `rag-eval`은 폴백을 끈다. 다른 모델의 답·채점이 섞이면 점수를 모델끼리 비교할 수 없다
 - 회사를 넘나드는 폴백(Claude ↔ Gemini)은 하지 않는다. 대화 기록 형식(도구 호출, thinking 서명)이 회사마다 달라 이어 보낼 수 없다
 
 ### MCP 티켓 서버와 사람 승인
