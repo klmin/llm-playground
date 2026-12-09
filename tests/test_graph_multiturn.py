@@ -44,9 +44,11 @@ class FakeModel:
     def __init__(self, *turns):
         self.turns = list(turns)
         self.seen: list[list[dict]] = []
+        self.systems: list[str] = []
 
     def __call__(self, messages, *, system, tools, on_text=None):
         self.seen.append(list(messages))
+        self.systems.append(system)
         turn = self.turns.pop(0)
         if isinstance(turn, Exception):
             raise turn
@@ -108,7 +110,7 @@ def test_모델_호출_상한은_질문마다_새로_센다():
 
 def test_모델에는_최근_질문_몇_개만_질문_경계에서_잘라_보낸다():
     model = FakeModel(final("답1"), calls("find", {"query": "x"}), final("답2"), final("답3"))
-    graph = graph_agent.build([local_tool(find)], chat=model, history=2)
+    graph = graph_agent.build([local_tool(find)], chat=model, history=2, summarizer=Summaries())
     ask(graph, "질문1")
     ask(graph, "질문2")
     ask(graph, "질문3")
@@ -123,6 +125,104 @@ def test_모델에는_최근_질문_몇_개만_질문_경계에서_잘라_보낸
 def test_history는_1_이상이어야_한다():
     with pytest.raises(ValueError):
         graph_agent.build([local_tool(find)], chat=FakeModel(), history=0)
+
+
+# ---------------------------------------------------------------- 오래된 대화 요약
+
+
+class Summaries:
+    """가짜 요약: 받은 (이전 요약, 질문·답)을 남기고 질문을 이어 붙인 문자열을 돌려준다."""
+
+    def __init__(self, *errors):
+        self.errors = list(errors)
+        self.calls: list[tuple[str, list[dict]]] = []
+
+    def __call__(self, previous, pairs):
+        self.calls.append((previous, pairs))
+        if self.errors:
+            raise self.errors.pop(0)
+        return "+".join(filter(None, [previous, *(p["q"] for p in pairs)]))
+
+
+def test_창_밖으로_밀려난_질문은_요약해_시스템_프롬프트에_붙인다():
+    model = FakeModel(final("답1"), final("답2"), final("답3"), final("답4"))
+    summaries = Summaries()
+    graph = graph_agent.build([local_tool(find)], chat=model, history=2, summarizer=summaries)
+    for q in ["질문1", "질문2"]:
+        ask(graph, q)
+    assert summaries.calls == []  # 아직 창 안이라 요약하지 않는다
+    assert graph_agent.SUMMARY_HEADER not in model.systems[-1]
+
+    ask(graph, "질문3")
+    assert summaries.calls == [("", [{"q": "질문1", "a": "답1"}])]
+    assert model.systems[-1].endswith(graph_agent.SUMMARY_HEADER + "질문1")
+    assert texts(model.seen[-1]) == ["질문2", "답2", "질문3"]
+
+    ask(graph, "질문4")  # 새로 밀려난 질문2만 이전 요약에 접는다
+    assert summaries.calls[-1] == ("질문1", [{"q": "질문2", "a": "답2"}])
+    assert model.systems[-1].endswith("질문1+질문2")
+
+
+def test_도구를_부른_질문은_최종_답만_요약에_넣는다():
+    model = FakeModel(calls("find", {"query": "연차"}), final("15일"), final("네"))
+    summaries = Summaries()
+    graph = graph_agent.build([local_tool(find)], chat=model, history=1, summarizer=summaries)
+    ask(graph, "연차는 며칠?")
+    ask(graph, "반차도 돼?")
+    assert summaries.calls == [("", [{"q": "연차는 며칠?", "a": "15일"}])]
+    assert texts(model.seen[-1]) == ["반차도 돼?"]
+
+
+def test_요약에_실패하면_요약_없이_답하고_다음_질문에_다시_접는다():
+    model = FakeModel(final("답1"), final("답2"), final("답3"))
+    summaries = Summaries(llm.RateLimitError("한도"))
+    graph = graph_agent.build([local_tool(find)], chat=model, history=1, summarizer=summaries)
+    ask(graph, "질문1")
+    assert ask(graph, "질문2") == "답2"
+    assert graph_agent.SUMMARY_HEADER not in model.systems[-1]
+
+    ask(graph, "질문3")  # 지난번에 못 접은 질문1과 새로 밀려난 질문2를 함께 접는다
+    assert summaries.calls[-1] == (
+        "",
+        [{"q": "질문1", "a": "답1"}, {"q": "질문2", "a": "답2"}],
+    )
+    assert model.systems[-1].endswith("질문1+질문2")
+
+
+def test_답_없이_오류로_끝난_질문은_건너뛴다():
+    model = FakeModel(llm.RateLimitError("한도"), final("답2"), final("답3"))
+    summaries = Summaries()
+    graph = graph_agent.build([local_tool(find)], chat=model, history=1, summarizer=summaries)
+    with pytest.raises(llm.RateLimitError):
+        ask(graph, "질문1")
+    ask(graph, "질문2")
+    assert summaries.calls == []  # 질문1은 답이 없어 접을 것이 없다
+    ask(graph, "질문3")
+    assert summaries.calls == [("", [{"q": "질문2", "a": "답2"}])]
+
+
+def test_요약_프롬프트는_이전_요약과_질문_답을_담고_긴_답은_자른다():
+    long = "가" * (graph_agent.ANSWER_LIMIT + 100)
+    prompt = graph_agent.summary_prompt("앞 요약", [{"q": "연차?", "a": long}])
+    assert "앞 요약" in prompt
+    assert "Q: 연차?" in prompt
+    assert "100자를 잘랐습니다" in prompt
+    assert "(없음)" in graph_agent.summary_prompt("", [{"q": "q", "a": "a"}])
+
+
+def test_기본_요약은_llm_ask로_하고_길면_자른다(monkeypatch):
+    seen = {}
+
+    def fake_ask(prompt, **kwargs):
+        seen.update(kwargs, prompt=prompt)
+        return "  " + "요" * (graph_agent.SUMMARY_LIMIT + 10)
+
+    monkeypatch.setattr(llm, "ask", fake_ask)
+    text = graph_agent.summarize("", [{"q": "연차?", "a": "15일"}])
+    assert seen["system"] == graph_agent.SUMMARY_SYSTEM
+    assert "Q: 연차?" in seen["prompt"]
+    assert text.startswith("요" * graph_agent.SUMMARY_LIMIT)
+    assert "10자를 잘랐습니다" in text
 
 
 # ---------------------------------------------------------------- API
