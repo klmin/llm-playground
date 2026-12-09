@@ -7,6 +7,8 @@
     POST /runs                 {"question"}  → SSE: run, token·tool_call…, approval | answer
     POST /runs/{id}/approval   {"approval_id", "decisions"}
                                              → SSE: token·tool_call…, approval | answer
+    POST /runs/{id}/messages   {"question"}  → SSE: token·tool_call…, approval | answer
+                               끝난 실행에 이어 묻는다(앞의 대화를 기억한다)
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
@@ -85,9 +87,16 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
     telemetry.instrument_app(app)
 
     def stream(
-        run_id: str, inputs: Any, *, first: tuple[str, ...] = (), interrupt_id: str | None = None
+        run_id: str,
+        inputs: Any,
+        *,
+        first: tuple[str, ...] = (),
+        interrupt_id: str | None = None,
+        follow_up: bool = False,
     ) -> StreamingResponse:
-        """interrupt_id: 승인으로 이어 갈 때 확인해 둔 멈춤 지점. 그새 바뀌었으면 잇지 않는다"""
+        """interrupt_id: 승인으로 이어 갈 때 확인해 둔 멈춤 지점. 그새 바뀌었으면 잇지 않는다
+        follow_up: 이어 묻기. 그새 실행이 끝나지 않은 상태가 됐으면 잇지 않는다
+        """
 
         async def body() -> AsyncIterator[str]:
             # 확인과 표시 사이에 await가 없어 같은 run_id 스트림이 둘 돌 수 없다.
@@ -101,6 +110,9 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
                 if interrupt_id is not None and await _waiting_on(config) != interrupt_id:
                     # 같은 승인을 두 번 보낸 경우. 두 번째가 다음 승인 요청에 잘못 붙지 않게 한다
                     yield sse("error", {"message": "이미 처리된 승인입니다"})
+                    return
+                if follow_up and await _unfinished(config):
+                    yield sse("error", {"message": "끝난 실행에만 이어 물을 수 있습니다"})
                     return
                 for chunk in first:
                     yield chunk
@@ -134,6 +146,11 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
             # 프록시가 모아 두지 않고 바로 흘려보내게
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    async def _unfinished(config: dict[str, Any]) -> bool:
+        # next가 있으면 승인을 기다리거나 오류로 멈춘 실행이다. 여기에 질문을 넣으면 답하지 않은
+        # 도구 호출이 기록에 남은 채 새 질문이 붙고, 기다리던 승인도 버려진다
+        return bool((await app.state.graph.aget_state(config)).next)
 
     async def _waiting_on(config: dict[str, Any]) -> str | None:
         snapshot = await app.state.graph.aget_state(config)
@@ -171,6 +188,20 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
         if len(req.decisions) != len(asked):
             raise HTTPException(422, f"승인할 호출이 {len(asked)}개입니다")
         return stream(run_id, Command(resume=req.decisions), interrupt_id=pause.id)
+
+    @app.post("/runs/{run_id}/messages")
+    async def follow_up(run_id: str, req: RunRequest) -> StreamingResponse:
+        if run_id in running:
+            raise HTTPException(409, "이 실행은 아직 진행 중입니다")
+        config = {"configurable": {"thread_id": run_id}}
+        snapshot = await app.state.graph.aget_state(config)
+        if not snapshot.values:
+            raise HTTPException(404, "없는 실행입니다")
+        if snapshot.interrupts:
+            raise HTTPException(409, "승인을 기다리는 실행입니다. 승인부터 보내세요")
+        if snapshot.next:
+            raise HTTPException(409, "끝나지 않은 실행입니다(오류로 멈춤). 새 실행을 시작하세요")
+        return stream(run_id, graph_agent.initial_state(req.question), follow_up=True)
 
     return app
 
