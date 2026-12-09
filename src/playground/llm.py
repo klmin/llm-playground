@@ -433,6 +433,8 @@ def _claude_errors(model: str) -> Iterator[None]:
         raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e}") from e
     except (anthropic.InternalServerError, anthropic.APIConnectionError) as e:
         raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}") from e
+    except _transport_errors() as e:  # 스트림 본문을 읽다 끊기면 SDK가 httpx 예외를 그대로 낸다
+        raise ModelUnavailableError(f"{model}의 응답을 읽다 끊겼습니다: {type(e).__name__}") from e
 
 
 def _finish(gen, response, usage, text) -> str:
@@ -786,6 +788,8 @@ def _openai_errors(model: str) -> Iterator[None]:
         raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e}") from e
     except (openai.InternalServerError, openai.APIConnectionError) as e:
         raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}") from e
+    except _transport_errors() as e:  # 스트림 본문을 읽다 끊기면 SDK가 httpx 예외를 그대로 낸다
+        raise ModelUnavailableError(f"{model}의 응답을 읽다 끊겼습니다: {type(e).__name__}") from e
 
 
 def _openai_stream(gen: Any, on_text: TextCallback, **params: Any) -> Any:

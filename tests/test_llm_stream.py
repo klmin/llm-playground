@@ -342,3 +342,29 @@ def test_API는_조각을_token_이벤트로_흘려보낸다(monkeypatch):
     tokens = "".join(data["text"] for kind, data in got if kind == "token")
     assert tokens == "찾아볼게요15일입니다"
     assert got[-1] == ("answer", {"text": "15일입니다"})
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("closed")])
+def test_스트림을_읽다_끊긴_전송_오류도_다른_모델로_넘긴다(monkeypatch, error):
+    monkeypatch.setattr(llm, "PROVIDER", "openai")
+    monkeypatch.setattr(llm, "FALLBACK_MODELS", ["backup"])
+
+    def cut():
+        raise error
+        yield  # 제너레이터로 만들어 읽을 때 오류가 나게
+
+    def create(**kwargs):
+        if kwargs["model"] == "main":
+            return cut()
+        return iter([openai_chunk("다른 모델"), openai_chunk(finish="stop")])
+
+    monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=create))))
+    turn, pieces = stream_chat()
+    assert (pieces, turn.model) == (["다른 모델"], "backup")
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("closed")])
+def test_claude_스트림을_읽다_끊겨도_넘길_수_있는_오류다(error):
+    with pytest.raises(llm.ModelUnavailableError):
+        with llm._claude_errors("m"):
+            raise error
