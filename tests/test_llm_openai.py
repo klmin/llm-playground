@@ -191,14 +191,22 @@ def test_에이전트는_도구를_돌리고_상한에서_멈춘다(client, monk
     assert seen == ["find", "find"]  # 마지막 턴의 도구 호출은 실행하지 않는다
 
 
-@pytest.mark.parametrize("code", ["billing_not_active", "insufficient_quota"])
-def test_결제_문제는_호출_한도와_구분해_알린다(monkeypatch, code):
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("billing_not_active", "billing_not_active"),
+        ("insufficient_quota", "insufficient_quota"),
+        # 선불 크레딧을 다 쓰면 code는 이렇게, type은 insufficient_quota로 온다 (실제 응답)
+        ("credit_balance_exhausted", "insufficient_quota"),
+    ],
+)
+def test_결제_문제는_호출_한도와_구분해_알린다(monkeypatch, code, kind):
     import httpx
     import openai
 
     def create(**kwargs):
         response = httpx.Response(429, request=httpx.Request("POST", "https://api.openai.com"))
-        raise openai.RateLimitError("429", response=response, body={"code": code, "type": code})
+        raise openai.RateLimitError("429", response=response, body={"code": code, "type": kind})
 
     monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=create))))
     with pytest.raises(llm.LLMError, match="결제") as info:
