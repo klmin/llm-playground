@@ -13,6 +13,7 @@ wf-agent는 SDK(tool_runner, 자동 함수 호출)가 "모델 → 도구 → 모
     uv run wf-graph "연차랑 병가 규정을 비교해줘"
     uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"   # 바꾸기 전에 승인을 묻는다
     uv run wf-graph "..." --no-tickets   # 문서 검색만
+    uv run wf-graph "연차는 며칠이야?" --chat   # 답한 뒤 같은 대화로 이어 묻는다
 """
 
 from __future__ import annotations
@@ -59,8 +60,11 @@ class State(TypedDict):
     # 체크포인터가 저장하므로 직렬화하기 쉬운 dict로 둔다
     pending: list[dict[str, Any]]
     denied: list[int]  # pending 중 사람이 거절한 호출의 위치
-    turns: int  # 모델을 부른 횟수
+    turns: int  # 이번 질문에서 모델을 부른 횟수 (질문마다 0부터)
     answer: str
+    # 질문(사용자 메시지)마다 그 질문이 messages에서 시작하는 위치. 모델에는 최근 질문 몇 개만
+    # 보내는데, 질문 경계에서 잘라야 도구 호출과 결과(그리고 thinking 서명)가 갈라지지 않는다
+    starts: Annotated[list[int], operator.add]
 
 
 def build(
@@ -71,6 +75,7 @@ def build(
     chat: Chat | None = None,
     checkpointer: Any = None,
     stream_tokens: bool = False,
+    history: int = 5,
 ) -> Any:
     """에이전트 그래프를 만든다.
 
@@ -81,10 +86,24 @@ def build(
                   작업자(jobs/worker.py)는 다시 떠도 이어 가도록 SQLite를 넘긴다
     stream_tokens: 모델 답을 스트리밍으로 받아 조각마다 events()의 token 이벤트로 낸다.
                    사람이 지켜보는 CLI·API는 켜고, 결과만 저장하는 작업자는 끈다
+    history: 같은 스레드로 이어 물을 때 모델에 보낼 최근 질문 수(지금 질문 포함).
+             기록은 모두 체크포인터에 남지만, 다 보내면 질문할수록 입력 토큰이 끝없이 는다
     """
+    if history < 1:
+        raise ValueError("history는 1 이상이어야 합니다")
     chat = chat or llm.chat
     by_name = {t.spec.name: t for t in tools}
     specs = [t.spec for t in tools]
+
+    def begin(state: State) -> dict[str, Any]:
+        # 질문이 들어올 때마다(처음이든 이어 묻든) 한 번 돈다. 승인 뒤 이어 갈 때는 돌지 않는다.
+        # 입력의 사용자 메시지가 이미 messages 끝에 붙어 있다
+        return {"starts": [len(state["messages"]) - 1]}
+
+    def window(state: State) -> list[dict[str, Any]]:
+        """모델에 보낼 기록: 최근 history개 질문부터 끝까지."""
+        starts = state.get("starts") or [0]  # 이 필드가 없던 예전 체크포인트는 전부
+        return state["messages"][starts[max(0, len(starts) - history)] :]
 
     async def model(state: State) -> dict[str, Any]:
         if state["turns"] >= max_turns:
@@ -107,9 +126,7 @@ def build(
         with telemetry.span(f"chat {llm.MODEL}", attributes, kind=SpanKind.CLIENT) as current:
             # chat은 동기 함수라 스레드에서 돌린다 (MCP 연결 같은 다른 비동기 작업을 막지 않게).
             # to_thread는 컨텍스트를 복사해 넘기므로 그 안의 스팬도 이 트레이스에 붙는다
-            turn = await asyncio.to_thread(
-                chat, state["messages"], system=system, tools=specs, **extra
-            )
+            turn = await asyncio.to_thread(chat, window(state), system=system, tools=specs, **extra)
             current.set_attribute("agent.tool_calls", len(turn.tool_calls))
             if turn.model:  # 막혀서 다른 모델(llm.FALLBACK_MODELS)이 답했으면 그 모델
                 current.set_attribute("gen_ai.response.model", turn.model)
@@ -159,21 +176,27 @@ def build(
         return "approve" if state["pending"] else END
 
     graph = StateGraph(State)
+    graph.add_node("begin", begin)
     graph.add_node("model", model)
     graph.add_node("approve", approve)
     graph.add_node("tools", run_tools)
-    graph.add_edge(START, "model")
+    graph.add_edge(START, "begin")
+    graph.add_edge("begin", "model")
     graph.add_conditional_edges("model", after_model, ["approve", END])
     graph.add_edge("approve", "tools")
     graph.add_edge("tools", "model")
     # interrupt로 멈췄다가 이어 가려면 상태를 저장해 둘 체크포인터가 있어야 한다
     compiled = graph.compile(checkpointer=checkpointer or InMemorySaver())
     # LangGraph의 자체 상한(recursion_limit, 기본 25단계)에 먼저 걸리지 않게 max_turns에 맞춘다.
-    # model·approve·tools가 max_turns번씩 + 상한을 알리는 마지막 model 노드
-    return compiled.with_config(recursion_limit=3 * max_turns + 2)
+    # begin + model·approve·tools가 max_turns번씩 + 상한을 알리는 마지막 model 노드
+    return compiled.with_config(recursion_limit=3 * max_turns + 3)
 
 
 def initial_state(question: str) -> State:
+    """질문 하나의 입력. 새 스레드면 대화를 시작하고, 끝난 스레드에 넣으면 이어 묻는다.
+
+    messages는 뒤에 붙고(이전 대화가 남는다) 나머지는 이 질문을 위해 새로 시작한다.
+    """
     return {
         "messages": [llm.user_message(question)],
         "pending": [],
@@ -223,14 +246,17 @@ async def run(
     approver: Approver | None = None,
     on_tool_call: llm.ToolCallback | None = None,
     on_token: llm.TextCallback | None = None,
+    thread_id: str | None = None,
 ) -> str:
     """질문 하나를 끝까지 돌려 최종 답을 돌려준다.
 
     approver: 쓰기 도구 호출을 승인할지 묻는 함수. 없으면 모두 거절한다(안전한 쪽).
     on_tool_call: 모델이 도구를 부를 때마다 (이름, 인자).
     on_token: 모델이 쓰는 글 조각마다 (build(stream_tokens=True)일 때만 온다).
+    thread_id: 이어 물을 대화. 없으면 새 대화
     """
-    config = {"configurable": {"thread_id": str(uuid.uuid4())}}  # 대화 하나 = 스레드 하나
+    # 대화 하나 = 스레드 하나. 같은 thread_id로 다시 부르면 앞의 대화에 이어 묻는다
+    config = {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
     inputs: Any = initial_state(question)
     answer = ""
     while True:
@@ -291,13 +317,22 @@ async def amain(args: argparse.Namespace) -> str:
     async with AsyncExitStack() as stack:
         tools = await default_tools(stack, tickets=not args.no_tickets)
         graph = build(tools, max_turns=args.max_turns, stream_tokens=True)
-        return await run(
-            args.question,
-            graph,
-            approver=ask_console,
-            on_tool_call=lambda name, a: print(f"\n  -> {name}({a})"),
-            on_token=lambda text: print(text, end="", flush=True),  # 답이 쓰이는 대로 보인다
-        )
+        thread_id = str(uuid.uuid4())
+        question = args.question
+        while True:
+            answer = await run(
+                question,
+                graph,
+                approver=ask_console,
+                on_tool_call=lambda name, a: print(f"\n  -> {name}({a})"),
+                on_token=lambda text: print(text, end="", flush=True),  # 답이 쓰이는 대로
+                thread_id=thread_id,
+            )
+            if not args.chat:
+                return answer
+            question = (await asyncio.to_thread(input, "\n\n다음 질문 (빈 줄이면 끝): ")).strip()
+            if not question:
+                return answer
 
 
 def main() -> None:
@@ -305,6 +340,7 @@ def main() -> None:
     parser.add_argument("question")
     parser.add_argument("--max-turns", type=int, default=6, help="모델 호출 상한")
     parser.add_argument("--no-tickets", action="store_true", help="티켓(MCP) 도구 없이")
+    parser.add_argument("--chat", action="store_true", help="답한 뒤 같은 대화로 이어 묻는다")
     args = parser.parse_args()
 
     telemetry.setup("wf-graph")

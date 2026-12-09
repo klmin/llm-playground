@@ -59,6 +59,7 @@ uv run wf-chain "회의록: 민수는 금요일까지 견적서 보내기로 함
 uv run wf-agent "연차랑 병가 규정을 비교해줘"
 uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 LangGraph로
 uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"  # 티켓을 바꾸기 전에 터미널에서 승인을 묻는다
+uv run wf-graph "연차는 며칠이야?" --chat          # 답한 뒤 같은 대화로 이어 묻는다 (빈 줄이면 끝)
 uv run agent-api                                   # 같은 에이전트를 http://127.0.0.1:8000 에서 (아래 「에이전트 API」)
 docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 「Kafka 비동기 작업」)
 ```
@@ -117,6 +118,7 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 ```powershell
 curl.exe -N -X POST localhost:8000/runs -H "Content-Type: application/json" -d '{\"question\": \"VPN 티켓을 in_progress로 바꿔줘\"}'
 curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" -d '{\"approval_id\": \"<approval_id>\", \"decisions\": [true]}'
+curl.exe -N -X POST localhost:8000/runs/<run_id>/messages -H "Content-Type: application/json" -d '{\"question\": \"그걸 다 쓰면 어떻게 돼?\"}'
 ```
 
 | 이벤트 | data | 뜻 |
@@ -133,6 +135,8 @@ curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: appl
 - 답은 `token` 이벤트로 쓰이는 대로 흘린다. `llm.chat(on_text=...)`이 회사별 스트리밍 API로 받아 조각마다 부르고, 다 받으면 스트리밍하지 않을 때와 같은 한 턴(도구 호출, thinking 서명 포함)으로 모은다. 그래프 노드는 이를 LangGraph의 custom 스트림(`get_stream_writer`)에 써서 `updates`와 함께 내보낸다
 - 조각을 내보낸 뒤 모델이 막히면 다른 모델로 넘기지 않는다(받는 쪽에 같은 글이 두 번 가지 않게). 조각이 나가기 전에 막혔으면 넘긴다
 - `wf-graph`도 답을 쓰이는 대로 찍는다. `jobs-worker`는 결과만 저장하므로 스트리밍하지 않는다(`build(stream_tokens=False)`)
+- **이어 묻기(멀티턴):** 답이 끝난 실행에 `POST /runs/{run_id}/messages`로 질문을 보내면 같은 스레드에 이어 붙어 앞의 대화를 기억한다. 모델 호출 상한은 질문마다 새로 센다. 승인을 기다리거나 오류로 멈춘 실행에는 409로 받지 않는다(답하지 않은 도구 호출이 기록에 남거나 기다리던 승인이 버려지지 않게)
+- 기록은 모두 체크포인터에 남지만 모델에는 최근 질문 5개(`build(history=5)`)만 보낸다. 다 보내면 질문할수록 입력 토큰이 끝없이 는다. 질문이 시작되는 위치(`starts`)에서 잘라 도구 호출과 결과, thinking 서명이 갈라지지 않게 한다
 - 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다. 인증이 없으므로 기본은 `127.0.0.1`에만 연다
 
 ### Kafka 비동기 작업
