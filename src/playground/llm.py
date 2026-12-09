@@ -6,9 +6,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import functools
 import json
+import logging
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +37,16 @@ if PROVIDER not in _DEFAULT_MODELS:
 # CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL 로 바꿀 수 있다
 MODEL = os.getenv(f"{PROVIDER.upper()}_MODEL") or _DEFAULT_MODELS[PROVIDER]
 
+# 모델이 한도·서버 오류로 막히면 같은 회사의 이 모델들로 차례로 넘긴다.
+# GEMINI_FALLBACK_MODELS 처럼 쉼표로 적고, 빈 값이면 넘기지 않는다.
+# Claude는 API가 서버에서 대신 넘겨 주므로(fallbacks 베타) 기본값이 없다.
+# Gemini 무료 등급은 한도가 모델마다 따로라 가벼운 모델로 넘기면 이어서 쓸 수 있다
+_DEFAULT_FALLBACKS = {"claude": "", "gemini": "gemini-3.1-flash-lite", "openai": ""}
+_fallbacks = os.getenv(f"{PROVIDER.upper()}_FALLBACK_MODELS", _DEFAULT_FALLBACKS[PROVIDER])
+FALLBACK_MODELS = [m.strip() for m in _fallbacks.split(",") if m.strip()]
+
+log = logging.getLogger(__name__)
+
 ToolCallback = Callable[[str, dict[str, Any]], None]
 
 
@@ -39,8 +54,64 @@ class LLMError(RuntimeError):
     """모델이 쓸 수 있는 답을 주지 못했을 때."""
 
 
-class RateLimitError(LLMError):
+class ModelUnavailableError(LLMError):
+    """SDK가 다시 시도해도 모델을 쓸 수 없을 때(호출 한도, 서버 오류·혼잡).
+
+    요청 내용의 문제가 아니라서 다른 모델(FALLBACK_MODELS)로 넘길 수 있다.
+    """
+
+
+class RateLimitError(ModelUnavailableError):
     """다시 시도해도 호출 한도(429)에 막혔을 때. 무료 등급의 하루 한도가 대표적이다."""
+
+
+# 한도에 막힌 모델은 잠시 건너뛴다. 하루 한도라면 매번 SDK 재시도(수십 초)를 기다리게 된다
+_COOLDOWN = 60.0
+_cooling: dict[str, float] = {}  # 모델 → 다시 써 볼 시각(time.monotonic)
+
+
+def _models(first: str, also: tuple[str, ...] = ()) -> list[str]:
+    """first, also, FALLBACK_MODELS를 시도할 순서로(겹치면 한 번만).
+
+    잠시 쉬는 모델은 뒤로 미룬다(모두 쉬어도 시도).
+    """
+    models = list(dict.fromkeys([first, *also, *FALLBACK_MODELS]))
+    now = time.monotonic()
+    return sorted(models, key=lambda m: _cooling.get(m, 0.0) > now)
+
+
+def _with_fallback(
+    first: str,
+    obs: Any,
+    call: Callable[[str], Any],
+    *,
+    can_retry: Callable[[], bool] = lambda: True,
+    also: tuple[str, ...] = (),
+) -> tuple[Any, str]:
+    """call(모델)을 부르고, 모델을 쓸 수 없으면 다음 모델로 같은 요청을 다시 보낸다.
+
+    거절·잘림·잘못된 요청은 다른 모델로 바꿔도 같으니 넘기지 않는다.
+    can_retry: 다시 보내도 되는지. 도구가 이미 실행된 에이전트를 처음부터 다시 돌리면
+               도구도 다시 실행되므로(부작용이 두 번) False를 돌려 멈춘다.
+    also: first 다음에 해 볼 모델 (넘긴 뒤에도 원래 모델을 후보로 남길 때)
+    돌려주는 값: (결과, 실제로 답한 모델)
+    """
+    models = _models(first, also)
+    for i, model in enumerate(models):
+        try:
+            result = call(model)
+        except ModelUnavailableError as e:
+            if isinstance(e, RateLimitError):
+                _cooling[model] = time.monotonic() + _COOLDOWN
+            if i + 1 == len(models) or not can_retry():
+                raise
+            log.warning("%s을(를) 쓸 수 없어 %s(으)로 넘깁니다: %s", model, models[i + 1], e)
+            continue
+        _cooling.pop(model, None)
+        if model != first:
+            obs.update(model=model, metadata={"provider": PROVIDER, "fallback_from": first})
+        return result, model
+    raise AssertionError("models는 비어 있지 않다")
 
 
 def ask(
@@ -69,11 +140,15 @@ def ask(
         input=messages,
         metadata={"provider": PROVIDER},
     ) as gen:
-        if PROVIDER == "gemini":
-            return _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen)
-        if PROVIDER == "openai":
-            return _openai_ask(messages, effort, max_tokens, schema, model, gen)
-        return _claude_ask(prompt, system, effort, max_tokens, schema, model, gen)
+
+        def once(m: str) -> str:
+            if PROVIDER == "gemini":
+                return _gemini_ask(prompt, system, effort, max_tokens, schema, m, gen)
+            if PROVIDER == "openai":
+                return _openai_ask(messages, effort, max_tokens, schema, m, gen)
+            return _claude_ask(prompt, system, effort, max_tokens, schema, m, gen)
+
+        return _with_fallback(model, gen, once)[0]
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -94,7 +169,8 @@ def run_agent(
     tools는 타입 힌트와 docstring(Args:)이 있는 평범한 함수. 설명과 인자 형식은 거기서 만든다.
     max_iterations: 도구 호출 반복 상한. 없으면 모델이 도구를 계속 부를 때 비용이 끝없이 는다.
     """
-    tools = [tracing.traced_tool(f) for f in tools]
+    ran: list[str] = []  # 실행된 도구. 하나라도 있으면 다른 모델로 처음부터 다시 돌리지 않는다
+    tools = [_count_runs(tracing.traced_tool(f), ran) for f in tools]
     with tracing.observe(
         "llm.agent",
         as_type="agent",
@@ -102,15 +178,31 @@ def run_agent(
         input=question,
         metadata={"provider": PROVIDER, "max_iterations": max_iterations},
     ) as obs:
-        if PROVIDER == "gemini":
-            # 자동 함수 호출(AFC)은 중간 호출의 토큰 수를 돌려주지 않아 도구 호출만 남는다
-            text = _gemini_agent(question, system, tools, max_iterations, on_tool_call)
-        elif PROVIDER == "openai":
+        if PROVIDER == "openai":
+            # 루프를 직접 도니 모델 호출 한 번마다 넘길 수 있다
             text = _openai_agent(question, system, tools, max_iterations, on_tool_call, obs)
         else:
-            text = _claude_agent(question, system, tools, max_iterations, on_tool_call, obs)
+            # SDK가 루프를 돈다. 도구가 실행되기 전에 막혔을 때만 다른 모델로 처음부터 다시 돈다
+            def once(m: str) -> str:
+                if PROVIDER == "gemini":
+                    # 자동 함수 호출(AFC)은 중간 호출의 토큰 수를 돌려주지 않아 도구 호출만 남는다
+                    return _gemini_agent(question, system, tools, max_iterations, on_tool_call, m)
+                return _claude_agent(question, system, tools, max_iterations, on_tool_call, obs, m)
+
+            text = _with_fallback(MODEL, obs, once, can_retry=lambda: not ran)[0]
         obs.update(output=text)
         return text
+
+
+def _count_runs(func: Callable[..., str], ran: list[str]) -> Callable[..., str]:
+    """실행될 때마다 ran에 이름을 남긴다. SDK가 설명을 만들 수 있게 시그니처는 그대로 둔다."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> str:
+        ran.append(func.__name__)
+        return func(*args, **kwargs)
+
+    return wrapper
 
 
 # ---------------------------------------------------------------- 한 턴씩 (그래프용)
@@ -151,6 +243,7 @@ class Turn:
     text: str
     tool_calls: list[ToolCall]
     message: dict[str, Any]  # messages에 그대로 붙일 모델 메시지
+    model: str = ""  # 실제로 답한 모델 (막혀서 FALLBACK_MODELS로 넘겼으면 그 모델)
 
 
 def user_message(text: str) -> dict[str, Any]:
@@ -207,14 +300,17 @@ def chat(
         input=messages,
         metadata={"provider": PROVIDER, "tools": [t.name for t in tools]},
     ) as gen:
-        if PROVIDER == "gemini":
-            turn = _gemini_chat(messages, system, tools, effort, max_tokens, gen)
-        elif PROVIDER == "openai":
-            turn = _openai_chat(messages, system, tools, effort, max_tokens, gen)
-        else:
-            turn = _claude_chat(messages, system, tools, effort, max_tokens, gen)
+
+        def once(m: str) -> Turn:
+            if PROVIDER == "gemini":
+                return _gemini_chat(messages, system, tools, effort, max_tokens, gen, m)
+            if PROVIDER == "openai":
+                return _openai_chat(messages, system, tools, effort, max_tokens, gen, m)
+            return _claude_chat(messages, system, tools, effort, max_tokens, gen, m)
+
+        turn, model = _with_fallback(MODEL, gen, once)
         gen.update(output=turn.message)
-        return turn
+        return dataclasses.replace(turn, model=model)
 
 
 def claude_usage(response: Any) -> dict[str, int]:
@@ -288,15 +384,13 @@ def _claude() -> Any:
     return _claude_client
 
 
-def _fallback_params(model: str = MODEL) -> dict[str, Any]:
+def _fallback_params(model: str) -> dict[str, Any]:
     if model not in _FALLBACK_MODELS:
         return {}
     return {"betas": [_FALLBACK_BETA], "fallbacks": "default"}
 
 
 def _claude_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
-    import anthropic
-
     output_config: dict[str, Any] = {"effort": effort}
     if schema is not None:
         output_config["format"] = {"type": "json_schema", "schema": schema}
@@ -308,11 +402,22 @@ def _claude_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
     }
     if system:
         params["system"] = system
-    try:
+    with _claude_errors(model):
         response = _claude().beta.messages.create(**params, **_fallback_params(model))
-    except anthropic.RateLimitError as e:
-        raise RateLimitError(f"호출 한도에 걸렸습니다: {e}") from e
     return _finish(gen, response, claude_usage, _claude_text)
+
+
+@contextlib.contextmanager
+def _claude_errors(model: str) -> Iterator[None]:
+    """SDK가 다시 시도하고도 실패한 한도·서버 오류를 ModelUnavailableError로 바꾼다."""
+    import anthropic
+
+    try:
+        yield
+    except anthropic.RateLimitError as e:
+        raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e}") from e
+    except (anthropic.InternalServerError, anthropic.APIConnectionError) as e:
+        raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}") from e
 
 
 def _finish(gen, response, usage, text) -> str:
@@ -323,31 +428,32 @@ def _finish(gen, response, usage, text) -> str:
     return result
 
 
-def _claude_agent(question, system, tools, max_iterations, on_tool_call, obs) -> str:
+def _claude_agent(question, system, tools, max_iterations, on_tool_call, obs, model) -> str:
     from anthropic import beta_tool
 
     runner = _claude().beta.messages.tool_runner(
-        model=MODEL,
+        model=model,
         max_tokens=16000,
         system=system,
         tools=[beta_tool(f) for f in tools],
         output_config={"effort": "medium"},
         messages=[{"role": "user", "content": question}],
         max_iterations=max_iterations,
-        **_fallback_params(),
+        **_fallback_params(model),
     )
     last = None
     usage: dict[str, int] = {}
     turns = 0
-    for message in runner:
-        for block in message.content:
-            if block.type == "tool_use" and on_tool_call:
-                on_tool_call(block.name, dict(block.input))
-        # 모델 호출 한 번에 응답 하나. 토큰은 더해서 에이전트 단위로 남긴다
-        for key, n in claude_usage(message).items():
-            usage[key] = usage.get(key, 0) + n
-        turns += 1
-        last = message
+    with _claude_errors(model):  # 모델 호출은 반복할 때 일어난다
+        for message in runner:
+            for block in message.content:
+                if block.type == "tool_use" and on_tool_call:
+                    on_tool_call(block.name, dict(block.input))
+            # 모델 호출 한 번에 응답 하나. 토큰은 더해서 에이전트 단위로 남긴다
+            for key, n in claude_usage(message).items():
+                usage[key] = usage.get(key, 0) + n
+            turns += 1
+            last = message
     obs.update(metadata={"usage": usage, "turns": turns})
     if last is None:
         raise LLMError("모델 응답이 없습니다")
@@ -396,7 +502,7 @@ def _gemini_thinking(effort: str) -> Any:
 
 
 def _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
-    from google.genai import errors, types
+    from google.genai import types
 
     config = types.GenerateContentConfig(
         system_instruction=system,
@@ -406,16 +512,43 @@ def _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
     if schema is not None:
         config.response_mime_type = "application/json"
         config.response_json_schema = schema
-    try:
+    with _gemini_errors(model):
         response = _gemini().models.generate_content(model=model, contents=prompt, config=config)
+    return _finish(gen, response, gemini_usage, _gemini_text)
+
+
+@contextlib.contextmanager
+def _gemini_errors(model: str) -> Iterator[None]:
+    """SDK가 다시 시도하고도 실패한 한도·서버 오류를 ModelUnavailableError로 바꾼다."""
+    from google.genai import errors
+
+    try:
+        yield
     except errors.ClientError as e:
         if e.code == 429:
             raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e.message}") from e
         raise
-    return _finish(gen, response, gemini_usage, _gemini_text)
+    except errors.ServerError as e:
+        raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e.message}") from e
+    except _transport_errors() as e:  # 연결 실패, 시간 초과는 HTTP 응답 없이 전송 계층에서 난다
+        raise ModelUnavailableError(f"{model}에 연결하지 못했습니다: {type(e).__name__}") from e
 
 
-def _gemini_agent(question, system, tools, max_iterations, on_tool_call) -> str:
+def _transport_errors() -> tuple[type[BaseException], ...]:
+    """google-genai가 쓰는 HTTP 라이브러리(httpx, 있으면 httpx2)의 전송 오류."""
+    import httpx
+
+    found: list[type[BaseException]] = [httpx.TransportError]
+    try:
+        import httpx2
+
+        found.append(httpx2.TransportError)
+    except ImportError:
+        pass
+    return tuple(found)
+
+
+def _gemini_agent(question, system, tools, max_iterations, on_tool_call, model) -> str:
     from google.genai import types
 
     config = types.GenerateContentConfig(
@@ -428,8 +561,9 @@ def _gemini_agent(question, system, tools, max_iterations, on_tool_call) -> str:
             maximum_remote_calls=max_iterations
         ),
     )
-    chat = _gemini().chats.create(model=MODEL, config=config)
-    response = chat.send_message(question)
+    chat = _gemini().chats.create(model=model, config=config)
+    with _gemini_errors(model):
+        response = chat.send_message(question)
     if on_tool_call:
         for content in chat.get_history():
             for part in content.parts or []:
@@ -464,12 +598,10 @@ def _gemini_check(response: Any) -> None:
 # ---------------------------------------------------------------- chat (한 턴)
 
 
-def _claude_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
-    import anthropic
-
-    try:
+def _claude_chat(messages, system, tools, effort, max_tokens, gen, model) -> Turn:
+    with _claude_errors(model):
         response = _claude().beta.messages.create(
-            model=MODEL,
+            model=model,
             max_tokens=max_tokens,
             system=system,
             tools=[
@@ -478,10 +610,8 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
             ],
             output_config={"effort": effort},
             messages=messages,
-            **_fallback_params(),
+            **_fallback_params(model),
         )
-    except anthropic.RateLimitError as e:
-        raise RateLimitError(f"호출 한도에 걸렸습니다: {e}") from e
     gen.update(usage_details=claude_usage(response))
     text = _claude_text(response)  # 거절·잘림이면 여기서 LLMError
     calls = [
@@ -493,8 +623,8 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
     return Turn(text, calls, {"role": "assistant", "content": content})
 
 
-def _gemini_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
-    from google.genai import errors, types
+def _gemini_chat(messages, system, tools, effort, max_tokens, gen, model) -> Turn:
+    from google.genai import types
 
     declarations = [
         types.FunctionDeclaration(
@@ -508,12 +638,8 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
         thinking_config=_gemini_thinking(effort),
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
     )
-    try:
-        response = _gemini().models.generate_content(model=MODEL, contents=messages, config=config)
-    except errors.ClientError as e:
-        if e.code == 429:
-            raise RateLimitError(f"{MODEL} 호출 한도에 걸렸습니다: {e.message}") from e
-        raise
+    with _gemini_errors(model):
+        response = _gemini().models.generate_content(model=model, contents=messages, config=config)
     gen.update(usage_details=gemini_usage(response))
     _gemini_check(response)  # 차단·잘림이면 여기서 LLMError
     content = response.candidates[0].content
@@ -574,6 +700,8 @@ def _openai_create(gen: Any, **params: Any) -> Any:
                 "https://platform.openai.com/settings/organization/billing 에서 확인하세요"
             ) from e
         raise RateLimitError(f"{params['model']} 호출 한도에 걸렸습니다: {e}") from e
+    except (openai.InternalServerError, openai.APIConnectionError) as e:
+        raise ModelUnavailableError(f"{params['model']}을(를) 쓸 수 없습니다: {e}") from e
     gen.update(usage_details=openai_usage(response))
     return response
 
@@ -616,9 +744,9 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
     return text
 
 
-def _openai_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
+def _openai_chat(messages, system, tools, effort, max_tokens, gen, model) -> Turn:
     params: dict[str, Any] = {
-        "model": MODEL,
+        "model": model,
         "messages": _openai_messages(system, messages),
         "max_completion_tokens": max_tokens,
         "reasoning_effort": effort,
@@ -680,8 +808,15 @@ def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs) ->
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
     total = _UsageSum()
     try:
+        model = MODEL
         for i in range(max_iterations + 1):  # 도구를 부르는 턴 max_iterations번 + 마지막 답
-            turn = _openai_chat(messages, system, specs, "medium", 16000, total)
+            # 턴마다 넘길 수 있다. 한 번 넘긴 뒤에는 그 모델로 계속 간다
+            turn, model = _with_fallback(
+                model,
+                obs,
+                lambda m: _openai_chat(messages, system, specs, "medium", 16000, total, m),
+                also=(MODEL,),  # 넘긴 모델마저 막히면 원래 모델이 풀렸을 수 있다
+            )
             messages.append(turn.message)
             if not turn.tool_calls:
                 return turn.text

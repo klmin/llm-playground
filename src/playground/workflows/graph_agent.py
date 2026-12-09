@@ -96,6 +96,8 @@ def build(
             # to_thread는 컨텍스트를 복사해 넘기므로 그 안의 스팬도 이 트레이스에 붙는다
             turn = await asyncio.to_thread(chat, state["messages"], system=system, tools=specs)
             current.set_attribute("agent.tool_calls", len(turn.tool_calls))
+            if turn.model:  # 막혀서 다른 모델(llm.FALLBACK_MODELS)이 답했으면 그 모델
+                current.set_attribute("gen_ai.response.model", turn.model)
         return {
             "messages": [turn.message],
             "pending": [{"id": c.id, "name": c.name, "args": c.args} for c in turn.tool_calls],

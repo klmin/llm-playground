@@ -130,13 +130,15 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
 5. **LangGraph로 에이전트를 다시 만들기 + MCP:** 실제 시스템(DB, 티켓)을 MCP 서버로 연결하고, 사람 승인 단계와 가드레일을 넣는다
    - ~~5-1. LangGraph 에이전트~~ (`wf-graph`). LangChain 모델 클래스 대신 `llm.chat`을 노드에서 불러 LLM 호출 규칙을 지킨다. 실제 모델로는 못 돌려 봤다(키 없음)
    - ~~5-2. MCP 티켓 서버 + 사람 승인 + 가드레일~~ (README 「MCP 티켓 서버와 사람 승인」). `mcp` 2.x(`MCPServer`, `Client`). 테스트는 서버를 프로세스 안에서 붙여 승인·거절·서버 검증까지 확인하고, stdio 연결은 손으로 확인했다. 실제 모델로는 못 돌려 봤다(키 없음)
-   - 남은 것: 실제 모델로 승인 흐름 확인, 대화를 이어 가는 멀티턴(지금은 질문 하나에 스레드 하나), DB처럼 다른 실제 시스템 MCP 서버 연결
+   - 실제 모델(Gemini) 확인 (2026-12-09): `ask`·`ask_json`·`run_agent`, `wf-graph`의 문서 답(출처 포함)과 티켓 쓰기 승인(y면 바뀌고 N이면 그대로)까지 됐다. 색인이 비어 있으면 모델이 검색어를 바꿔 가며 상한까지 찾다 끝나니, 처음엔 `rag-ingest`부터 돌린다
+   - 남은 것: 대화를 이어 가는 멀티턴(지금은 질문 하나에 스레드 하나), DB처럼 다른 실제 시스템 MCP 서버 연결
 6. **에이전트 백엔드:** SSE 스트리밍, Kafka 비동기 작업, 모델 폴백, OpenTelemetry. commerce-saga에서 쓴 경험을 살리는 차별화 포인트다
    - ~~6-1. SSE 에이전트 API~~ (`agent-api`, README 「에이전트 API」). 승인이 필요하면 스트림을 끝내고 `POST /runs/{id}/approval`로 이어 간다. 테스트에서 `"yes"`가 `true`로 받아들여지는 것을 잡아 `StrictBool`로 막았다. 실제 모델로는 못 돌려 봤다(키 없음)
    - ~~6-2. Kafka 비동기 작업 + SQLite 체크포인터~~ (`jobs-api`, `jobs-worker`, README 「Kafka 비동기 작업」). 최소 한 번 전달을 조건부 상태 전이로 걸러 중복 실행을 막는다. Docker Kafka(`docker compose up -d kafka`)에 가짜 모델을 붙여 승인 → 작업자 재시작 → 이어 가기를 확인했다. 작업자가 승인 이벤트를 받자마자 스트림을 빠져나오면 체크포인트가 저장되지 않는 것을 테스트에서 잡았다. 실제 모델로는 못 돌려 봤다(키 없음)
    - ~~6-3. OpenTelemetry~~ (`telemetry.py`, README 「OpenTelemetry」). Kafka 헤더로 트레이스를 이어 `jobs-api` → Kafka → `jobs-worker` → 모델·도구가 한 트레이스가 된다. Docker Jaeger에 실제 두 프로세스를 띄워 확인했다. 모델 폴백보다 먼저 한 이유: 폴백은 실제 API의 한도·오류 응답을 봐야 하는데 키가 없고, 이쪽은 끝까지 확인할 수 있어서
    - ~~6-4. DLQ~~ (`jobs-dlq`, README 「DLQ」). 처리에 계속 실패하는 메시지는 3번 해 보고 `<topic>.dlq`로 옮겨 뒤의 메시지가 막히지 않게 한다. 고친 뒤 `--replay`로 작업 상태를 되돌려 다시 넣는다. Docker Kafka로 독 메시지 → DLQ → 다시 넣기 → 완료를 확인했다
-   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍), 회사 간 모델 폴백(Claude ↔ Gemini). 둘 다 실제 API 응답을 봐야 해서 키가 생기면 한다
+   - ~~6-5. 모델 폴백~~ (README 「모델 폴백」). 처음으로 실제 Gemini 키로 돌려 보다가 `gemini-3.6-flash` 무료 등급 한도(분당 5회, 하루 20회)에 걸린 것이 계기다. 한도는 모델마다 따로라 `gemini-3.1-flash-lite`로 넘기면 이어서 쓸 수 있다. 같은 회사 안에서만 넘긴다(기록 형식이 회사마다 달라서). 실제로 하루 한도가 찬 flash → lite로 넘겨 `ask`·`chat`·`wf-graph`가 끝까지 도는 것을 확인했다
+   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍). 회사 간 폴백은 기록을 회사 형식 사이에서 바꿔야 해서 미룬다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

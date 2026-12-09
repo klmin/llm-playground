@@ -78,6 +78,23 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 
 `wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출. OpenAI는 SDK에 없어 `llm.py`가 직접 돈다)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
 
+### 모델 폴백
+
+모델이 호출 한도(429)나 서버 오류·혼잡(5xx, 연결 실패)에 막히면, SDK가 몇 번 다시 시도한 뒤 같은 회사의 다른 모델로 같은 요청을 다시 보낸다. 거절·잘림·잘못된 요청·결제 문제는 모델을 바꿔도 같으니 넘기지 않는다.
+
+| `LLM_PROVIDER` | 넘길 모델 (`<회사>_FALLBACK_MODELS`, 쉼표로) | 기본값 |
+|---|---|---|
+| `gemini` | `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite`. 무료 등급은 한도가 모델마다 따로라, 기본 모델의 하루 한도(20회)가 차도 이어서 쓸 수 있다 |
+| `openai` | `OPENAI_FALLBACK_MODELS` | 없음 |
+| `claude` | `CLAUDE_FALLBACK_MODELS` | 없음. API가 서버에서 대신 넘겨 준다(`fallbacks` 베타) |
+
+- 한도에 막힌 모델은 1분 동안 뒤로 미룬다. 하루 한도라면 호출마다 SDK 재시도(수십 초)를 기다리게 되기 때문이다
+- `ask`·`chat`은 호출 한 번 단위로 넘긴다. `wf-graph`처럼 대화가 이어지는 중에 넘겨도 기록은 같은 회사 형식이라 그대로 보낸다
+- `run_agent`는 OpenAI면 루프를 직접 돌아 모델 호출마다 넘긴다. Claude·Gemini는 SDK가 루프를 돌아 중간에 끼어들 수 없어서, **도구가 아직 실행되지 않았을 때만** 다른 모델로 처음부터 다시 돈다(도구가 두 번 실행되지 않게)
+- 넘기면 경고 로그를 남기고, Langfuse에는 실제 모델과 `fallback_from`, OpenTelemetry 스팬에는 `gen_ai.response.model`이 남는다
+- `rag-eval`은 폴백을 끈다. 다른 모델의 답·채점이 섞이면 점수를 모델끼리 비교할 수 없다
+- 회사를 넘나드는 폴백(Claude ↔ Gemini)은 하지 않는다. 대화 기록 형식(도구 호출, thinking 서명)이 회사마다 달라 이어 보낼 수 없다
+
 ### MCP 티켓 서버와 사람 승인
 
 `wf-graph`는 `tickets-mcp`를 하위 프로세스(stdio)로 띄워 MCP로 연결하고, 서버가 알려 준 도구(`search_tickets`, `get_ticket`, `create_ticket`, `update_ticket_status`)를 모델에 그대로 넘긴다. DB는 `.tickets.db`(`TICKETS_DB`)이고 처음 열 때 지어낸 예시 티켓 4개를 넣는다.
