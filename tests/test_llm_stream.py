@@ -368,3 +368,26 @@ def test_claude_스트림을_읽다_끊겨도_넘길_수_있는_오류다(error)
     with pytest.raises(llm.ModelUnavailableError):
         with llm._claude_errors("m"):
             raise error
+
+
+def test_claude_스트림이_종료_사유_없이_끝나면_끊긴_응답이다(monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "claude")
+    cut = BetaMessage.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "main",
+            "stop_reason": None,  # message_delta 없이 끝남
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+            "content": [{"type": "text", "text": "중간까"}],
+        }
+    )
+
+    @contextmanager
+    def stream(**kwargs):
+        yield NS(text_stream=iter(["중간까"]), get_final_message=lambda: cut)
+
+    monkeypatch.setattr(llm, "_claude", lambda: NS(beta=NS(messages=NS(stream=stream))))
+    with pytest.raises(llm.ModelUnavailableError, match="끊겼"):
+        stream_chat()

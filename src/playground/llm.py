@@ -637,6 +637,10 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
                 for text in stream.text_stream:
                     on_text(text)
                 response = stream.get_final_message()
+            if response.stop_reason is None:
+                # 종료 사유는 마지막 message_delta에 온다. 없으면 중간에 끊긴 것이라
+                # 받은 만큼을 답으로 쓰지 않는다 (get_final_message는 끝났는지 확인하지 않는다)
+                raise ModelUnavailableError(f"{model}의 응답 스트림이 끝나지 않고 끊겼습니다")
     gen.update(usage_details=claude_usage(response))
     text = _claude_text(response)  # 거절·잘림이면 여기서 LLMError
     calls = [
