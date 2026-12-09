@@ -51,6 +51,11 @@ async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
             return
         if inputs is _CONTINUE:
             inputs = await _continue(conn, job_id, graph)
+        elif isinstance(inputs, Command) and not await _awaits(graph, job_id, message):
+            # 체크포인트가 이미 이 승인을 지나 다른 승인을 기다리는 경우(예: 다음 승인을 저장하기
+            # 전에 실패해 DLQ에서 다시 넣은 resume). 이 결정을 다른 쓰기 도구에 쓰면 안 된다
+            log.warning("작업 %s: 기다리는 승인이 아니라 결정을 쓰지 않고 이어 감", job_id)
+            inputs = await _continue(conn, job_id, graph)
         # 승인으로 나뉜 실행들을 Langfuse에서 한 세션으로 묶는다
         with tracing.trace("jobs-worker", session_id=job_id):
             await _run(conn, job_id, graph, inputs)
@@ -73,7 +78,9 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
     kind = message.get("type")
     if kind == "start":
         if store.transition(conn, job_id, expect="queued", to="running"):
-            return graph_agent.initial_state(job["question"])
+            # 보통은 체크포인트가 없어 질문으로 시작한다. DLQ에서 다시 넣은 start라면 그래프가
+            # 이미 진행했을 수 있으니(예: 승인에서 멈춤) 질문을 덧붙이지 않고 거기서 이어 간다
+            return _CONTINUE
     elif kind == "resume":
         approval_id = message.get("approval_id")
         decisions = message.get("decisions")
@@ -96,6 +103,12 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
         return _CONTINUE
     log.info("작업 %s: 이미 처리한 %s 메시지를 건너뜀 (%s)", job_id, kind, job["status"])
     return _SKIP
+
+
+async def _awaits(graph: Any, job_id: str, message: dict[str, Any]) -> bool:
+    """체크포인트가 지금 이 resume의 승인을 기다리는가"""
+    snapshot = await graph.aget_state({"configurable": {"thread_id": job_id}})
+    return any(pause.id == message.get("approval_id") for pause in snapshot.interrupts)
 
 
 async def _continue(conn: Any, job_id: str, graph: Any) -> Any:
@@ -158,6 +171,22 @@ async def _saved_outcome(graph: Any, config: dict[str, Any]) -> dict[str, Any] |
     return None
 
 
+# DLQ로 옮긴 작업의 오류. jobs-dlq가 이 표시가 있는 작업만 다시 넣는다
+DEAD_LETTERED = "처리에 계속 실패해 DLQ로 옮겼습니다"
+
+
+async def dead_lettered(message: dict[str, Any], error_type: str, db_path: str) -> None:
+    """DLQ로 옮긴 메시지의 작업을 failed로 둔다. 그대로 두면 상태가 running 등에 멈춰 있다."""
+    job_id = message.get("job_id")
+    if not isinstance(job_id, str):
+        return
+    error = f"{DEAD_LETTERED} ({error_type})"
+    with closing(store.connect(db_path)) as conn:
+        for status in ("queued", "running", "resuming"):
+            if store.transition(conn, job_id, expect=status, to="failed", error=error):
+                return
+
+
 async def amain() -> None:
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -170,7 +199,10 @@ async def amain() -> None:
         tools = await graph_agent.default_tools(stack)
         graph = graph_agent.build(tools, checkpointer=checkpointer)
         log.info("작업을 기다립니다 (%s, topic %s)", bus.bootstrap(), bus.topic())
-        await bus.consume(lambda message: handle(message, graph=graph, db_path=db_path))
+        await bus.consume(
+            lambda message: handle(message, graph=graph, db_path=db_path),
+            on_dead=lambda message, error_type: dead_lettered(message, error_type, db_path),
+        )
 
 
 def main() -> None:

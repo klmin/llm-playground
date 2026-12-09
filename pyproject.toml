@@ -34,6 +34,7 @@ wf-graph = "playground.workflows.graph_agent:main"
 agent-api = "playground.workflows.api:main"
 jobs-api = "playground.jobs.api:main"
 jobs-worker = "playground.jobs.worker:main"
+jobs-dlq = "playground.jobs.dlq:main"
 tickets-mcp = "playground.tickets.server:main"
 
 [dependency-groups]

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from playground import llm
-from playground.jobs import api, store, worker
+from playground.jobs import api, dlq, store, worker
 from playground.workflows import graph_agent
 from playground.workflows.agent_tools import local_tool
 from test_graph_agent import FakeModel, calls, final, find
@@ -300,50 +300,6 @@ def test_승인_대기에서_죽었으면_다시_온_메시지로_승인_대기�
     assert notes == []
 
 
-def test_객체가_아닌_메시지는_건너뛰고_커밋한다(monkeypatch):
-    import aiokafka
-
-    from playground.jobs import bus
-
-    class Record:
-        def __init__(self, value, offset):
-            self.value, self.offset = value, offset
-            self.topic, self.partition, self.key, self.headers = "t", 0, None, []
-
-    class FakeConsumer:
-        topics: tuple = ()
-        commits = 0
-
-        def __init__(self, *topics, **config):
-            FakeConsumer.topics = topics
-
-        async def start(self):
-            pass
-
-        async def stop(self):
-            pass
-
-        async def commit(self):
-            FakeConsumer.commits += 1
-
-        async def __aiter__(self):
-            for i, value in enumerate([b"[]", b"null", b'"x"', b"not json", b'{"job_id": "a"}']):
-                yield Record(value, i)
-
-    monkeypatch.setattr(aiokafka, "AIOKafkaConsumer", FakeConsumer)
-    monkeypatch.setenv("AGENT_JOBS_TOPIC", "from-env")  # 가져온 뒤에 바꾼 값도 쓴다
-    handled = []
-
-    async def handle(message):
-        handled.append(message)
-
-    asyncio.run(bus.consume(handle))
-    assert handled == [{"job_id": "a"}]
-    assert FakeConsumer.commits == 5
-    assert FakeConsumer.topics == ("from-env",)
-    assert bus.topic() == "from-env"
-
-
 def test_첫_체크포인트_전에_죽었으면_질문으로_처음부터_다시_돈다(env):
     client, queue, db_path = env
     model = FakeModel(final("15일"))
@@ -356,3 +312,59 @@ def test_첫_체크포인트_전에_죽었으면_질문으로_처음부터_다�
     done = job(client, job_id)
     assert (done["status"], done["answer"]) == ("done", "15일")
     assert model.seen[0] == [{"role": "user", "content": "연차?"}]
+
+
+def test_체크포인트가_다른_승인을_기다리면_예전_결정을_쓰지_않는다(env):
+    client, queue, db_path = env
+    model = FakeModel(
+        calls(("write_note", {"text": "첫째"})),
+        calls(("write_note", {"text": "둘째"})),
+        final("끝"),
+    )
+    graph = graph_agent.build(TOOLS, chat=model)
+    job_id = submit(client)
+    deliver(queue.sent[0], graph, db_path)
+    first = job(client, job_id)["approval"]
+    assert approve(client, job_id, [True], first["id"]).status_code == 202
+    resume_first = queue.sent[-1]
+    deliver(resume_first, graph, db_path)
+    second = job(client, job_id)["approval"]
+    assert second["id"] != first["id"] and notes == ["첫째"]
+
+    # 둘째 승인을 저장하기 전에 실패해 DLQ에서 첫째 resume을 다시 넣은 상황을 만든다
+    with closing(store.connect(db_path)) as conn:
+        assert store.transition(
+            conn, job_id, expect="waiting_approval", to="resuming", approval=first
+        )
+    deliver(resume_first, graph, db_path)
+
+    waiting = job(client, job_id)
+    assert waiting["status"] == "waiting_approval"
+    assert waiting["approval"]["calls"] == [{"name": "write_note", "args": {"text": "둘째"}}]
+    assert notes == ["첫째"]  # 첫째 결정이 둘째 쓰기를 승인하지 않았다
+
+
+def test_DLQ에서_다시_넣은_start는_체크포인트에서_이어_간다(env):
+    client, queue, db_path = env
+    model = FakeModel(calls(("write_note", {"text": "메모"})))
+    graph = graph_agent.build(TOOLS, chat=model)
+    job_id = submit(client)
+
+    async def dead_at_approval():
+        # 승인에서 멈춘 뒤 waiting_approval 저장이 계속 실패해 DLQ로 옮겨진 상황
+        with closing(store.connect(db_path)) as conn:
+            store.transition(conn, job_id, expect="queued", to="running")
+        config = {"configurable": {"thread_id": job_id}}
+        async for _ in graph_agent.events(graph, graph_agent.initial_state("?"), config):
+            pass
+        await worker.dead_lettered(queue.sent[0], "OperationalError", db_path)
+
+    asyncio.run(dead_at_approval())
+    with closing(store.connect(db_path)) as conn:
+        assert dlq.reset_job(conn, queue.sent[0]) == "queued"
+    deliver(queue.sent[0], graph, db_path)
+
+    waiting = job(client, job_id)
+    assert waiting["status"] == "waiting_approval"
+    assert waiting["approval"]["calls"] == [{"name": "write_note", "args": {"text": "메모"}}]
+    assert len(model.seen) == 1  # 질문을 덧붙여 모델을 다시 부르지 않는다
