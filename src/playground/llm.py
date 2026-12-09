@@ -740,7 +740,9 @@ def _plain_text(part: Any) -> bool:
 
 _TOOL_RESULTS = "tool_results"  # tool_results_message가 만든 묶음. 보낼 때 tool 메시지들로 펼친다
 
-_OPENAI_BILLING_CODES = {"billing_not_active", "insufficient_quota"}
+# 기다려도 풀리지 않는 결제 문제. 선불 크레딧을 다 쓰면 code는 credit_balance_exhausted,
+# type은 insufficient_quota로 오는 등 둘이 다를 수 있어 둘 다 본다
+_OPENAI_BILLING_CODES = {"billing_not_active", "insufficient_quota", "credit_balance_exhausted"}
 
 _openai_client: Any = None
 
@@ -784,7 +786,7 @@ def _openai_errors(model: str) -> Iterator[None]:
         yield
     except openai.RateLimitError as e:
         # 결제가 안 됐거나 크레딧이 없어도 429로 온다. 기다려도 풀리지 않으니 따로 알린다
-        if e.code in _OPENAI_BILLING_CODES:
+        if e.code in _OPENAI_BILLING_CODES or e.type in _OPENAI_BILLING_CODES:
             raise LLMError(
                 f"OpenAI 결제가 활성화되지 않았거나 크레딧이 없습니다 ({e.code}). "
                 "https://platform.openai.com/settings/organization/billing 에서 확인하세요"
