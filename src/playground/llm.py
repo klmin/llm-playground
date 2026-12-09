@@ -533,6 +533,8 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen) -> Turn:
 
 _TOOL_RESULTS = "tool_results"  # tool_results_message가 만든 묶음. 보낼 때 tool 메시지들로 펼친다
 
+_OPENAI_BILLING_CODES = {"billing_not_active", "insufficient_quota"}
+
 _openai_client: Any = None
 
 
@@ -565,6 +567,12 @@ def _openai_create(gen: Any, **params: Any) -> Any:
     try:
         response = _openai().chat.completions.create(**params)
     except openai.RateLimitError as e:
+        # 결제가 안 됐거나 크레딧이 없어도 429로 온다. 기다려도 풀리지 않으니 따로 알린다
+        if e.code in _OPENAI_BILLING_CODES:
+            raise LLMError(
+                f"OpenAI 결제가 활성화되지 않았거나 크레딧이 없습니다 ({e.code}). "
+                "https://platform.openai.com/settings/organization/billing 에서 확인하세요"
+            ) from e
         raise RateLimitError(f"{params['model']} 호출 한도에 걸렸습니다: {e}") from e
     gen.update(usage_details=openai_usage(response))
     return response

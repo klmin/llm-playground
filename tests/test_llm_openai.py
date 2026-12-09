@@ -181,3 +181,18 @@ def test_에이전트는_도구를_돌리고_상한에서_멈춘다(client, monk
     client(*[looping] * 3)
     with pytest.raises(llm.LLMError, match="반복 상한"):
         llm.run_agent("?", system="", tools=[find], max_iterations=2)
+
+
+@pytest.mark.parametrize("code", ["billing_not_active", "insufficient_quota"])
+def test_결제_문제는_호출_한도와_구분해_알린다(monkeypatch, code):
+    import httpx
+    import openai
+
+    def create(**kwargs):
+        response = httpx.Response(429, request=httpx.Request("POST", "https://api.openai.com"))
+        raise openai.RateLimitError("429", response=response, body={"code": code, "type": code})
+
+    monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=create))))
+    with pytest.raises(llm.LLMError, match="결제") as info:
+        llm.ask("?")
+    assert not isinstance(info.value, llm.RateLimitError)
