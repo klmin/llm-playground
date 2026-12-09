@@ -122,6 +122,7 @@ curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: appl
 | 이벤트 | data | 뜻 |
 |---|---|---|
 | `run` | `run_id` | 첫 이벤트. 승인을 보낼 때 쓴다 |
+| `token` | `text` | 모델이 쓰는 중인 글 조각. 이어 붙이면 그 턴의 글이 된다. 도구를 부르기 전에 쓴 글도 온다 |
 | `tool_call` | `name`, `args` | 모델이 도구를 불렀다 |
 | `approval` | `run_id`, `approval_id`, `calls` | 쓰기 도구 승인을 기다린다. 스트림이 여기서 끝난다 |
 | `answer` | `text` | 최종 답 |
@@ -129,7 +130,9 @@ curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: appl
 
 - 승인은 물은 호출 수만큼 JSON `true`/`false`로 보낸다. `"yes"`, `1` 같은 값은 422로 거절한다(그냥 `bool`이면 pydantic이 `true`로 바꿔 받는다)
 - 승인에는 `approval` 이벤트의 `approval_id`를 같이 보낸다. 지금 멈춘 지점과 다르면(예전 승인을 다시 보냄) 409로 거절해, 재시도한 승인이 사람이 보지 않은 다음 쓰기 요청에 붙지 않는다. 끝났거나 아직 도는 실행에 보낸 승인도 409
-- 이벤트는 노드 단위다. 답을 토큰 단위로 흘리지는 않는다(`llm.chat`이 스트리밍하지 않음)
+- 답은 `token` 이벤트로 쓰이는 대로 흘린다. `llm.chat(on_text=...)`이 회사별 스트리밍 API로 받아 조각마다 부르고, 다 받으면 스트리밍하지 않을 때와 같은 한 턴(도구 호출, thinking 서명 포함)으로 모은다. 그래프 노드는 이를 LangGraph의 custom 스트림(`get_stream_writer`)에 써서 `updates`와 함께 내보낸다
+- 조각을 내보낸 뒤 모델이 막히면 다른 모델로 넘기지 않는다(받는 쪽에 같은 글이 두 번 가지 않게). 조각이 나가기 전에 막혔으면 넘긴다
+- `wf-graph`도 답을 쓰이는 대로 찍는다. `jobs-worker`는 결과만 저장하므로 스트리밍하지 않는다(`build(stream_tokens=False)`)
 - 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다. 인증이 없으므로 기본은 `127.0.0.1`에만 연다
 
 ### Kafka 비동기 작업

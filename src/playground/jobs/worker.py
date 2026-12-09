@@ -132,6 +132,8 @@ async def _run(conn: Any, job_id: str, graph: Any, inputs: Any) -> None:
         # 끝 이벤트(approval, answer)를 받아도 스트림을 끝까지 읽는다. 중간에 빠져나오면
         # 그래프가 멈춘 지점을 체크포인터에 다 쓰기 전에 끊겨, 승인 뒤 이어 갈 수 없다
         async for event in graph_agent.events(graph, inputs, config):
+            if event["type"] == "token":  # 작업자는 끈다(stream_tokens). 와도 저장하지 않는다
+                continue
             if event["type"] == "tool_call":
                 store.add_event(conn, job_id, event)
             else:

@@ -4,12 +4,14 @@
 기다리며 붙잡혀 있을 수 없다. 그래서 승인이 필요하면 스트림을 끝내고, 사람이 답하면
 새 요청으로 같은 스레드를 이어 간다. 멈춘 상태는 그래프의 체크포인터가 들고 있다.
 
-    POST /runs                 {"question"}       → SSE: run, tool_call…, approval | answer
-    POST /runs/{id}/approval   {"approval_id", "decisions"} → SSE: tool_call…, approval | answer
+    POST /runs                 {"question"}  → SSE: run, token·tool_call…, approval | answer
+    POST /runs/{id}/approval   {"approval_id", "decisions"}
+                                             → SSE: token·tool_call…, approval | answer
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
     run        {"run_id"}                  첫 이벤트. 승인을 보낼 때 쓴다
+    token      {"text"}                    모델이 쓰는 중인 글 조각. 이어 붙이면 그 턴의 글이 된다
     tool_call  {"name", "args"}            모델이 도구를 불렀다
     approval   {"run_id", "approval_id", "calls"}  쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다
     answer     {"text"}                    최종 답
@@ -175,7 +177,7 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
 
 async def default_graph(stack: AsyncExitStack) -> Any:
     """문서 검색 + 티켓 MCP 서버(stdio). wf-graph와 같은 구성"""
-    return graph_agent.build(await graph_agent.default_tools(stack))
+    return graph_agent.build(await graph_agent.default_tools(stack), stream_tokens=True)
 
 
 def main() -> None:
