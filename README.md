@@ -38,6 +38,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
    |---|---|---|
    | `gemini` | [AI Studio](https://aistudio.google.com/apikey)에서 발급해 `GEMINI_API_KEY`에 | 무료 등급(호출 제한, 입력이 학습에 쓰일 수 있음) |
    | `claude` (기본) | `ant auth login`으로 로그인하거나 Console에서 발급해 `ANTHROPIC_API_KEY`에 | 선불 크레딧 |
+   | `openai` | [OpenAI Platform](https://platform.openai.com/api-keys)에서 발급해 `OPENAI_API_KEY`에 | 선불 크레딧. 기본 모델 `gpt-6.2-sol`, `OPENAI_MODEL`로 바꾼다 |
 
    나머지 코드는 `playground.llm`의 `ask` / `ask_json` / `run_agent`만 부르므로 이 값만 바꾸면 된다.
 
@@ -75,7 +76,7 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
                                   └ 쓰기 도구면 interrupt로 멈추고 사람의 y/N을 기다린다
 ```
 
-`wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
+`wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출. OpenAI는 SDK에 없어 `llm.py`가 직접 돈다)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
 
 ### MCP 티켓 서버와 사람 승인
 
