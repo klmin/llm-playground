@@ -680,11 +680,13 @@ def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs) ->
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
     total = _UsageSum()
     try:
-        for _ in range(max_iterations + 1):  # 도구를 부르는 턴 max_iterations번 + 마지막 답
+        for i in range(max_iterations + 1):  # 도구를 부르는 턴 max_iterations번 + 마지막 답
             turn = _openai_chat(messages, system, specs, "medium", 16000, total)
             messages.append(turn.message)
             if not turn.tool_calls:
                 return turn.text
+            if i == max_iterations:  # 답만 받을 턴인데 또 도구를 부르면 실행하지 않고 멈춘다
+                break
             results = []
             for call in turn.tool_calls:
                 if on_tool_call:

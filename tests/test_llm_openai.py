@@ -179,8 +179,16 @@ def test_에이전트는_도구를_돌리고_상한에서_멈춘다(client, monk
 
     looping = completion(tool_calls=[("c", "find", '{"query": "x"}')], finish_reason="tool_calls")
     client(*[looping] * 3)
+    seen.clear()
     with pytest.raises(llm.LLMError, match="반복 상한"):
-        llm.run_agent("?", system="", tools=[find], max_iterations=2)
+        llm.run_agent(
+            "?",
+            system="",
+            tools=[find],
+            max_iterations=2,
+            on_tool_call=lambda n, a: seen.append(n),
+        )
+    assert seen == ["find", "find"]  # 마지막 턴의 도구 호출은 실행하지 않는다
 
 
 @pytest.mark.parametrize("code", ["billing_not_active", "insufficient_quota"])
