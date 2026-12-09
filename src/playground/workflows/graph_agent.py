@@ -28,6 +28,7 @@ from contextlib import AsyncExitStack
 from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from opentelemetry.trace import SpanKind
@@ -69,6 +70,7 @@ def build(
     max_turns: int = 6,
     chat: Chat | None = None,
     checkpointer: Any = None,
+    stream_tokens: bool = False,
 ) -> Any:
     """에이전트 그래프를 만든다.
 
@@ -77,6 +79,8 @@ def build(
     chat: 모델 한 턴 (테스트에서 가짜로 바꾼다). 기본 llm.chat
     checkpointer: 멈춘 상태를 저장할 곳. 기본은 메모리(프로세스가 끝나면 사라짐).
                   작업자(jobs/worker.py)는 다시 떠도 이어 가도록 SQLite를 넘긴다
+    stream_tokens: 모델 답을 스트리밍으로 받아 조각마다 events()의 token 이벤트로 낸다.
+                   사람이 지켜보는 CLI·API는 켜고, 결과만 저장하는 작업자는 끈다
     """
     chat = chat or llm.chat
     by_name = {t.spec.name: t for t in tools}
@@ -91,10 +95,21 @@ def build(
             "gen_ai.request.model": llm.MODEL,
             "agent.turn": state["turns"] + 1,
         }
+        extra: dict[str, Any] = {}
+        if stream_tokens:
+            # chat은 다른 스레드에서 도니 조각은 이벤트 루프로 넘겨 그래프 스트림에 쓴다.
+            # 넘긴 순서대로 돌고, chat이 끝났다는 알림보다 먼저 돈다
+            write = get_stream_writer()
+            loop = asyncio.get_running_loop()
+            extra["on_text"] = lambda text: loop.call_soon_threadsafe(
+                write, {"type": "token", "text": text}
+            )
         with telemetry.span(f"chat {llm.MODEL}", attributes, kind=SpanKind.CLIENT) as current:
             # chat은 동기 함수라 스레드에서 돌린다 (MCP 연결 같은 다른 비동기 작업을 막지 않게).
             # to_thread는 컨텍스트를 복사해 넘기므로 그 안의 스팬도 이 트레이스에 붙는다
-            turn = await asyncio.to_thread(chat, state["messages"], system=system, tools=specs)
+            turn = await asyncio.to_thread(
+                chat, state["messages"], system=system, tools=specs, **extra
+            )
             current.set_attribute("agent.tool_calls", len(turn.tool_calls))
             if turn.model:  # 막혀서 다른 모델(llm.FALLBACK_MODELS)이 답했으면 그 모델
                 current.set_attribute("gen_ai.response.model", turn.model)
@@ -171,6 +186,9 @@ def initial_state(question: str) -> State:
 async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
     """그래프를 한 번 돌리며 바깥에 알릴 일을 이벤트로 낸다. CLI와 API 서버(api.py)가 같이 쓴다.
 
+    {"type": "token", "text"}              모델이 쓰는 중인 글 조각 (stream_tokens=True일 때).
+                                           도구를 부르기 전에 쓴 글도 온다.
+                                           다 모은 답은 answer로 다시 온다
     {"type": "tool_call", "name", "args"}  모델이 도구를 불렀다
     {"type": "approval", "id", "calls"}    쓰기 도구 승인을 기다리며 멈췄다. 여기서 끝난다.
                                            id는 멈춘 지점(interrupt)마다 다르다
@@ -179,8 +197,12 @@ async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterat
     inputs: 처음이면 initial_state(...), 승인 뒤 이어 갈 때는 Command(resume=[bool, ...])
     config: {"configurable": {"thread_id": ...}}. 같은 스레드여야 멈춘 곳에서 이어 간다
     """
-    # astream은 노드가 끝날 때마다 그 노드가 바꾼 값을 준다. 도구 호출을 바로 알릴 수 있다
-    async for update in graph.astream(inputs, config, stream_mode="updates"):
+    # updates: 노드가 끝날 때마다 그 노드가 바꾼 값. 도구 호출을 바로 알릴 수 있다
+    # custom: 노드가 도는 중에 get_stream_writer()로 쓴 값 (글 조각)
+    async for mode, update in graph.astream(inputs, config, stream_mode=["updates", "custom"]):
+        if mode == "custom":
+            yield update
+            continue
         if "__interrupt__" in update:
             pause = update["__interrupt__"][0]
             yield {"type": "approval", "id": pause.id, "calls": pause.value["calls"]}
@@ -200,11 +222,13 @@ async def run(
     *,
     approver: Approver | None = None,
     on_tool_call: llm.ToolCallback | None = None,
+    on_token: llm.TextCallback | None = None,
 ) -> str:
     """질문 하나를 끝까지 돌려 최종 답을 돌려준다.
 
     approver: 쓰기 도구 호출을 승인할지 묻는 함수. 없으면 모두 거절한다(안전한 쪽).
     on_tool_call: 모델이 도구를 부를 때마다 (이름, 인자).
+    on_token: 모델이 쓰는 글 조각마다 (build(stream_tokens=True)일 때만 온다).
     """
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}  # 대화 하나 = 스레드 하나
     inputs: Any = initial_state(question)
@@ -212,7 +236,9 @@ async def run(
     while True:
         asked: list[dict[str, Any]] | None = None
         async for event in events(graph, inputs, config):
-            if event["type"] == "tool_call" and on_tool_call:
+            if event["type"] == "token" and on_token:
+                on_token(event["text"])
+            elif event["type"] == "tool_call" and on_tool_call:
                 on_tool_call(event["name"], event["args"])
             elif event["type"] == "approval":
                 asked = event["calls"]
@@ -264,12 +290,13 @@ async def default_tools(stack: AsyncExitStack, *, tickets: bool = True) -> list[
 async def amain(args: argparse.Namespace) -> str:
     async with AsyncExitStack() as stack:
         tools = await default_tools(stack, tickets=not args.no_tickets)
-        graph = build(tools, max_turns=args.max_turns)
+        graph = build(tools, max_turns=args.max_turns, stream_tokens=True)
         return await run(
             args.question,
             graph,
             approver=ask_console,
-            on_tool_call=lambda name, a: print(f"  -> {name}({a})"),
+            on_tool_call=lambda name, a: print(f"\n  -> {name}({a})"),
+            on_token=lambda text: print(text, end="", flush=True),  # 답이 쓰이는 대로 보인다
         )
 
 
@@ -284,7 +311,7 @@ def main() -> None:
     with tracing.trace("wf-graph", input=args.question) as trace:
         text = asyncio.run(amain(args))
         trace.update(output=text)
-    print(text)
+    print()  # 답은 스트리밍으로 이미 찍었다
 
 
 if __name__ == "__main__":

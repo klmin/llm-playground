@@ -138,7 +138,8 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
    - ~~6-3. OpenTelemetry~~ (`telemetry.py`, README 「OpenTelemetry」). Kafka 헤더로 트레이스를 이어 `jobs-api` → Kafka → `jobs-worker` → 모델·도구가 한 트레이스가 된다. Docker Jaeger에 실제 두 프로세스를 띄워 확인했다. 모델 폴백보다 먼저 한 이유: 폴백은 실제 API의 한도·오류 응답을 봐야 하는데 키가 없고, 이쪽은 끝까지 확인할 수 있어서
    - ~~6-4. DLQ~~ (`jobs-dlq`, README 「DLQ」). 처리에 계속 실패하는 메시지는 3번 해 보고 `<topic>.dlq`로 옮겨 뒤의 메시지가 막히지 않게 한다. 고친 뒤 `--replay`로 작업 상태를 되돌려 다시 넣는다. Docker Kafka로 독 메시지 → DLQ → 다시 넣기 → 완료를 확인했다
    - ~~6-5. 모델 폴백~~ (README 「모델 폴백」). 처음으로 실제 Gemini 키로 돌려 보다가 `gemini-3.6-flash` 무료 등급 한도(분당 5회, 하루 20회)에 걸린 것이 계기다. 한도는 모델마다 따로라 `gemini-3.1-flash-lite`로 넘기면 이어서 쓸 수 있다. 같은 회사 안에서만 넘긴다(기록 형식이 회사마다 달라서). 실제로 하루 한도가 찬 flash → lite로 넘겨 `ask`·`chat`·`wf-graph`가 끝까지 도는 것을 확인했다
-   - 남은 것: 토큰 단위 스트리밍(`llm.chat` 스트리밍). 회사 간 폴백은 기록을 회사 형식 사이에서 바꿔야 해서 미룬다
+   - ~~6-6. 토큰 단위 스트리밍~~ (README 「에이전트 API」). `llm.chat(on_text=...)`이 세 회사의 스트리밍 API로 받아 조각을 내보내고, 다 받으면 같은 한 턴으로 모은다. 그래프는 LangGraph custom 스트림으로 `token` 이벤트를 내고, `agent-api`(SSE)와 `wf-graph`가 쓴다. 실제 Gemini로 도구 호출 → 모은 기록을 다시 보냄 → 답 스트리밍, HTTP SSE의 `run → tool_call → token… → answer`를 확인했다. Claude·OpenAI 스트리밍은 키(크레딧)가 없어 가짜 조각으로만 테스트했다
+   - 남은 것: 회사 간 폴백은 기록을 회사 형식 사이에서 바꿔야 해서 미룬다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

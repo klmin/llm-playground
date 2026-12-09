@@ -48,6 +48,7 @@ FALLBACK_MODELS = [m.strip() for m in _fallbacks.split(",") if m.strip()]
 log = logging.getLogger(__name__)
 
 ToolCallback = Callable[[str, dict[str, Any]], None]
+TextCallback = Callable[[str], None]
 
 
 class LLMError(RuntimeError):
@@ -290,8 +291,13 @@ def chat(
     tools: list[Tool],
     effort: str = "medium",
     max_tokens: int = 16000,
+    on_text: TextCallback | None = None,
 ) -> Turn:
-    """대화 기록을 보내고 모델의 다음 한 턴(답 또는 도구 호출)을 받는다."""
+    """대화 기록을 보내고 모델의 다음 한 턴(답 또는 도구 호출)을 받는다.
+
+    on_text: 주면 스트리밍으로 받아 텍스트 조각이 생길 때마다 부른다(생각 내용은 빼고).
+             다 받은 뒤 돌려주는 Turn은 스트리밍하지 않을 때와 같다.
+    """
     with tracing.observe(
         "llm.chat",
         as_type="generation",
@@ -300,15 +306,24 @@ def chat(
         input=messages,
         metadata={"provider": PROVIDER, "tools": [t.name for t in tools]},
     ) as gen:
+        sent: list[
+            str
+        ] = []  # 이미 내보낸 조각. 있으면 다른 모델로 다시 보내지 않는다(같은 글이 두 번)
+
+        def emit(text: str) -> None:
+            sent.append(text)
+            on_text(text)  # type: ignore[misc]
+
+        stream = emit if on_text else None
 
         def once(m: str) -> Turn:
             if PROVIDER == "gemini":
-                return _gemini_chat(messages, system, tools, effort, max_tokens, gen, m)
+                return _gemini_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
             if PROVIDER == "openai":
-                return _openai_chat(messages, system, tools, effort, max_tokens, gen, m)
-            return _claude_chat(messages, system, tools, effort, max_tokens, gen, m)
+                return _openai_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
+            return _claude_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
 
-        turn, model = _with_fallback(MODEL, gen, once)
+        turn, model = _with_fallback(MODEL, gen, once, can_retry=lambda: not sent)
         gen.update(output=turn.message)
         return dataclasses.replace(turn, model=model)
 
@@ -598,20 +613,28 @@ def _gemini_check(response: Any) -> None:
 # ---------------------------------------------------------------- chat (한 턴)
 
 
-def _claude_chat(messages, system, tools, effort, max_tokens, gen, model) -> Turn:
+def _claude_chat(messages, system, tools, effort, max_tokens, gen, model, on_text=None) -> Turn:
+    params: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": system,
+        "tools": [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in tools
+        ],
+        "output_config": {"effort": effort},
+        "messages": messages,
+        **_fallback_params(model),
+    }
     with _claude_errors(model):
-        response = _claude().beta.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system,
-            tools=[
-                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
-                for t in tools
-            ],
-            output_config={"effort": effort},
-            messages=messages,
-            **_fallback_params(model),
-        )
+        if on_text is None:
+            response = _claude().beta.messages.create(**params)
+        else:
+            # SDK가 조각을 모아 끝나면 create와 같은 메시지(thinking 서명 포함)를 만들어 준다
+            with _claude().beta.messages.stream(**params) as stream:
+                for text in stream.text_stream:
+                    on_text(text)
+                response = stream.get_final_message()
     gen.update(usage_details=claude_usage(response))
     text = _claude_text(response)  # 거절·잘림이면 여기서 LLMError
     calls = [
@@ -623,7 +646,7 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen, model) -> Tur
     return Turn(text, calls, {"role": "assistant", "content": content})
 
 
-def _gemini_chat(messages, system, tools, effort, max_tokens, gen, model) -> Turn:
+def _gemini_chat(messages, system, tools, effort, max_tokens, gen, model, on_text=None) -> Turn:
     from google.genai import types
 
     declarations = [
@@ -638,8 +661,16 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen, model) -> Tur
         thinking_config=_gemini_thinking(effort),
         tools=[types.Tool(function_declarations=declarations)] if declarations else None,
     )
-    with _gemini_errors(model):
-        response = _gemini().models.generate_content(model=model, contents=messages, config=config)
+    with _gemini_errors(model):  # 스트리밍은 조각을 읽는 중에도 끊길 수 있어 다 읽을 때까지
+        if on_text is None:
+            response = _gemini().models.generate_content(
+                model=model, contents=messages, config=config
+            )
+        else:
+            chunks = _gemini().models.generate_content_stream(
+                model=model, contents=messages, config=config
+            )
+            response = _gemini_collect(chunks, on_text)
     gen.update(usage_details=gemini_usage(response))
     _gemini_check(response)  # 차단·잘림이면 여기서 LLMError
     content = response.candidates[0].content
@@ -653,6 +684,46 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen, model) -> Tur
     ]
     # thought_signature 같은 bytes는 base64 문자열이 된다. 다시 보낼 때 SDK가 bytes로 되돌린다
     return Turn(text, calls, content.model_dump(mode="json", exclude_none=True))
+
+
+def _gemini_collect(chunks: Any, on_text: TextCallback) -> Any:
+    """스트리밍 조각들을 generate_content와 같은 응답 하나로 모은다.
+
+    조각마다 parts를 그대로 이어 붙인다. thought_signature는 빈 텍스트 조각에 따로 올 수 있어
+    조각을 고치지 않고, 서명도 생각 표시도 없는 텍스트끼리만 합쳐 기록을 줄인다.
+    차단 이유(prompt_feedback), 종료 사유, 토큰 수는 마지막으로 받은 값을 쓴다.
+    """
+    from google.genai import types
+
+    parts: list[Any] = []
+    finish = usage = feedback = None
+    for chunk in chunks:
+        feedback = chunk.prompt_feedback or feedback
+        usage = chunk.usage_metadata or usage
+        if not chunk.candidates:
+            continue
+        candidate = chunk.candidates[0]
+        finish = candidate.finish_reason or finish
+        for part in (candidate.content.parts if candidate.content else None) or []:
+            if part.text and not part.thought:
+                on_text(part.text)
+            if parts and _plain_text(part) and _plain_text(parts[-1]):
+                parts[-1] = types.Part(text=parts[-1].text + part.text)
+            else:
+                parts.append(part)
+    candidates = []
+    if parts or finish:
+        content = types.Content(role="model", parts=parts)
+        candidates.append(types.Candidate(content=content, finish_reason=finish))
+    return types.GenerateContentResponse(
+        candidates=candidates, usage_metadata=usage, prompt_feedback=feedback
+    )
+
+
+def _plain_text(part: Any) -> bool:
+    """텍스트만 있는 조각 (생각, 서명, 도구 호출이 없음)."""
+    rest = part.model_dump(exclude_none=True, exclude={"text"})
+    return part.text is not None and not rest
 
 
 # ---------------------------------------------------------------- OpenAI (Chat Completions)
@@ -688,10 +759,19 @@ def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list
 
 
 def _openai_create(gen: Any, **params: Any) -> Any:
+    with _openai_errors(params["model"]):
+        response = _openai().chat.completions.create(**params)
+    gen.update(usage_details=openai_usage(response))
+    return response
+
+
+@contextlib.contextmanager
+def _openai_errors(model: str) -> Iterator[None]:
+    """SDK가 다시 시도하고도 실패한 한도·서버 오류를 ModelUnavailableError로 바꾼다."""
     import openai
 
     try:
-        response = _openai().chat.completions.create(**params)
+        yield
     except openai.RateLimitError as e:
         # 결제가 안 됐거나 크레딧이 없어도 429로 온다. 기다려도 풀리지 않으니 따로 알린다
         if e.code in _OPENAI_BILLING_CODES:
@@ -699,9 +779,67 @@ def _openai_create(gen: Any, **params: Any) -> Any:
                 f"OpenAI 결제가 활성화되지 않았거나 크레딧이 없습니다 ({e.code}). "
                 "https://platform.openai.com/settings/organization/billing 에서 확인하세요"
             ) from e
-        raise RateLimitError(f"{params['model']} 호출 한도에 걸렸습니다: {e}") from e
+        raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e}") from e
     except (openai.InternalServerError, openai.APIConnectionError) as e:
-        raise ModelUnavailableError(f"{params['model']}을(를) 쓸 수 없습니다: {e}") from e
+        raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}") from e
+
+
+def _openai_stream(gen: Any, on_text: TextCallback, **params: Any) -> Any:
+    """스트리밍으로 받아 조각을 모아 create와 같은 ChatCompletion 하나로 만든다.
+
+    도구 호출은 index별로 id·이름·인자(JSON 문자열)가 나눠 오므로 이어 붙인다.
+    """
+    from openai.types.chat import ChatCompletion
+
+    content: list[str] = []
+    refusal: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
+    finish = usage = None
+    with _openai_errors(params["model"]):  # 조각을 읽는 중에도 끊길 수 있다
+        stream = _openai().chat.completions.create(
+            **params, stream=True, stream_options={"include_usage": True}
+        )
+        for chunk in stream:
+            if chunk.usage:  # 토큰 수는 choices가 빈 마지막 조각에 온다
+                usage = chunk.usage.model_dump()
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            finish = choice.finish_reason or finish
+            delta = choice.delta
+            if delta.content:
+                content.append(delta.content)
+                on_text(delta.content)
+            if delta.refusal:
+                refusal.append(delta.refusal)
+            for part in delta.tool_calls or []:
+                call = calls.setdefault(
+                    part.index,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                call["id"] = part.id or call["id"]
+                if part.function:
+                    call["function"]["name"] += part.function.name or ""
+                    call["function"]["arguments"] += part.function.arguments or ""
+    if finish is None:
+        raise ModelUnavailableError(f"{params['model']}의 응답 스트림이 끝나지 않고 끊겼습니다")
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content) or None,
+        "refusal": "".join(refusal) or None,
+    }
+    if calls:
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    response = ChatCompletion.model_validate(
+        {
+            "id": "stream",
+            "object": "chat.completion",
+            "created": 0,
+            "model": params["model"],
+            "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+            "usage": usage,
+        }
+    )
     gen.update(usage_details=openai_usage(response))
     return response
 
@@ -744,7 +882,7 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
     return text
 
 
-def _openai_chat(messages, system, tools, effort, max_tokens, gen, model) -> Turn:
+def _openai_chat(messages, system, tools, effort, max_tokens, gen, model, on_text=None) -> Turn:
     params: dict[str, Any] = {
         "model": model,
         "messages": _openai_messages(system, messages),
@@ -763,7 +901,10 @@ def _openai_chat(messages, system, tools, effort, max_tokens, gen, model) -> Tur
             }
             for t in tools
         ]
-    response = _openai_create(gen, **params)
+    if on_text is None:
+        response = _openai_create(gen, **params)
+    else:
+        response = _openai_stream(gen, on_text, **params)
     message = _openai_check(response)  # 거절·잘림이면 여기서 LLMError
     calls = []
     for call in message.tool_calls or []:

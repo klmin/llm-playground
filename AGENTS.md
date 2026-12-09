@@ -39,7 +39,7 @@ uv run pytest
 
 ## 규칙
 
-- LLM 호출은 `playground.llm`(`ask`, `ask_json`, `run_agent`, 그래프용 한 턴 `chat`)을 거친다. SDK별 코드·모델 ID·종료 사유 처리를 여기저기 흩뜨리지 않는다
+- LLM 호출은 `playground.llm`(`ask`, `ask_json`, `run_agent`, 그래프용 한 턴 `chat`, 스트리밍은 `chat(on_text=...)`)을 거친다. SDK별 코드·모델 ID·종료 사유 처리를 여기저기 흩뜨리지 않는다
 - 모델 ID는 날짜 접미사 없이 정확한 문자열만 쓴다(예: `claude-opus-5-5`, `gemini-3.6-flash`)
 - 한도·서버 오류는 `ModelUnavailableError`(`RateLimitError` 포함)로 바꿔 `<회사>_FALLBACK_MODELS`로 넘긴다. 거절·잘림·잘못된 요청은 넘기지 않는다. 도구가 이미 실행된 에이전트는 처음부터 다시 돌리지 않는다
 - 응답을 읽기 전에 종료 사유를 확인한다. Claude는 `stop_reason`(`refusal`, `max_tokens`), Gemini는 `prompt_feedback.block_reason`과 `finish_reason`(`MAX_TOKENS`, `SAFETY` 등), OpenAI는 `message.refusal`과 `finish_reason`(`length`, `content_filter`)
