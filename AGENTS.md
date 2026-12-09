@@ -41,6 +41,7 @@ uv run pytest
 
 - LLM 호출은 `playground.llm`(`ask`, `ask_json`, `run_agent`, 그래프용 한 턴 `chat`)을 거친다. SDK별 코드·모델 ID·종료 사유 처리를 여기저기 흩뜨리지 않는다
 - 모델 ID는 날짜 접미사 없이 정확한 문자열만 쓴다(예: `claude-opus-5-5`, `gemini-3.6-flash`)
+- 한도·서버 오류는 `ModelUnavailableError`(`RateLimitError` 포함)로 바꿔 `<회사>_FALLBACK_MODELS`로 넘긴다. 거절·잘림·잘못된 요청은 넘기지 않는다. 도구가 이미 실행된 에이전트는 처음부터 다시 돌리지 않는다
 - 응답을 읽기 전에 종료 사유를 확인한다. Claude는 `stop_reason`(`refusal`, `max_tokens`), Gemini는 `prompt_feedback.block_reason`과 `finish_reason`(`MAX_TOKENS`, `SAFETY` 등), OpenAI는 `message.refusal`과 `finish_reason`(`length`, `content_filter`)
 - 검색된 문서 내용은 프롬프트에서 자료로만 다루고, 그 안의 지시를 따르게 하지 않는다
 - API 키·토큰은 `.env`(git 제외)에만 둔다. 코드·테스트·문서에 실제 키를 넣지 않는다
