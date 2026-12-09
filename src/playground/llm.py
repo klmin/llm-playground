@@ -711,6 +711,10 @@ def _gemini_collect(chunks: Any, on_text: TextCallback) -> Any:
                 parts[-1] = types.Part(text=parts[-1].text + part.text)
             else:
                 parts.append(part)
+    if finish is None and not (feedback and feedback.block_reason):
+        # 종료 사유는 마지막 조각에 온다. 없으면 중간에 끊긴 것이라 받은 만큼을 답으로 쓰지 않는다
+        # (차단은 종료 사유 없이 prompt_feedback으로만 오므로 아래 확인에서 차단으로 알린다)
+        raise ModelUnavailableError("Gemini 응답 스트림이 끝나지 않고 끊겼습니다")
     candidates = []
     if parts or finish:
         content = types.Content(role="model", parts=parts)

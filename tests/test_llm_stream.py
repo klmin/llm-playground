@@ -110,7 +110,11 @@ def test_gemini_스트리밍은_조각을_내보내고_한_턴으로_모은다(m
     [
         ([gemini_chunk(block="SAFETY")], "차단"),
         ([gemini_chunk(types.Part(text="잘"), finish="MAX_TOKENS")], "잘렸"),
-        ([], "비어"),
+        ([], "끊겼"),
+        (
+            [gemini_chunk(types.Part(text="중간까지"))],
+            "끊겼",
+        ),  # 종료 사유가 담긴 마지막 조각이 없음
     ],
 )
 def test_gemini_스트리밍도_차단과_잘림을_확인한다(monkeypatch, chunks, match):
