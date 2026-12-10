@@ -40,6 +40,8 @@ def test_로컬은_OpenAI_형식으로_보내되_생각은_끈다(monkeypatch):
         assert sent["model"] == "qwen-test"
         # thinking 모델은 값을 빼면 생각부터 해 CPU에서 몇 배 느리다. effort와 상관없이 끈다
         assert sent["reasoning_effort"] == "none"
+        # Ollama는 max_completion_tokens를 무시해 상한 없이 생성한다. max_tokens만 읽는다
+        assert "max_tokens" in sent and "max_completion_tokens" not in sent
     assert fake.sent[0]["response_format"]["json_schema"]["schema"] == schema
     assert fake.sent[1]["tools"][0]["function"]["name"] == "find"
 

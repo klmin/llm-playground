@@ -778,6 +778,14 @@ def _openai() -> Any:
     return _openai_client
 
 
+def _openai_limit(max_tokens: int) -> dict[str, Any]:
+    """출력 상한. OpenAI는 max_completion_tokens를 쓰지만 Ollama는 max_tokens만 읽고
+    max_completion_tokens는 무시해(상한 없이 끝까지 생성) local이면 max_tokens로 보낸다."""
+    if PROVIDER == "local":
+        return {"max_tokens": max_tokens}
+    return {"max_completion_tokens": max_tokens}
+
+
 def _openai_effort(effort: str) -> dict[str, Any]:
     """OpenAI는 reasoning_effort로 생각 정도를 정한다.
 
@@ -914,7 +922,7 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
     params: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_completion_tokens": max_tokens,
+        **_openai_limit(max_tokens),
         **_openai_effort(effort),
     }
     if schema is not None:
@@ -934,7 +942,7 @@ def _openai_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
     params: dict[str, Any] = {
         "model": model,
         "messages": _openai_messages(system, messages),
-        "max_completion_tokens": max_tokens,
+        **_openai_limit(max_tokens),
         **_openai_effort(effort),
     }
     if tools:
