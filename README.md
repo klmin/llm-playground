@@ -39,8 +39,11 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
    | `gemini` | [AI Studio](https://aistudio.google.com/apikey)에서 발급해 `GEMINI_API_KEY`에 | 무료 등급(호출 제한, 입력이 학습에 쓰일 수 있음) |
    | `claude` (기본) | `ant auth login`으로 로그인하거나 Console에서 발급해 `ANTHROPIC_API_KEY`에 | 선불 크레딧 |
    | `openai` | [OpenAI Platform](https://platform.openai.com/api-keys)에서 발급해 `OPENAI_API_KEY`에 | 선불 크레딧. 기본 모델 `gpt-6.2-sol`, `OPENAI_MODEL`로 바꾼다 |
+   | `local` | 없음. 내 PC의 OpenAI 호환 서버(Ollama, Msty Studio 등) 주소를 `LOCAL_BASE_URL`에(기본 Ollama `http://localhost:11434/v1`) | 무료. 기본 모델 `qwen3.5:4b`, `LOCAL_MODEL`로 바꾼다 |
 
    나머지 코드는 `playground.llm`의 `ask` / `ask_json` / `run_agent`만 부르므로 이 값만 바꾸면 된다.
+
+   `local`은 OpenAI와 같은 Chat Completions 형식으로 보내고 주소만 다르다. Ollama의 thinking 모델(`qwen3.5`, `gemma4` 등)은 그냥 두면 생각부터 해서 CPU에서는 몇 배 느리므로 `reasoning_effort=none`으로 생각을 끄고 보낸다(`LOCAL_THINKING=true`면 켠다). 작은 모델은 도구를 부르지 않고 아는 대로 답하거나 도구 호출을 글로 써 버리기도 하니, 에이전트(`wf-agent`, `wf-graph`)에는 도구 호출을 지원하는 최근 모델을 쓴다.
 
 4. (한국어 문서라면 권장) 다국어 임베딩 모델 사용
 
@@ -87,6 +90,7 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 |---|---|---|
 | `gemini` | `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite`. 무료 등급은 한도가 모델마다 따로라, 기본 모델의 하루 한도(20회)가 차도 이어서 쓸 수 있다 |
 | `openai` | `OPENAI_FALLBACK_MODELS` | 없음 |
+| `local` | `LOCAL_FALLBACK_MODELS` | 없음 |
 | `claude` | `CLAUDE_FALLBACK_MODELS` | 없음. API가 서버에서 대신 넘겨 준다(`fallbacks` 베타) |
 
 - 한도에 막힌 모델은 1분 동안 뒤로 미룬다. 하루 한도라면 호출마다 SDK 재시도(수십 초)를 기다리게 되기 때문이다

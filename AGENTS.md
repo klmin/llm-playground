@@ -7,7 +7,7 @@ AI 코딩 도구(Claude, Codex 등)가 이 저장소에서 작업·리뷰할 때
 RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(LangChain 등) 없이 SDK와 작은 코드로 동작 원리를 익히는 것이 목적이다.
 
 - Python 3.12, 패키지 관리 uv
-- LLM: `.env`의 `LLM_PROVIDER`로 고름. Claude(`anthropic`, 기본 `claude-opus-5-5`), Gemini(`google-genai`, 기본 `gemini-3.6-flash`), OpenAI(`openai` Chat Completions, 기본 `gpt-6.2-sol`)
+- LLM: `.env`의 `LLM_PROVIDER`로 고름. Claude(`anthropic`, 기본 `claude-opus-5-5`), Gemini(`google-genai`, 기본 `gemini-3.6-flash`), OpenAI(`openai` Chat Completions, 기본 `gpt-6.2-sol`), 로컬(`local`: OpenAI 호환 서버 `LOCAL_BASE_URL`, 기본 Ollama `qwen3.5:4b`, `LOCAL_THINKING`이 아니면 `reasoning_effort=none`)
 - 벡터 저장소: Chroma (로컬 파일, `.chroma/`), 임베딩은 Chroma 기본 모델 또는 sentence-transformers
 - 테스트: pytest, 린트: ruff
 

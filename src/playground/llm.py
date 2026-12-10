@@ -1,4 +1,6 @@
-"""LLM 호출을 한 곳에 모은 얇은 래퍼. Claude, Gemini, OpenAI를 `.env`의 LLM_PROVIDER로 고른다.
+"""LLM 호출을 한 곳에 모은 얇은 래퍼. `.env`의 LLM_PROVIDER로 회사를 고른다.
+
+Claude, Gemini, OpenAI, 그리고 내 PC의 OpenAI 호환 서버(local)를 쓸 수 있다.
 
 모델 ID, 거절·잘림 처리, 도구 호출 루프를 여기서만 다룬다. 나머지 코드는
 `ask`, `ask_json`, `run_agent`만 부르고 어떤 회사 모델인지 몰라도 된다.
@@ -28,20 +30,27 @@ _DEFAULT_MODELS = {
     "claude": "claude-opus-5-5",
     "gemini": "gemini-3.6-flash",
     "openai": "gpt-6.2-sol",
+    # 내 PC에서 도는 OpenAI 호환 서버(Ollama, Msty Studio 등)에 받아 둔 모델
+    "local": "qwen3.5:4b",
 }
 if PROVIDER not in _DEFAULT_MODELS:
     raise ValueError(
-        f"LLM_PROVIDER는 claude, gemini, openai 중 하나여야 합니다 (지금: {PROVIDER!r})"
+        f"LLM_PROVIDER는 claude, gemini, openai, local 중 하나여야 합니다 (지금: {PROVIDER!r})"
     )
+# local은 OpenAI Chat Completions 형식을 그대로 쓴다(주소만 다르다)
+_OPENAI_COMPATIBLE = ("openai", "local")
+LOCAL_BASE_URL = os.getenv("LOCAL_BASE_URL") or "http://localhost:11434/v1"  # Ollama 기본 포트
+# 로컬 thinking 모델은 보내지 않아도 생각부터 해서 CPU에서는 몇 배 느리다. 기본은 끈다
+LOCAL_THINKING = os.getenv("LOCAL_THINKING", "").strip().lower() in ("1", "true", "yes", "on")
 
-# CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL 로 바꿀 수 있다
+# CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL / LOCAL_MODEL 로 바꿀 수 있다
 MODEL = os.getenv(f"{PROVIDER.upper()}_MODEL") or _DEFAULT_MODELS[PROVIDER]
 
 # 모델이 한도·서버 오류로 막히면 같은 회사의 이 모델들로 차례로 넘긴다.
 # GEMINI_FALLBACK_MODELS 처럼 쉼표로 적고, 빈 값이면 넘기지 않는다.
 # Claude는 API가 서버에서 대신 넘겨 주므로(fallbacks 베타) 기본값이 없다.
 # Gemini 무료 등급은 한도가 모델마다 따로라 가벼운 모델로 넘기면 이어서 쓸 수 있다
-_DEFAULT_FALLBACKS = {"claude": "", "gemini": "gemini-3.1-flash-lite", "openai": ""}
+_DEFAULT_FALLBACKS = {"claude": "", "gemini": "gemini-3.1-flash-lite", "openai": "", "local": ""}
 _fallbacks = os.getenv(f"{PROVIDER.upper()}_FALLBACK_MODELS", _DEFAULT_FALLBACKS[PROVIDER])
 FALLBACK_MODELS = [m.strip() for m in _fallbacks.split(",") if m.strip()]
 
@@ -145,7 +154,7 @@ def ask(
         def once(m: str) -> str:
             if PROVIDER == "gemini":
                 return _gemini_ask(prompt, system, effort, max_tokens, schema, m, gen)
-            if PROVIDER == "openai":
+            if PROVIDER in _OPENAI_COMPATIBLE:
                 return _openai_ask(messages, effort, max_tokens, schema, m, gen)
             return _claude_ask(prompt, system, effort, max_tokens, schema, m, gen)
 
@@ -179,7 +188,7 @@ def run_agent(
         input=question,
         metadata={"provider": PROVIDER, "max_iterations": max_iterations},
     ) as obs:
-        if PROVIDER == "openai":
+        if PROVIDER in _OPENAI_COMPATIBLE:
             # 루프를 직접 도니 모델 호출 한 번마다 넘길 수 있다
             text = _openai_agent(question, system, tools, max_iterations, on_tool_call, obs)
         else:
@@ -266,7 +275,7 @@ def tool_results_message(results: list[tuple[ToolCall, str, bool]]) -> dict[str,
                 response["id"] = call.id
             parts.append({"function_response": response})
         return {"role": "user", "parts": parts}
-    if PROVIDER == "openai":
+    if PROVIDER in _OPENAI_COMPATIBLE:
         # OpenAI는 결과마다 tool 메시지가 따로다. 기록에는 한 덩어리로 두고 보낼 때 펼친다
         tool_messages = [
             {
@@ -319,7 +328,7 @@ def chat(
         def once(m: str) -> Turn:
             if PROVIDER == "gemini":
                 return _gemini_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
-            if PROVIDER == "openai":
+            if PROVIDER in _OPENAI_COMPATIBLE:
                 return _openai_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
             return _claude_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
 
@@ -750,14 +759,44 @@ _openai_client: Any = None
 def _openai() -> Any:
     """인증은 OPENAI_API_KEY 환경 변수(.env)에서 자동으로 찾는다.
 
+    local이면 LOCAL_BASE_URL의 서버로 보낸다. 로컬 서버는 보통 키를 보지 않지만 SDK가 키를
+    요구하므로 LOCAL_API_KEY(없으면 아무 값)를 넣는다. OpenAI 키가 로컬 서버로 가지 않게 한다.
     SDK가 429·5xx를 간격을 늘려 가며 다시 시도한다(max_retries).
     """
     global _openai_client
     if _openai_client is None:
         import openai
 
-        _openai_client = openai.OpenAI(max_retries=3)
+        if PROVIDER == "local":
+            _openai_client = openai.OpenAI(
+                base_url=LOCAL_BASE_URL,
+                api_key=os.getenv("LOCAL_API_KEY") or "local",
+                max_retries=1,  # 꺼진 서버에 여러 번 붙어 볼 필요가 없다
+            )
+        else:
+            _openai_client = openai.OpenAI(max_retries=3)
     return _openai_client
+
+
+def _openai_limit(max_tokens: int) -> dict[str, Any]:
+    """출력 상한. OpenAI는 max_completion_tokens를 쓰지만 Ollama는 max_tokens만 읽고
+    max_completion_tokens는 무시해(상한 없이 끝까지 생성) local이면 max_tokens로 보낸다."""
+    if PROVIDER == "local":
+        return {"max_tokens": max_tokens}
+    return {"max_completion_tokens": max_tokens}
+
+
+def _openai_effort(effort: str) -> dict[str, Any]:
+    """OpenAI는 reasoning_effort로 생각 정도를 정한다.
+
+    local은 LOCAL_THINKING이 아니면 none을 보내 생각을 끈다. Ollama의 thinking 모델(qwen3.5,
+    gemma4 등)은 값을 빼면 생각을 켠 채로 답해 CPU에서는 몇 배 느리다.
+    생각을 지원하지 않는 모델에 생각을 켜는 값(low 등)을 보내면 400(does not support thinking)으로
+    거절하므로 LOCAL_THINKING은 thinking 모델에만 켠다.
+    """
+    if PROVIDER == "local" and not LOCAL_THINKING:
+        return {"reasoning_effort": "none"}
+    return {"reasoning_effort": effort}
 
 
 def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -793,7 +832,10 @@ def _openai_errors(model: str) -> Iterator[None]:
             ) from e
         raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e}") from e
     except (openai.InternalServerError, openai.APIConnectionError) as e:
-        raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}") from e
+        hint = ""
+        if PROVIDER == "local":
+            hint = f" (로컬 서버 {LOCAL_BASE_URL}가 켜져 있는지 확인하세요)"
+        raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}{hint}") from e
     except _transport_errors() as e:  # 스트림 본문을 읽다 끊기면 SDK가 httpx 예외를 그대로 낸다
         raise ModelUnavailableError(f"{model}의 응답을 읽다 끊겼습니다: {type(e).__name__}") from e
 
@@ -880,8 +922,8 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
     params: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_completion_tokens": max_tokens,
-        "reasoning_effort": effort,
+        **_openai_limit(max_tokens),
+        **_openai_effort(effort),
     }
     if schema is not None:
         # strict는 모든 속성이 required이고 additionalProperties가 false인 스키마만 받는다.
@@ -900,8 +942,8 @@ def _openai_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
     params: dict[str, Any] = {
         "model": model,
         "messages": _openai_messages(system, messages),
-        "max_completion_tokens": max_tokens,
-        "reasoning_effort": effort,
+        **_openai_limit(max_tokens),
+        **_openai_effort(effort),
     }
     if tools:
         params["tools"] = [
