@@ -22,7 +22,8 @@ def find(query: str) -> str:
     return query
 
 
-def test_로컬은_OpenAI_형식으로_보내되_reasoning_effort는_뺀다(monkeypatch):
+def test_로컬은_OpenAI_형식으로_보내되_생각은_끈다(monkeypatch):
+    monkeypatch.setattr(llm, "LOCAL_THINKING", False)
     fake = FakeClient(
         completion(content='{"city": "서울"}'),
         completion(tool_calls=[("c1", "find", '{"query": "연차"}')], finish_reason="tool_calls"),
@@ -37,14 +38,16 @@ def test_로컬은_OpenAI_형식으로_보내되_reasoning_effort는_뺀다(monk
     assert turn.tool_calls == [llm.ToolCall("c1", "find", {"query": "연차"})]
     for sent in fake.sent:
         assert sent["model"] == "qwen-test"
-        # 로컬 모델은 thinking을 지원하지 않아 이 값을 보내면 400으로 거절한다
-        assert "reasoning_effort" not in sent
+        # thinking 모델은 값을 빼면 생각부터 해 CPU에서 몇 배 느리다. effort와 상관없이 끈다
+        assert sent["reasoning_effort"] == "none"
     assert fake.sent[0]["response_format"]["json_schema"]["schema"] == schema
     assert fake.sent[1]["tools"][0]["function"]["name"] == "find"
 
 
-def test_OpenAI는_그대로_reasoning_effort를_보낸다(monkeypatch):
-    monkeypatch.setattr(llm, "PROVIDER", "openai")
+@pytest.mark.parametrize(("provider", "thinking"), [("local", True), ("openai", False)])
+def test_LOCAL_THINKING이나_OpenAI는_effort를_그대로_보낸다(monkeypatch, provider, thinking):
+    monkeypatch.setattr(llm, "PROVIDER", provider)
+    monkeypatch.setattr(llm, "LOCAL_THINKING", thinking)
     fake = FakeClient(completion(content="서울"))
     monkeypatch.setattr(llm, "_openai", lambda: fake)
 

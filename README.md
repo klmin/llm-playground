@@ -39,11 +39,11 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
    | `gemini` | [AI Studio](https://aistudio.google.com/apikey)에서 발급해 `GEMINI_API_KEY`에 | 무료 등급(호출 제한, 입력이 학습에 쓰일 수 있음) |
    | `claude` (기본) | `ant auth login`으로 로그인하거나 Console에서 발급해 `ANTHROPIC_API_KEY`에 | 선불 크레딧 |
    | `openai` | [OpenAI Platform](https://platform.openai.com/api-keys)에서 발급해 `OPENAI_API_KEY`에 | 선불 크레딧. 기본 모델 `gpt-6.2-sol`, `OPENAI_MODEL`로 바꾼다 |
-   | `local` | 없음. 내 PC의 OpenAI 호환 서버(Ollama, Msty Studio 등) 주소를 `LOCAL_BASE_URL`에(기본 `http://localhost:11964/v1`) | 무료. 기본 모델 `qwen2.5-coder:latest`, `LOCAL_MODEL`로 바꾼다 |
+   | `local` | 없음. 내 PC의 OpenAI 호환 서버(Ollama, Msty Studio 등) 주소를 `LOCAL_BASE_URL`에(기본 Ollama `http://localhost:11434/v1`) | 무료. 기본 모델 `qwen3.5:4b`, `LOCAL_MODEL`로 바꾼다 |
 
    나머지 코드는 `playground.llm`의 `ask` / `ask_json` / `run_agent`만 부르므로 이 값만 바꾸면 된다.
 
-   `local`은 OpenAI와 같은 Chat Completions 형식으로 보내고 주소만 다르다. 로컬 모델은 대개 생각(thinking)을 지원하지 않아 `reasoning_effort`는 빼고 보낸다. 작은 모델(3B~7B)은 도구를 부르지 않고 아는 대로 답하거나 도구 호출을 글로 써 버리기도 하니, 에이전트(`wf-agent`, `wf-graph`)는 도구 호출을 잘하는 모델일수록 낫다.
+   `local`은 OpenAI와 같은 Chat Completions 형식으로 보내고 주소만 다르다. Ollama의 thinking 모델(`qwen3.5`, `gemma4` 등)은 그냥 두면 생각부터 해서 CPU에서는 몇 배 느리므로 `reasoning_effort=none`으로 생각을 끄고 보낸다(`LOCAL_THINKING=true`면 켠다). 작은 모델은 도구를 부르지 않고 아는 대로 답하거나 도구 호출을 글로 써 버리기도 하니, 에이전트(`wf-agent`, `wf-graph`)에는 도구 호출을 지원하는 최근 모델을 쓴다.
 
 4. (한국어 문서라면 권장) 다국어 임베딩 모델 사용
 

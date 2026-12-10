@@ -31,7 +31,7 @@ _DEFAULT_MODELS = {
     "gemini": "gemini-3.6-flash",
     "openai": "gpt-6.2-sol",
     # 내 PC에서 도는 OpenAI 호환 서버(Ollama, Msty Studio 등)에 받아 둔 모델
-    "local": "qwen2.5-coder:latest",
+    "local": "qwen3.5:4b",
 }
 if PROVIDER not in _DEFAULT_MODELS:
     raise ValueError(
@@ -39,7 +39,9 @@ if PROVIDER not in _DEFAULT_MODELS:
     )
 # local은 OpenAI Chat Completions 형식을 그대로 쓴다(주소만 다르다)
 _OPENAI_COMPATIBLE = ("openai", "local")
-LOCAL_BASE_URL = os.getenv("LOCAL_BASE_URL") or "http://localhost:11964/v1"
+LOCAL_BASE_URL = os.getenv("LOCAL_BASE_URL") or "http://localhost:11434/v1"  # Ollama 기본 포트
+# 로컬 thinking 모델은 보내지 않아도 생각부터 해서 CPU에서는 몇 배 느리다. 기본은 끈다
+LOCAL_THINKING = os.getenv("LOCAL_THINKING", "").strip().lower() in ("1", "true", "yes", "on")
 
 # CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL / LOCAL_MODEL 로 바꿀 수 있다
 MODEL = os.getenv(f"{PROVIDER.upper()}_MODEL") or _DEFAULT_MODELS[PROVIDER]
@@ -779,10 +781,14 @@ def _openai() -> Any:
 def _openai_effort(effort: str) -> dict[str, Any]:
     """OpenAI는 reasoning_effort로 생각 정도를 정한다.
 
-    로컬 모델(Llama, Qwen 등)은 대개 생각(thinking)을 지원하지 않아 이 값을 보내면
-    400(does not support thinking)으로 거절하므로 local이면 빼고 보낸다.
+    local은 LOCAL_THINKING이 아니면 none을 보내 생각을 끈다. Ollama의 thinking 모델(qwen3.5,
+    gemma4 등)은 값을 빼면 생각을 켠 채로 답해 CPU에서는 몇 배 느리다.
+    생각을 지원하지 않는 모델에 생각을 켜는 값(low 등)을 보내면 400(does not support thinking)으로
+    거절하므로 LOCAL_THINKING은 thinking 모델에만 켠다.
     """
-    return {} if PROVIDER == "local" else {"reasoning_effort": effort}
+    if PROVIDER == "local" and not LOCAL_THINKING:
+        return {"reasoning_effort": "none"}
+    return {"reasoning_effort": effort}
 
 
 def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
