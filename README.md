@@ -9,8 +9,9 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
-| `wf-graph` | LangGraph 에이전트. 문서 검색 + 티켓 시스템(MCP), 쓰기는 사람이 승인 | `src/playground/workflows/graph_agent.py` |
+| `wf-graph` | LangGraph 에이전트. 문서 검색 + 티켓 시스템·판매 DB(MCP), 쓰기는 사람이 승인 | `src/playground/workflows/graph_agent.py` |
 | `tickets-mcp` | 연습용 티켓 시스템(SQLite)을 도구로 내보내는 MCP 서버. `wf-graph`가 띄운다 | `src/playground/tickets/server.py` |
+| `shop-mcp` | 연습용 판매 DB(SQLite)를 읽기 전용 SQL로 묻게 하는 MCP 서버(text-to-SQL). `wf-graph`가 띄운다 | `src/playground/shop/server.py` |
 | `agent-api` | `wf-graph` 에이전트를 HTTP로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
 | `jobs-api` | 작업을 Kafka에 넣고 상태를 보는 API. 에이전트는 돌리지 않는다 | `src/playground/jobs/api.py` |
 | `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
@@ -114,6 +115,32 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 | 반복 상한 | 그래프 `model` 노드 | 모델 호출 6회(`--max-turns`)를 넘기면 멈춘다 |
 
 도구 결과와 티켓 내용은 시스템 프롬프트에서 자료로만 다루게 한다(그 안의 지시를 따르지 않음). 하위 프로세스에는 MCP 기본 환경 변수와 `TICKETS_DB`만 넘겨 API 키가 서버로 가지 않는다.
+
+### 판매 DB MCP (text-to-SQL)
+
+`wf-graph`는 `shop-mcp`도 띄운다. 모델이 표 구조를 보고 SQL을 직접 써서 판매 수치를 묻는다. DB는 `.shop.db`(`SHOP_DB`)이고, 처음 열 때 지어낸 쇼핑몰 데이터(고객 8명, 상품 10개, 2026년 7~11월 주문 120건)를 시드 고정으로 넣어 늘 같은 데이터가 된다.
+
+```powershell
+uv run wf-graph "9월에 가장 많이 팔린 상품 3개를 수량 기준으로 알려줘. 취소된 주문은 빼고"
+uv run wf-graph "..." --no-shop   # 판매 DB 도구 없이
+```
+
+| 도구 | 하는 일 |
+|---|---|
+| `list_tables` | 표 이름과 행 수 |
+| `describe_table` | 열(이름, 타입, 기본 키), 외래 키, 예시 3행. 개인정보 열은 `hidden`으로 알리고 예시에서 가린다 |
+| `run_sql` | SQLite `SELECT` 한 문장(`WITH` 포함). 오류는 이유와 함께 돌려줘 모델이 고쳐 다시 부르게 한다 |
+
+세 도구 모두 `readOnlyHint`라 사람 승인 없이 실행된다. 그래도 되는 이유는 서버가 쓰기를 막기 때문이다(`shop/query.py`). SQL 문자열을 검사하는 방식(`SELECT`로 시작하는지)은 주석·CTE로 쉽게 빠져나가서, SQLite가 실제로 하려는 동작을 기준으로 겹겹이 막는다.
+
+| 가드레일 | 하는 일 |
+|---|---|
+| 읽기 전용 연결 | `mode=ro`로 연다. 쓰기는 DB 엔진이 거부한다 |
+| authorizer | 문장을 준비할 때 동작마다 허락을 묻는다. `SELECT`·`READ`·`FUNCTION`·`RECURSIVE`만 허락하고 `INSERT`·`DELETE`·`PRAGMA`·`ATTACH` 등은 거부한다. `WITH t AS (...) DELETE`처럼 감싸도 걸린다 |
+| 개인정보 열 | `customers.email`·`phone`은 `SELECT`든 `WHERE` 조건이든 읽으면 거부한다(조건으로 짐작하는 것도 막는다). 개수(`COUNT(*)`)나 다른 열은 된다 |
+| 한 문장 | `SELECT 1; DELETE ...`처럼 여러 문장은 실행하지 않는다 |
+| 시간 상한 | 2초가 넘으면 끊는다(끝나지 않는 재귀 CTE 등) |
+| 크기 상한 | 결과는 50행까지(넘으면 `truncated`), 값은 200자까지. 값 하나가 1MB를 넘으면(`zeroblob(1e9)`) 거부한다 |
 
 ### 에이전트 API (SSE)
 

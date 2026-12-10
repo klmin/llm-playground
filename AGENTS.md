@@ -20,6 +20,7 @@ src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 
 src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
 src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
+src/playground/shop/           연습용 판매 DB(SQLite)와 읽기 전용 SQL MCP 서버(text-to-SQL 가드레일)
 src/playground/jobs/           Kafka 비동기 작업: 작업 상태(SQLite), 메시지, 작업자, 작업 API, DLQ
 src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한
 data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
