@@ -142,6 +142,7 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
    - ~~6-5. 모델 폴백~~ (README 「모델 폴백」). 처음으로 실제 Gemini 키로 돌려 보다가 `gemini-3.6-flash` 무료 등급 한도(분당 5회, 하루 20회)에 걸린 것이 계기다. 한도는 모델마다 따로라 `gemini-3.1-flash-lite`로 넘기면 이어서 쓸 수 있다. 같은 회사 안에서만 넘긴다(기록 형식이 회사마다 달라서). 실제로 하루 한도가 찬 flash → lite로 넘겨 `ask`·`chat`·`wf-graph`가 끝까지 도는 것을 확인했다
    - ~~6-6. 토큰 단위 스트리밍~~ (README 「에이전트 API」). `llm.chat(on_text=...)`이 세 회사의 스트리밍 API로 받아 조각을 내보내고, 다 받으면 같은 한 턴으로 모은다. 그래프는 LangGraph custom 스트림으로 `token` 이벤트를 내고, `agent-api`(SSE)와 `wf-graph`가 쓴다. 실제 Gemini로 도구 호출 → 모은 기록을 다시 보냄 → 답 스트리밍, HTTP SSE의 `run → tool_call → token… → answer`를 확인했다. Claude 스트리밍은 키(크레딧)가 없어 가짜 조각으로만 테스트했다
    - 실제 OpenAI 확인 (2026-12-10, `gpt-5-nano`): `ask`·`ask_json`, `wf-graph`의 도구 호출 → 답 스트리밍(출처 포함) → 같은 스레드로 이어 묻기까지 됐다. 확인하다 선불 크레딧이 0이면 code가 `credit_balance_exhausted`(type은 `insufficient_quota`)로 오는 것을 보고, 결제 문제로 알아보지 못해 한도 초과처럼 다른 모델로 넘기던 것을 고쳤다
+   - 로컬 모델 (2026-12-10, `LLM_PROVIDER=local`): Msty Studio의 로컬 서버(Ollama 호환, OpenAI 호환 `/v1`)를 OpenAI 경로에 주소만 바꿔 붙였다. 로컬 모델은 `reasoning_effort`를 보내면 400(does not support thinking)으로 거절해 빼고 보낸다. `qwen2.5-coder` 7B는 `ask`·`ask_json`·스트리밍·멀티턴이 됐지만 `wf-graph`에서 도구를 부르지 않고 아는 대로 답했고, `llama3.2` 3B는 도구 호출을 글로 써 버리기도 했다. 연결 문제가 아니라 작은 모델의 도구 호출 실력 문제다
    - 남은 것: 회사 간 폴백은 기록을 회사 형식 사이에서 바꿔야 해서 미룬다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
