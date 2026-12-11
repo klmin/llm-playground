@@ -54,6 +54,17 @@ _DEFAULT_FALLBACKS = {"claude": "", "gemini": "gemini-3.1-flash-lite", "openai":
 _fallbacks = os.getenv(f"{PROVIDER.upper()}_FALLBACK_MODELS", _DEFAULT_FALLBACKS[PROVIDER])
 FALLBACK_MODELS = [m.strip() for m in _fallbacks.split(",") if m.strip()]
 
+# 같은 회사 모델이 모두 막히면(무료 등급 하루 한도 등) 마지막으로 넘길 회사. 지금은 local만 된다.
+# 로컬 모델은 LOCAL_MODEL(기본 qwen3.5:4b)이고, 주소·생각 설정도 LOCAL_* 그대로 쓴다
+FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "").strip().lower()
+if FALLBACK_PROVIDER not in ("", "local"):
+    raise ValueError(
+        f"FALLBACK_PROVIDER는 비우거나 local이어야 합니다 (지금: {FALLBACK_PROVIDER!r})"
+    )
+if PROVIDER == "local":
+    FALLBACK_PROVIDER = ""  # 이미 로컬이다
+LOCAL_FALLBACK_MODEL = os.getenv("LOCAL_MODEL") or _DEFAULT_MODELS["local"]
+
 log = logging.getLogger(__name__)
 
 ToolCallback = Callable[[str, dict[str, Any]], None]
@@ -97,6 +108,7 @@ def _with_fallback(
     *,
     can_retry: Callable[[], bool] = lambda: True,
     also: tuple[str, ...] = (),
+    local: Callable[[str], Any] | None = None,
 ) -> tuple[Any, str]:
     """call(모델)을 부르고, 모델을 쓸 수 없으면 다음 모델로 같은 요청을 다시 보낸다.
 
@@ -104,17 +116,30 @@ def _with_fallback(
     can_retry: 다시 보내도 되는지. 도구가 이미 실행된 에이전트를 처음부터 다시 돌리면
                도구도 다시 실행되므로(부작용이 두 번) False를 돌려 멈춘다.
     also: first 다음에 해 볼 모델 (넘긴 뒤에도 원래 모델을 후보로 남길 때)
+    local: 같은 회사 모델이 모두 막혔을 때 로컬 모델로 같은 요청을 보내는 함수.
+           FALLBACK_PROVIDER=local일 때만 쓴다. 회사마다 요청 형식이 달라 따로 받는다
     돌려주는 값: (결과, 실제로 답한 모델)
     """
     models = _models(first, also)
+    to_local = local is not None and FALLBACK_PROVIDER == "local"
+    now = time.monotonic()
+    if to_local and all(_cooling.get(m, 0.0) > now for m in models):
+        # 모두 한도로 쉬는 중이면 SDK 재시도(수십 초)를 기다리지 않고 바로 넘긴다
+        log.warning("%s이(가) 모두 한도에 걸려 쉬는 중이라 로컬 모델로 넘깁니다", ", ".join(models))
+        return _call_local(first, obs, local)  # type: ignore[arg-type]
     for i, model in enumerate(models):
         try:
             result = call(model)
         except ModelUnavailableError as e:
             if isinstance(e, RateLimitError):
                 _cooling[model] = time.monotonic() + _COOLDOWN
-            if i + 1 == len(models) or not can_retry():
+            if not can_retry():
                 raise
+            if i + 1 == len(models):
+                if not to_local:
+                    raise
+                log.warning("%s을(를) 쓸 수 없어 로컬 모델로 넘깁니다: %s", model, e)
+                return _call_local(first, obs, local)  # type: ignore[arg-type]
             log.warning("%s을(를) 쓸 수 없어 %s(으)로 넘깁니다: %s", model, models[i + 1], e)
             continue
         _cooling.pop(model, None)
@@ -122,6 +147,14 @@ def _with_fallback(
             obs.update(model=model, metadata={"provider": PROVIDER, "fallback_from": first})
         return result, model
     raise AssertionError("models는 비어 있지 않다")
+
+
+def _call_local(first: str, obs: Any, local: Callable[[str], Any]) -> tuple[Any, str]:
+    """로컬 모델(LOCAL_FALLBACK_MODEL)로 보낸다. 로컬 서버도 꺼져 있으면 그 오류가 그대로 난다."""
+    model = LOCAL_FALLBACK_MODEL
+    result = local(model)
+    obs.update(model=model, metadata={"provider": "local", "fallback_from": first})
+    return result, model
 
 
 def ask(
@@ -158,7 +191,10 @@ def ask(
                 return _openai_ask(messages, effort, max_tokens, schema, m, gen)
             return _claude_ask(prompt, system, effort, max_tokens, schema, m, gen)
 
-        return _with_fallback(model, gen, once)[0]
+        def local(m: str) -> str:
+            return _openai_ask(messages, effort, max_tokens, schema, m, gen, provider="local")
+
+        return _with_fallback(model, gen, once, local=local)[0]
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -199,7 +235,13 @@ def run_agent(
                     return _gemini_agent(question, system, tools, max_iterations, on_tool_call, m)
                 return _claude_agent(question, system, tools, max_iterations, on_tool_call, obs, m)
 
-            text = _with_fallback(MODEL, obs, once, can_retry=lambda: not ran)[0]
+            def local(m: str) -> str:
+                # 로컬은 OpenAI 형식이라 같은 질문으로 루프를 처음부터 돈다 (도구가 실행되기 전에만)
+                return _openai_agent(
+                    question, system, tools, max_iterations, on_tool_call, obs, provider="local"
+                )
+
+            text = _with_fallback(MODEL, obs, once, can_retry=lambda: not ran, local=local)[0]
         obs.update(output=text)
         return text
 
@@ -277,20 +319,114 @@ def tool_results_message(results: list[tuple[ToolCall, str, bool]]) -> dict[str,
         return {"role": "user", "parts": parts}
     if PROVIDER in _OPENAI_COMPATIBLE:
         # OpenAI는 결과마다 tool 메시지가 따로다. 기록에는 한 덩어리로 두고 보낼 때 펼친다
-        tool_messages = [
-            {
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": f"오류: {text}" if failed else text,
-            }
-            for call, text, failed in results
-        ]
+        tool_messages = [_openai_result(call.id, text, failed) for call, text, failed in results]
         return {"role": _TOOL_RESULTS, "messages": tool_messages}
     blocks = [
         {"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": failed}
         for call, text, failed in results
     ]
     return {"role": "user", "content": blocks}
+
+
+_FROM = "_from"  # 로컬로 넘겨 받은 모델 메시지 표시. 보낼 때는 뺀다
+
+
+def _as_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Claude·Gemini 형식이 섞인 대화 기록을 OpenAI Chat Completions 형식으로 바꾼다.
+
+    텍스트, 도구 호출, 도구 결과만 옮긴다. 생각(thinking)과 서명은 그 회사 모델만 읽으니 버린다.
+    도구 호출과 결과는 ID로 짝을 맞춘다. Gemini가 ID를 주지 않았으면 순서대로 붙여 준다.
+    """
+    out: list[dict[str, Any]] = []
+    pending: list[str] = []  # ID 없이 온 Gemini 도구 호출에 붙인 ID (결과에 차례로 쓴다)
+    for message in messages:
+        if message.get(_FROM) == "local" or message.get("role") == "tool":
+            out.append({k: v for k, v in message.items() if k != _FROM})
+        elif message.get("role") == _TOOL_RESULTS:
+            out.extend(message["messages"])
+        elif "parts" in message:
+            out.extend(_gemini_as_openai(message, pending, len(out)))
+        else:
+            out.extend(_claude_as_openai(message))
+    return out
+
+
+def _claude_as_openai(message: dict[str, Any]) -> list[dict[str, Any]]:
+    role, content = message["role"], message.get("content")
+    if isinstance(content, str) or content is None:
+        return [{"role": role, "content": content}]
+    texts = [b["text"] for b in content if b.get("type") == "text"]
+    if role == "assistant":
+        record: dict[str, Any] = {"role": "assistant", "content": "".join(texts) or None}
+        calls = [
+            _openai_call(b["id"], b["name"], b.get("input") or {})
+            for b in content
+            if b.get("type") == "tool_use"
+        ]
+        if calls:
+            record["tool_calls"] = calls
+        return [record]
+    # 사용자 메시지: 도구 결과는 tool 메시지로 (도구 호출 바로 뒤에 와야 한다), 글은 그 뒤에
+    out = [
+        _openai_result(b["tool_use_id"], _block_text(b.get("content")), b.get("is_error", False))
+        for b in content
+        if b.get("type") == "tool_result"
+    ]
+    if texts:
+        out.append({"role": "user", "content": "\n".join(texts)})
+    return out
+
+
+def _gemini_as_openai(
+    message: dict[str, Any], pending: list[str], position: int
+) -> list[dict[str, Any]]:
+    parts = message.get("parts") or []
+    texts = [p["text"] for p in parts if p.get("text") and not p.get("thought")]
+    if message.get("role") == "model":
+        record: dict[str, Any] = {"role": "assistant", "content": "".join(texts) or None}
+        calls = []
+        for i, part in enumerate(p for p in parts if p.get("function_call")):
+            call = part["function_call"]
+            id_ = call.get("id")
+            if not id_:
+                id_ = f"call_{position}_{i}"
+                pending.append(id_)
+            calls.append(_openai_call(id_, call.get("name") or "", call.get("args") or {}))
+        if calls:
+            record["tool_calls"] = calls
+        return [record]
+    out = []
+    for part in parts:
+        response = part.get("function_response")
+        if not response:
+            continue
+        id_ = response.get("id") or (pending.pop(0) if pending else "")
+        body = response.get("response") or {}
+        if "error" in body:
+            out.append(_openai_result(id_, str(body["error"]), True))
+        elif "result" in body:
+            out.append(_openai_result(id_, str(body["result"]), False))
+        else:
+            out.append(_openai_result(id_, json.dumps(body, ensure_ascii=False), False))
+    if texts:
+        out.append({"role": "user", "content": "\n".join(texts)})
+    return out
+
+
+def _openai_call(id_: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    arguments = json.dumps(args, ensure_ascii=False)
+    return {"id": id_, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def _openai_result(id_: str, text: str, failed: bool) -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": id_, "content": f"오류: {text}" if failed else text}
+
+
+def _block_text(content: Any) -> str:
+    """Claude tool_result의 content (문자열 또는 블록 목록)를 글로."""
+    if isinstance(content, list):
+        return "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return "" if content is None else str(content)
 
 
 def chat(
@@ -332,7 +468,20 @@ def chat(
                 return _openai_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
             return _claude_chat(messages, system, tools, effort, max_tokens, gen, m, stream)
 
-        turn, model = _with_fallback(MODEL, gen, once, can_retry=lambda: not sent)
+        def local(m: str) -> Turn:
+            history = _as_openai(messages)  # 기록을 OpenAI 형식으로 바꿔 보낸다
+            turn = _openai_chat(
+                history, system, tools, effort, max_tokens, gen, m, stream, provider="local"
+            )
+            # 로컬이 쓴 메시지라고 표시한다. 다음 턴에 원래 회사가 이 형식을 읽지 못한다
+            return dataclasses.replace(turn, message={**turn.message, _FROM: "local"})
+
+        if PROVIDER != "local" and any(m.get(_FROM) == "local" for m in messages):
+            # 이 대화는 이미 로컬로 넘어갔다. 원래 회사로 돌아가려면 로컬 메시지를 되바꿔야 해서
+            # 기록에 로컬 메시지가 남아 있는 동안은 로컬로 계속 간다
+            turn, model = _call_local(MODEL, gen, local)
+        else:
+            turn, model = _with_fallback(MODEL, gen, once, can_retry=lambda: not sent, local=local)
         gen.update(output=turn.message)
         return dataclasses.replace(turn, model=model)
 
@@ -768,25 +917,51 @@ def _openai() -> Any:
         import openai
 
         if PROVIDER == "local":
-            _openai_client = openai.OpenAI(
-                base_url=LOCAL_BASE_URL,
-                api_key=os.getenv("LOCAL_API_KEY") or "local",
-                max_retries=1,  # 꺼진 서버에 여러 번 붙어 볼 필요가 없다
-            )
+            _openai_client = _new_local_client()
         else:
             _openai_client = openai.OpenAI(max_retries=3)
     return _openai_client
 
 
-def _openai_limit(max_tokens: int) -> dict[str, Any]:
+def _new_local_client() -> Any:
+    import openai
+
+    return openai.OpenAI(
+        base_url=LOCAL_BASE_URL,
+        api_key=os.getenv("LOCAL_API_KEY") or "local",
+        max_retries=1,  # 꺼진 서버에 여러 번 붙어 볼 필요가 없다
+    )
+
+
+_local_client: Any = None
+
+
+def _client(provider: str | None) -> Any:
+    """provider(없으면 PROVIDER)의 OpenAI 호환 클라이언트.
+
+    클라우드 회사에서 로컬로 넘겼을 때는 PROVIDER와 다른 로컬 클라이언트가 따로 필요하다.
+    """
+    if provider in (None, PROVIDER):
+        return _openai()
+    global _local_client
+    if _local_client is None:
+        _local_client = _new_local_client()
+    return _local_client
+
+
+def _is_local(provider: str | None) -> bool:
+    return (provider or PROVIDER) == "local"
+
+
+def _openai_limit(max_tokens: int, provider: str | None = None) -> dict[str, Any]:
     """출력 상한. OpenAI는 max_completion_tokens를 쓰지만 Ollama는 max_tokens만 읽고
     max_completion_tokens는 무시해(상한 없이 끝까지 생성) local이면 max_tokens로 보낸다."""
-    if PROVIDER == "local":
+    if _is_local(provider):
         return {"max_tokens": max_tokens}
     return {"max_completion_tokens": max_tokens}
 
 
-def _openai_effort(effort: str) -> dict[str, Any]:
+def _openai_effort(effort: str, provider: str | None = None) -> dict[str, Any]:
     """OpenAI는 reasoning_effort로 생각 정도를 정한다.
 
     local은 LOCAL_THINKING이 아니면 none을 보내 생각을 끈다. Ollama의 thinking 모델(qwen3.5,
@@ -794,7 +969,7 @@ def _openai_effort(effort: str) -> dict[str, Any]:
     생각을 지원하지 않는 모델에 생각을 켜는 값(low 등)을 보내면 400(does not support thinking)으로
     거절하므로 LOCAL_THINKING은 thinking 모델에만 켠다.
     """
-    if PROVIDER == "local" and not LOCAL_THINKING:
+    if _is_local(provider) and not LOCAL_THINKING:
         return {"reasoning_effort": "none"}
     return {"reasoning_effort": effort}
 
@@ -805,19 +980,19 @@ def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list
         if message.get("role") == _TOOL_RESULTS:
             out.extend(message["messages"])
         else:
-            out.append(message)
+            out.append({k: v for k, v in message.items() if k != _FROM})
     return out
 
 
-def _openai_create(gen: Any, **params: Any) -> Any:
-    with _openai_errors(params["model"]):
-        response = _openai().chat.completions.create(**params)
+def _openai_create(gen: Any, *, provider: str | None = None, **params: Any) -> Any:
+    with _openai_errors(params["model"], provider):
+        response = _client(provider).chat.completions.create(**params)
     gen.update(usage_details=openai_usage(response))
     return response
 
 
 @contextlib.contextmanager
-def _openai_errors(model: str) -> Iterator[None]:
+def _openai_errors(model: str, provider: str | None = None) -> Iterator[None]:
     """SDK가 다시 시도하고도 실패한 한도·서버 오류를 ModelUnavailableError로 바꾼다."""
     import openai
 
@@ -833,14 +1008,16 @@ def _openai_errors(model: str) -> Iterator[None]:
         raise RateLimitError(f"{model} 호출 한도에 걸렸습니다: {e}") from e
     except (openai.InternalServerError, openai.APIConnectionError) as e:
         hint = ""
-        if PROVIDER == "local":
+        if _is_local(provider):
             hint = f" (로컬 서버 {LOCAL_BASE_URL}가 켜져 있는지 확인하세요)"
         raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {e}{hint}") from e
     except _transport_errors() as e:  # 스트림 본문을 읽다 끊기면 SDK가 httpx 예외를 그대로 낸다
         raise ModelUnavailableError(f"{model}의 응답을 읽다 끊겼습니다: {type(e).__name__}") from e
 
 
-def _openai_stream(gen: Any, on_text: TextCallback, **params: Any) -> Any:
+def _openai_stream(
+    gen: Any, on_text: TextCallback, *, provider: str | None = None, **params: Any
+) -> Any:
     """스트리밍으로 받아 조각을 모아 create와 같은 ChatCompletion 하나로 만든다.
 
     도구 호출은 index별로 id·이름·인자(JSON 문자열)가 나눠 오므로 이어 붙인다.
@@ -851,8 +1028,8 @@ def _openai_stream(gen: Any, on_text: TextCallback, **params: Any) -> Any:
     refusal: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
     finish = usage = None
-    with _openai_errors(params["model"]):  # 조각을 읽는 중에도 끊길 수 있다
-        stream = _openai().chat.completions.create(
+    with _openai_errors(params["model"], provider):  # 조각을 읽는 중에도 끊길 수 있다
+        stream = _client(provider).chat.completions.create(
             **params, stream=True, stream_options={"include_usage": True}
         )
         for chunk in stream:
@@ -918,12 +1095,12 @@ def _openai_check(response: Any) -> Any:
     return message
 
 
-def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
+def _openai_ask(messages, effort, max_tokens, schema, model, gen, provider=None) -> str:
     params: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        **_openai_limit(max_tokens),
-        **_openai_effort(effort),
+        **_openai_limit(max_tokens, provider),
+        **_openai_effort(effort, provider),
     }
     if schema is not None:
         # strict는 모든 속성이 required이고 additionalProperties가 false인 스키마만 받는다.
@@ -932,18 +1109,20 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen) -> str:
             "type": "json_schema",
             "json_schema": {"name": "answer", "schema": schema, "strict": False},
         }
-    response = _openai_create(gen, **params)
+    response = _openai_create(gen, provider=provider, **params)
     text = _openai_check(response).content or ""
     gen.update(output=text)
     return text
 
 
-def _openai_chat(messages, system, tools, effort, max_tokens, gen, model, on_text=None) -> Turn:
+def _openai_chat(
+    messages, system, tools, effort, max_tokens, gen, model, on_text=None, provider=None
+) -> Turn:
     params: dict[str, Any] = {
         "model": model,
         "messages": _openai_messages(system, messages),
-        **_openai_limit(max_tokens),
-        **_openai_effort(effort),
+        **_openai_limit(max_tokens, provider),
+        **_openai_effort(effort, provider),
     }
     if tools:
         params["tools"] = [
@@ -958,9 +1137,9 @@ def _openai_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
             for t in tools
         ]
     if on_text is None:
-        response = _openai_create(gen, **params)
+        response = _openai_create(gen, provider=provider, **params)
     else:
-        response = _openai_stream(gen, on_text, **params)
+        response = _openai_stream(gen, on_text, provider=provider, **params)
     message = _openai_check(response)  # 거절·잘림이면 여기서 LLMError
     calls = []
     for call in message.tool_calls or []:
@@ -998,22 +1177,39 @@ class _UsageSum:
             self.usage[key] = self.usage.get(key, 0) + n
 
 
-def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs) -> str:
-    """도구 루프를 직접 돈다 (OpenAI SDK에는 Claude의 tool_runner 같은 것이 없다)."""
+def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs, provider=None) -> str:
+    """도구 루프를 직접 돈다 (OpenAI SDK에는 Claude의 tool_runner 같은 것이 없다).
+
+    provider: local이면 처음부터 로컬 모델로 돈다 (Claude·Gemini가 막혀 넘겨 받았을 때).
+    """
     specs = [Tool.from_function(f) for f in tools]
     funcs = {spec.name: f for spec, f in zip(specs, tools, strict=True)}
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
     total = _UsageSum()
+    on_local = provider not in (None, PROVIDER)
+
+    def step(m: str, target: str | None = None) -> Turn:
+        return _openai_chat(messages, system, specs, "medium", 16000, total, m, provider=target)
+
+    def local(m: str) -> Turn:
+        nonlocal on_local
+        on_local = True  # 기록이 같은 형식이라 이어서 돌 수 있다. 넘긴 뒤에는 로컬로 계속 간다
+        return step(m, "local")
+
     try:
         model = MODEL
         for i in range(max_iterations + 1):  # 도구를 부르는 턴 max_iterations번 + 마지막 답
-            # 턴마다 넘길 수 있다. 한 번 넘긴 뒤에는 그 모델로 계속 간다
-            turn, model = _with_fallback(
-                model,
-                obs,
-                lambda m: _openai_chat(messages, system, specs, "medium", 16000, total, m),
-                also=(MODEL,),  # 넘긴 모델마저 막히면 원래 모델이 풀렸을 수 있다
-            )
+            if on_local:
+                turn = step(LOCAL_FALLBACK_MODEL, "local")
+            else:
+                # 턴마다 넘길 수 있다. 한 번 넘긴 뒤에는 그 모델로 계속 간다
+                turn, model = _with_fallback(
+                    model,
+                    obs,
+                    step,
+                    also=(MODEL,),  # 넘긴 모델마저 막히면 원래 모델이 풀렸을 수 있다
+                    local=local,
+                )
             messages.append(turn.message)
             if not turn.tool_calls:
                 return turn.text
@@ -1031,7 +1227,10 @@ def _openai_agent(question, system, tools, max_iterations, on_tool_call, obs) ->
                     results.append((call, str(func(**call.args)), False))
                 except Exception as e:  # 도구 실패는 모델에 알려 다른 방법을 찾게 한다
                     results.append((call, f"{type(e).__name__}", True))
-            messages.append(tool_results_message(results))
+            # tool_results_message는 PROVIDER 형식이라, 로컬로 도는 Claude·Gemini에서도
+            # 맞도록 OpenAI 형식으로 직접 만든다
+            tool_messages = [_openai_result(c.id, text, failed) for c, text, failed in results]
+            messages.append({"role": _TOOL_RESULTS, "messages": tool_messages})
         raise LLMError(f"반복 상한({max_iterations}회)까지 도구만 부르다 끝났습니다")
     finally:
         obs.update(metadata={"usage": total.usage})
