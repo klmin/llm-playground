@@ -109,6 +109,23 @@ def test_claude_history_becomes_openai():
     ]
 
 
+def test_openai_history_keeps_tool_calls():
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {
+            "role": "tool_results",
+            "messages": [{"role": "tool", "tool_call_id": "c1", "content": "r"}],
+        },
+    ]
+    assert llm._as_openai(messages) == [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r"},
+    ]
+
+
 def test_gemini_history_pairs_calls_without_id_in_order():
     messages = [
         {"role": "user", "parts": [{"text": "질문"}]},

@@ -354,7 +354,9 @@ def _as_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _claude_as_openai(message: dict[str, Any]) -> list[dict[str, Any]]:
     role, content = message["role"], message.get("content")
     if isinstance(content, str) or content is None:
-        return [{"role": role, "content": content}]
+        # 글만 있는 메시지이거나 이미 OpenAI 형식(LLM_PROVIDER=openai의 tool_calls 포함)이다.
+        # tool_calls를 버리면 뒤의 도구 결과가 짝 없는 tool_call_id가 되므로 그대로 둔다
+        return [{k: v for k, v in message.items() if k != _FROM}]
     texts = [b["text"] for b in content if b.get("type") == "text"]
     if role == "assistant":
         record: dict[str, Any] = {"role": "assistant", "content": "".join(texts) or None}
