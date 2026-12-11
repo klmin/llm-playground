@@ -138,35 +138,70 @@ def tables(path: str | Path) -> list[dict[str, Any]]:
         ]
 
 
+def overview(path: str | Path) -> list[dict[str, Any]]:
+    """모든 표의 이름, 행 수, 열, 외래 키를 한 번에. 작은 모델이 표마다 따로 묻지 않게 짧게 쓴다.
+
+    열은 "이름 타입" 문자열(기본 키면 " PK", 개인정보 열이면 " hidden: 이유"를 붙인다),
+    외래 키는 "열 -> 표.열" 문자열이다. 예시 행은 넣지 않는다(describe가 준다).
+    """
+    with closing(connect(path)) as conn:
+        result = []
+        for t in tables(path):
+            name = t["table"]
+            columns = [
+                f"{c['name']} {c['type']}"
+                + (" PK" if c["primary_key"] else "")
+                + (f" hidden: {c['hidden']}" if "hidden" in c else "")
+                for c in _columns(conn, name)
+            ]
+            result.append(
+                {
+                    **t,
+                    "columns": columns,
+                    "foreign_keys": [
+                        f"{fk['column']} -> {fk['references']}" for fk in _foreign_keys(conn, name)
+                    ],
+                }
+            )
+        return result
+
+
 def describe(path: str | Path, table: str) -> dict[str, Any] | None:
-    """표의 열(이름, 타입, 기본 키, 막힌 열)과 외래 키. 없는 표면 None."""
+    """표의 열(이름, 타입, 기본 키, 막힌 열)과 외래 키, 예시 3행. 없는 표면 None."""
     if table not in {t["table"] for t in tables(path)}:
         return None
     with closing(connect(path)) as conn:
-        columns = [
-            {
-                "name": name,
-                "type": col_type,
-                "primary_key": bool(pk),
-                **({"hidden": HIDDEN_NOTE} if (table, name) in HIDDEN_COLUMNS else {}),
-            }
-            for _, name, col_type, _, _, pk in conn.execute(
-                "SELECT * FROM pragma_table_info(?)", (table,)
-            )
-        ]
-        foreign_keys = [
-            {"column": row[3], "references": f"{row[2]}.{row[4]}"}
-            for row in conn.execute("SELECT * FROM pragma_foreign_key_list(?)", (table,))
-        ]
+        columns = _columns(conn, table)
         samples = conn.execute(
             f'SELECT {", ".join(_visible(table, columns))} FROM "{table}" LIMIT 3'
         )
         return {
             "table": table,
             "columns": columns,
-            "foreign_keys": foreign_keys,
+            "foreign_keys": _foreign_keys(conn, table),
             "sample_rows": [[_clip(v) for v in row] for row in samples],
         }
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": name,
+            "type": col_type,
+            "primary_key": bool(pk),
+            **({"hidden": HIDDEN_NOTE} if (table, name) in HIDDEN_COLUMNS else {}),
+        }
+        for _, name, col_type, _, _, pk in conn.execute(
+            "SELECT * FROM pragma_table_info(?)", (table,)
+        )
+    ]
+
+
+def _foreign_keys(conn: sqlite3.Connection, table: str) -> list[dict[str, str]]:
+    return [
+        {"column": row[3], "references": f"{row[2]}.{row[4]}"}
+        for row in conn.execute("SELECT * FROM pragma_foreign_key_list(?)", (table,))
+    ]
 
 
 def _visible(table: str, columns: list[dict[str, Any]]) -> list[str]:

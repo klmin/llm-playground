@@ -148,6 +148,25 @@ def test_스키마는_막힌_열을_표시하고_예시에서_가린다(shop):
     assert orders["foreign_keys"] == [{"column": "customer_id", "references": "customers.id"}]
 
 
+def test_표_목록은_모든_표의_열과_외래_키를_한_번에_준다(shop):
+    info = {t["table"]: t for t in query.overview(shop)}
+    assert set(info) == {"customers", "products", "orders", "order_items"}
+    assert info["orders"]["rows"] == db.ORDERS
+    assert info["orders"]["columns"] == [
+        "id INTEGER PK",
+        "customer_id INTEGER",
+        "ordered_at TEXT",
+        "status TEXT",
+    ]
+    assert sorted(info["order_items"]["foreign_keys"]) == [
+        "order_id -> orders.id",
+        "product_id -> products.id",
+    ]
+    hidden = [c for c in info["customers"]["columns"] if "hidden" in c]
+    assert hidden == [f"{c} TEXT hidden: {query.HIDDEN_NOTE}" for c in ("email", "phone")]
+    assert "@" not in json.dumps(info, ensure_ascii=False)  # 값은 넣지 않는다
+
+
 def test_없는_표는_None(shop):
     assert query.describe(shop, "sqlite_master") is None
     assert query.describe(shop, 'orders"; DROP TABLE orders; --') is None
@@ -188,7 +207,9 @@ def test_MCP로_조회하고_거부_이유를_돌려준다(tmp_path):
         ("run_sql", {"sql": "DELETE FROM orders"}),
         ("describe_table", {"table": "없음"}),
     )
-    assert {t["table"] for t in json.loads(text(tables))} == {
+    listed_tables = json.loads(text(tables))
+    assert all(t["columns"] for t in listed_tables)
+    assert {t["table"] for t in listed_tables} == {
         "customers",
         "products",
         "orders",
