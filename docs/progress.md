@@ -19,6 +19,7 @@
 | [#12](https://github.com/klmin/llm-playground/pull/12) | Kafka 비동기 작업(`jobs-api`, `jobs-worker`), SQLite 체크포인터 |
 | [#13](https://github.com/klmin/llm-playground/pull/13) | OpenTelemetry: HTTP → Kafka → 작업자 → 모델·도구를 한 트레이스로 (Jaeger) |
 | [#14](https://github.com/klmin/llm-playground/pull/14) | DLQ: 처리에 계속 실패하는 메시지를 옮기고 `jobs-dlq`로 다시 넣기 |
+| [#22](https://github.com/klmin/llm-playground/pull/22) | 판매 DB MCP 서버(`shop-mcp`): text-to-SQL, 읽기 전용 가드레일 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
@@ -133,7 +134,8 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
    - 실제 모델(Gemini) 확인 (2026-12-09): `ask`·`ask_json`·`run_agent`, `wf-graph`의 문서 답(출처 포함)과 티켓 쓰기 승인(y면 바뀌고 N이면 그대로)까지 됐다. 색인이 비어 있으면 모델이 검색어를 바꿔 가며 상한까지 찾다 끝나니, 처음엔 `rag-ingest`부터 돌린다
    - ~~5-3. 멀티턴~~ (README 「에이전트 API」). 같은 스레드에 질문을 이어 넣으면 기록이 이어지고 모델 호출 상한은 질문마다 새로 센다. 모델에는 최근 질문 5개만 질문 경계에서 잘라 보낸다. `wf-graph --chat`, `POST /runs/{id}/messages`. 승인 대기·오류로 멈춘 실행에는 이어 묻지 못하게 했다. 실제 Gemini로 "그걸 반으로 나눠서도 쓸 수 있어?"처럼 앞 대화를 가리키는 질문이 CLI·API 모두에서 이어지는 것을 확인했다. `jobs-api`(Kafka)는 아직 질문 하나에 작업 하나다
    - ~~5-4. 오래된 대화 요약~~ (README 「에이전트 API」). 최근 질문 창 밖으로 밀려난 질문의 질문·최종 답을 `compact` 노드가 이전 요약에 접고, 시스템 프롬프트에 자료로 붙인다. 도구 호출·결과는 요약 재료에서 뺀다. 요약에 실패하면 요약 없이 답하고 다음 질문에 다시 접는다
-   - 남은 것: DB처럼 다른 실제 시스템 MCP 서버 연결
+   - ~~5-5. 판매 DB MCP 서버(text-to-SQL)~~ (`shop-mcp`, README 「판매 DB MCP」). 모델이 `list_tables`·`describe_table`로 구조를 보고 `run_sql`로 SELECT를 직접 쓴다. 도구가 모두 읽기 전용이라 승인 없이 돌므로, 쓰기는 SQL 문자열 검사 대신 SQLite가 하려는 동작으로 막는다(읽기 전용 연결 + authorizer). 개인정보 열(`email`·`phone`)은 `WHERE` 조건으로 읽는 것까지 막고, 시간 2초·50행·값 1MB 상한을 둔다. 테스트에서 `DROP TABLE`은 `DROP`보다 스키마 표(`sqlite_master`) 쓰기가 먼저 걸리는 것을 봤다
+   - 로컬 모델로 확인 (2026-12-11, 질문 3개, 정답은 미리 SQL로 계산): `gemma4:12b`(생각 끔)는 9월 판매 상위 3개, 도시별 매출, 이메일 요청 거절까지 셋 다 맞았다(질문당 45~106초). 표 구조를 보고 JOIN 3개와 `strftime` 조건을 맞게 썼다. `qwen3.5:4b`는 생각을 끄면 첫 질문에서 상한(모델 호출 6회)까지 도구만 불렀고, 둘째 질문은 SQL을 실행하지 않고 글로 써 놓고 끝냈다. 생각을 켜면 둘째는 맞았고, 첫째는 `oi.ordered_at`(없는 열) 오류를 보고 `o.ordered_at`으로 고쳐 다시 부르는 데까지 갔지만 상품 이름을 따로 찾느라 상한에 걸렸다. 스키마를 표마다 따로 읽어 호출을 많이 쓰니, 작은 모델이면 `--max-turns`를 늘리거나 `list_tables`가 열까지 알려 주게 바꾸는 것을 다음에 본다
 6. **에이전트 백엔드:** SSE 스트리밍, Kafka 비동기 작업, 모델 폴백, OpenTelemetry. commerce-saga에서 쓴 경험을 살리는 차별화 포인트다
    - ~~6-1. SSE 에이전트 API~~ (`agent-api`, README 「에이전트 API」). 승인이 필요하면 스트림을 끝내고 `POST /runs/{id}/approval`로 이어 간다. 테스트에서 `"yes"`가 `true`로 받아들여지는 것을 잡아 `StrictBool`로 막았다. 실제 모델로는 못 돌려 봤다(키 없음)
    - ~~6-2. Kafka 비동기 작업 + SQLite 체크포인터~~ (`jobs-api`, `jobs-worker`, README 「Kafka 비동기 작업」). 최소 한 번 전달을 조건부 상태 전이로 걸러 중복 실행을 막는다. Docker Kafka(`docker compose up -d kafka`)에 가짜 모델을 붙여 승인 → 작업자 재시작 → 이어 가기를 확인했다. 작업자가 승인 이벤트를 받자마자 스트림을 빠져나오면 체크포인트가 저장되지 않는 것을 테스트에서 잡았다. 실제 모델로는 못 돌려 봤다(키 없음)
