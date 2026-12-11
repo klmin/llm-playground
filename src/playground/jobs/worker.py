@@ -7,6 +7,11 @@
 쓰기 도구 승인이 필요하면 작업을 waiting_approval로 두고 그 메시지는 끝낸다. 사람이 API로
 답하면 resume 메시지가 오고, 체크포인터(SQLite)에 남은 상태에서 이어 간다. 그래서 작업자가
 그사이 다시 떠도 승인을 기다리던 작업이 사라지지 않는다.
+
+그래프 스레드는 작업의 thread_id다. 이어 묻는 작업(같은 thread_id의 새 작업)은 앞 작업이 끝낸
+체크포인트에 질문을 덧붙인다. 체크포인트 메타데이터에 그 체크포인트를 쓴 작업 id를 남겨,
+다시 온 start 메시지가 "이 작업이 이미 시작한 체크포인트"(이어 감)인지 "앞 작업이 끝낸
+체크포인트"(질문을 덧붙임)인지 가린다.
 """
 
 from __future__ import annotations
@@ -49,16 +54,19 @@ async def handle(message: dict[str, Any], *, graph: Any, db_path: str) -> None:
         inputs = _inputs(conn, job_id, message)
         if inputs is _SKIP:
             return
+        job = store.get(conn, job_id)
+        assert job is not None
+        config = _config(job)
         if inputs is _CONTINUE:
-            inputs = await _continue(conn, job_id, graph)
-        elif isinstance(inputs, Command) and not await _awaits(graph, job_id, message):
+            inputs = await _continue(job, graph, config)
+        elif isinstance(inputs, Command) and not await _awaits(graph, config, message):
             # 체크포인트가 이미 이 승인을 지나 다른 승인을 기다리는 경우(예: 다음 승인을 저장하기
             # 전에 실패해 DLQ에서 다시 넣은 resume). 이 결정을 다른 쓰기 도구에 쓰면 안 된다
             log.warning("작업 %s: 기다리는 승인이 아니라 결정을 쓰지 않고 이어 감", job_id)
-            inputs = await _continue(conn, job_id, graph)
-        # 승인으로 나뉜 실행들을 Langfuse에서 한 세션으로 묶는다
-        with tracing.trace("jobs-worker", session_id=job_id):
-            await _run(conn, job_id, graph, inputs)
+            inputs = await _continue(job, graph, config)
+        # 승인으로 나뉜 실행과 이어 물은 작업들을 Langfuse에서 한 세션(대화)으로 묶는다
+        with tracing.trace("jobs-worker", session_id=job["thread_id"]):
+            await _run(conn, job_id, graph, inputs, config)
         job = store.get(conn, job_id)
         current.set_attribute("job.status", job["status"] if job else "missing")
         if job and job["status"] == "failed":
@@ -105,28 +113,33 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
     return _SKIP
 
 
-async def _awaits(graph: Any, job_id: str, message: dict[str, Any]) -> bool:
+def _config(job: dict[str, Any]) -> dict[str, Any]:
+    """그래프 설정. metadata는 이 실행이 쓰는 체크포인트마다 남는다(누가 썼는지 가릴 때 쓴다)"""
+    return {"configurable": {"thread_id": job["thread_id"]}, "metadata": {"job_id": job["id"]}}
+
+
+async def _awaits(graph: Any, config: dict[str, Any], message: dict[str, Any]) -> bool:
     """체크포인트가 지금 이 resume의 승인을 기다리는가"""
-    snapshot = await graph.aget_state({"configurable": {"thread_id": job_id}})
+    snapshot = await graph.aget_state(config)
     return any(pause.id == message.get("approval_id") for pause in snapshot.interrupts)
 
 
-async def _continue(conn: Any, job_id: str, graph: Any) -> Any:
-    """running인 작업을 이어 갈 입력. 체크포인트가 있으면 None(거기서 이어 감).
+async def _continue(job: dict[str, Any], graph: Any, config: dict[str, Any]) -> Any:
+    """running인 작업을 이어 갈 입력. 이 작업이 쓴 체크포인트가 있으면 None(거기서 이어 감).
 
-    running으로 바꾼 직후, 그래프가 첫 체크포인트를 쓰기 전에 죽었다면 이어 갈 곳이 없다.
-    그때는 저장된 질문으로 처음부터 다시 돈다(아직 아무 도구도 실행되지 않았다)
+    없으면 저장된 질문으로 시작한다. 새 대화면 처음부터, 이어 묻는 작업이면 앞 작업이 끝낸
+    대화에 질문을 덧붙인다. running으로 바꾼 직후, 그래프가 첫 체크포인트를 쓰기 전에 죽은
+    경우도 여기로 온다(아직 아무 도구도 실행되지 않았다)
     """
-    snapshot = await graph.aget_state({"configurable": {"thread_id": job_id}})
-    if snapshot.values:
+    snapshot = await graph.aget_state(config)
+    # 메타데이터가 없는 체크포인트는 이 기능 전에 쓴 것이다. 그때는 대화 = 작업 하나였다
+    writer = (snapshot.metadata or {}).get("job_id", job["thread_id"])
+    if snapshot.values and writer == job["id"]:
         return None
-    job = store.get(conn, job_id)
-    assert job is not None
     return graph_agent.initial_state(job["question"])
 
 
-async def _run(conn: Any, job_id: str, graph: Any, inputs: Any) -> None:
-    config = {"configurable": {"thread_id": job_id}}
+async def _run(conn: Any, job_id: str, graph: Any, inputs: Any, config: dict[str, Any]) -> None:
     outcome: dict[str, Any] | None = None
     try:
         # 끝 이벤트(approval, answer)를 받아도 스트림을 끝까지 읽는다. 중간에 빠져나오면
