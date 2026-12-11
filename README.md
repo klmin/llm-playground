@@ -52,7 +52,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
    uv sync --group dev --extra local-embed
    ```
 
-   `.env`에 `EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`를 넣는다. 기본 모델은 영어 위주라 한국어 검색 품질이 떨어진다.
+   `.env`에 `EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`(약 470MB, CI와 같음)를 넣는다. 기본 모델은 영어 위주라 한국어 검색 품질이 떨어진다. 검색 품질이 더 중요하면 `EMBEDDING_MODEL=BAAI/bge-m3`(약 2.3GB)를 쓴다. 문서 30개에서 k=2 hit가 53%에서 68%로, 리랭킹과 함께면 79%에서 88%로 오른다(`docs/progress.md` 「구어체 질문: 큰 임베딩과 query rewrite」).
 
 ## 실행
 
