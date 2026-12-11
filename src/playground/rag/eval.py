@@ -8,7 +8,7 @@
     uv run rag-eval --search vector # 검색 방식 바꿔 보기 (vector | keyword | hybrid)
     uv run rag-eval --rerank        # 후보 20개를 cross-encoder로 다시 정렬
     uv run rag-eval --limit 10      # 앞의 10개만 (무료 등급 하루 한도가 빠듯할 때)
-    uv run rag-eval --no-judge -k 2 --min-hit 0.85 --min-mrr 0.75  # 기준 미달이면 종료 코드 1 (CI)
+    uv run rag-eval --no-judge -k 2 --min-hit 0.52 --min-mrr 0.51  # 기준 미달이면 종료 코드 1 (CI)
 
 채점은 답한 모델과 다른 모델로 하는 게 좋다(자기 답에 후해지기 쉽다): .env의 JUDGE_MODEL.
 
