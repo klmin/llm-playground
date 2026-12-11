@@ -394,6 +394,7 @@ def main() -> None:
     # 점수를 모델끼리 비교하는 실험이라, 한도에 걸려 다른 모델로 넘어간 답·채점이 섞이면 안 된다.
     # 폴백을 끄고, 한도에 걸리면 지금처럼 거기서 멈춘다
     llm.FALLBACK_MODELS = []
+    llm.FALLBACK_PROVIDER = ""  # 로컬 모델로도 넘기지 않는다
     judge_model = args.judge_model or llm.MODEL
     chunking = chunk_settings()
     rerank = f" + 리랭킹({rerank_model()})" if args.rerank else ""

@@ -207,7 +207,7 @@ def build(
                 prompt += SUMMARY_HEADER + summary
             turn = await asyncio.to_thread(chat, window(state), system=prompt, tools=specs, **extra)
             current.set_attribute("agent.tool_calls", len(turn.tool_calls))
-            if turn.model:  # 막혀서 다른 모델(llm.FALLBACK_MODELS)이 답했으면 그 모델
+            if turn.model:  # 막혀서 다른 모델(FALLBACK_MODELS, 로컬)이 답했으면 그 모델
                 current.set_attribute("gen_ai.response.model", turn.model)
         changes: dict[str, Any] = {
             "messages": [turn.message],

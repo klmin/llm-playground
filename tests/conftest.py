@@ -2,7 +2,7 @@ import pytest
 from langfuse import Langfuse
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from playground import tracing
+from playground import llm, tracing
 
 # 실제 Langfuse 클라이언트를 쓰되 보내기(exporter)를 메모리로 바꿔 네트워크 없이 확인한다.
 # 같은 public_key의 클라이언트는 SDK 안에서 하나로 공유되므로 한 번만 만든다
@@ -21,6 +21,12 @@ def tracing_off():
     tracing.use_client(None)
     yield
     tracing.use_client(None)
+
+
+@pytest.fixture(autouse=True)
+def no_local_fallback(monkeypatch):
+    """.env에 FALLBACK_PROVIDER=local이 있어도 테스트가 로컬 서버로 넘기지 않게 끈다."""
+    monkeypatch.setattr(llm, "FALLBACK_PROVIDER", "")
 
 
 @pytest.fixture
