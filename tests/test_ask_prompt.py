@@ -19,7 +19,7 @@ def test_출처의_따옴표는_이스케이프한다():
 def test_색인이_있는데_검색_결과가_없으면_못_찾았다고_답한다(monkeypatch):
     from playground.rag import ask as ask_mod
 
-    monkeypatch.setattr(ask_mod, "search", lambda q, k, mode, rerank=False: [])
+    monkeypatch.setattr(ask_mod, "search", lambda q, k, mode, rerank=False, follow_refs=False: [])
     monkeypatch.setattr(ask_mod, "indexed_count", lambda: 3)
     text, hits = ask_mod.answer("보안 교육", mode="keyword")
     assert text == ask_mod.NOT_FOUND and hits == []

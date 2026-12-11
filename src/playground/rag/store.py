@@ -12,6 +12,7 @@ from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
 from playground import tracing
+from playground.rag import references
 from playground.rag import rerank as reranking
 from playground.rag.chunking import Chunk
 from playground.rag.keyword import BM25, rrf
@@ -113,17 +114,25 @@ def chunk_settings() -> list[dict]:
 
 
 def search(
-    query: str, k: int = 4, mode: str = DEFAULT_MODE, rerank: bool = False
+    query: str,
+    k: int = 4,
+    mode: str = DEFAULT_MODE,
+    rerank: bool = False,
+    follow_refs: bool = True,
 ) -> list[Hit]:
     """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES).
 
     rerank=True면 mode로 후보를 CANDIDATES개 가져와 cross-encoder로 다시 순위를 매긴다.
+    follow_refs(기본 켬)면 결과 청크가 "○○ 문서를 따른다"처럼 가리키는 문서에서도 한 청크씩 찾아
+    그 청크 바로 뒤에 넣는다(rag/references.py). 결과는 여전히 k개다.
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
-    settings = {"k": k, "mode": mode, "rerank": rerank}
+    settings = {"k": k, "mode": mode, "rerank": rerank, "follow_refs": follow_refs}
     with tracing.observe("search", as_type="retriever", input=query, metadata=settings) as obs:
         hits = _search_or_rerank(query, k, mode, rerank)
+        if follow_refs and hits:
+            hits = _follow_references(collection(), query, hits, k)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
 
@@ -144,6 +153,32 @@ def _search_or_rerank(query: str, k: int, mode: str, rerank: bool) -> list[Hit]:
         hits = reranking.rerank(query, candidates, k)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
+
+
+def _follow_references(col, query: str, hits: list[Hit], k: int) -> list[Hit]:
+    # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다
+    first = col.get(where={"index": 0}, include=["documents", "metadatas"])
+    places: dict[str, dict] = {}
+    for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
+        title = references.doc_title(doc)
+        if title:
+            places[title] = meta
+    titles = {t: _display_path(m) for t, m in places.items()}
+
+    def find(title: str) -> Hit | None:
+        meta = places[title]
+        where = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
+        result = col.query(query_texts=[query], n_results=1, where=where)
+        if not result["ids"][0]:
+            return None
+        return _hit(
+            result["ids"][0][0],
+            result["documents"][0][0],
+            result["metadatas"][0][0],
+            distance=result["distances"][0][0],
+        )
+
+    return references.follow(hits, k, titles, find)
 
 
 def _trace_view(h: Hit) -> dict:

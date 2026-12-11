@@ -138,7 +138,7 @@ def test_gemini_토큰_수는_캐시를_두_번_세지_않는다():
 
 def test_평가는_질문마다_트레이스를_만들고_검색_점수를_단다(spans, monkeypatch):
     hit = NS(text="연차는 15일", source="a.md", index=0)
-    monkeypatch.setattr(ev, "search", lambda q, k, mode, rerank=False: [hit])
+    monkeypatch.setattr(ev, "search", lambda q, k, mode, rerank=False, follow_refs=False: [hit])
     items = [
         ev.Item("q1", "single", "연차?", "15일", ["연차는 15일"]),
         ev.Item("q2", "single", "병가?", "10일", ["병가"]),

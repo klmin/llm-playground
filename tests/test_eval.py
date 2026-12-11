@@ -143,7 +143,7 @@ def test_한도에_걸리면_그때까지만_평가하고_묶어서_채점한다
     items = [Item(str(n), "single", f"q{n}", "a", ["근거"]) for n in range(3)]
     calls = {"answer": 0, "judge": 0}
 
-    def fake_answer(question, k, mode, rerank=False):
+    def fake_answer(question, k, mode, rerank=False, follow_refs=False):
         calls["answer"] += 1
         if calls["answer"] == 3:
             raise llm.RateLimitError("하루 한도")

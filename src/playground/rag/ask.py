@@ -31,9 +31,13 @@ def build_prompt(question: str, hits: list[Hit]) -> str:
 
 
 def answer(
-    question: str, k: int = 4, mode: str = DEFAULT_MODE, rerank: bool = False
+    question: str,
+    k: int = 4,
+    mode: str = DEFAULT_MODE,
+    rerank: bool = False,
+    follow_refs: bool = True,
 ) -> tuple[str, list[Hit]]:
-    hits = search(question, k, mode, rerank=rerank)
+    hits = search(question, k, mode, rerank=rerank, follow_refs=follow_refs)
     if not hits:
         # 키워드 검색은 색인이 있어도 겹치는 단어가 없으면 결과가 비므로 빈 색인과 구분한다
         if indexed_count() == 0:
@@ -62,10 +66,18 @@ def main() -> None:
     parser.add_argument("-k", type=int, default=4, help="가져올 발췌 개수")
     parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
     parser.add_argument("--rerank", action="store_true", help="후보를 cross-encoder로 다시 정렬")
+    parser.add_argument(
+        "--no-follow-refs",
+        dest="follow_refs",
+        action="store_false",
+        help="결과가 가리키는 문서(○○ 문서를 따른다)를 따라가지 않기",
+    )
     args = parser.parse_args()
 
     with tracing.trace("rag-ask", input=args.question) as trace:
-        text, hits = answer(args.question, args.k, args.search, rerank=args.rerank)
+        text, hits = answer(
+            args.question, args.k, args.search, rerank=args.rerank, follow_refs=args.follow_refs
+        )
         trace.update(output=text)
     print(text)
     if hits:
