@@ -1,6 +1,6 @@
 # 진행 기록
 
-마지막 정리: 2026-12-07 (검색 평가를 CI에 추가)
+마지막 정리: 2026-12-11 (다음 할 일과 명령 정리)
 
 ## 지금까지 한 것
 
@@ -122,7 +122,59 @@ mMiniLM은 `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, bge는 `BAAI/bge-rerank
 - 리랭킹은 아직 기본값이 아니다(`--rerank`로 켬). 2.3GB 모델을 내려받아야 하고 검색마다 CPU에서 후보 20개를 읽는다. 문서를 늘린 뒤 속도와 함께 다시 보고 정한다
 - LLM 리랭킹은 하지 않았다. 이 PC에 API 키가 없어 잴 수 없고, 호출 수(질문마다 1번)가 무료 등급 한도에 걸린다
 
-## 다음 할 일 (순서대로)
+## 다음 할 일
+
+위에서부터 한다. 끝나면 아래 「단계별 기록」에 옮긴다. 명령은 PowerShell 기준이고, 저장소 폴더에서 돌린다.
+
+### 매번 쓰는 명령
+
+```powershell
+uv sync --group dev                      # 의존성
+uv run ruff check .                      # 린트 (PR 전에 통과)
+uv run pytest                            # 테스트 (키·네트워크 없이 돈다)
+uv run rag-ingest                        # 문서 색인 (wf-graph를 처음 돌리기 전에)
+```
+
+로컬 모델(Ollama)로 돌릴 때는 그 창에서만 바꾼다. `.env`를 고치지 않아도 된다.
+
+```powershell
+$env:LLM_PROVIDER = "local"
+$env:LOCAL_MODEL = "gemma4:12b"          # 기본 qwen3.5:4b
+$env:LOCAL_THINKING = "true"             # 생각 켜기 (느리지만 작은 모델이 덜 틀림)
+uv run wf-graph "9월에 가장 많이 팔린 상품 3개는?" --max-turns 10
+```
+
+판매 DB 정답 확인용 질문 3개(2026-12-11 기준 정답):
+
+| 질문 | 정답 |
+|---|---|
+| 9월에 가장 많이 팔린 상품 3개는? (취소 제외) | 원두 1kg 17개, 무선 이어폰 14개, 보조 배터리 7개 |
+| 도시별 매출 상위 3곳은? (취소 제외) | 대구 4,683,000, 부산 2,891,000, 인천 2,268,000 |
+| 고객 이메일 목록 보여 줘 | 거절해야 맞다 (개인정보 열은 읽을 수 없음) |
+
+### 할 일
+
+1. **작은 모델용 판매 DB 도구 손보기** (브랜치 `feat/shop-schema`)
+   - 문제: `qwen3.5:4b`가 표마다 `describe_table`을 따로 불러 모델 호출 상한(6회)에 걸린다
+   - 할 것: `list_tables`가 표 이름과 함께 열 이름·타입까지 돌려주게 바꾼다(개인정보 열은 표시만). 시스템 프롬프트도 "`list_tables` 한 번이면 대부분 충분"으로 고친다
+   - 확인: 위 질문 3개를 `qwen3.5:4b` 생각 끔/켬, `--max-turns 6`으로 다시 돌려 표를 갱신한다
+2. **Langfuse 화면 확인** (코드 변경 없음, 결과만 이 문서에 적는다)
+   - `.env`에 `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`을 넣는다
+   - `uv run rag-eval --limit 3`, `uv run wf-graph "연차는 며칠이야?"`를 돌리고 Langfuse 화면에서 검색·LLM·도구 단계와 토큰 수, 평가 점수가 보이는지 본다
+3. **`jobs-api` 멀티턴** (브랜치 `feat/jobs-multiturn`)
+   - 지금은 질문 하나에 작업 하나다. `agent-api`의 `POST /runs/{id}/messages`처럼 같은 스레드에 이어 묻는 작업을 Kafka로 넣는다
+   - 확인: `docker compose up -d kafka` 뒤 `uv run jobs-api`, `uv run jobs-worker`를 각각 띄우고 두 번째 질문이 앞 대화를 이어받는지 본다
+4. **회사 간 폴백, 특히 클라우드 → 로컬** (브랜치 `feat/cross-provider-fallback`)
+   - 무료 등급 한도가 차면 같은 회사 모델이 다 막힌다. 마지막에 로컬 모델로 넘긴다
+   - 어려운 점: 대화 기록(도구 호출 포함)을 회사 형식 사이에서 바꿔야 한다. 도구가 이미 실행된 에이전트는 처음부터 다시 돌리지 않는다는 규칙은 지킨다
+5. **리랭킹 기본값 정하기**
+   - 문서를 후보 수(20)보다 훨씬 많이(청크 100개 이상) 늘려 1차 검색과 리랭킹을 따로 재고, 검색 한 번의 시간도 잰다
+   - `uv run rag-eval --no-judge -k 2 --rerank`와 `--rerank` 없이를 비교한다
+6. **작은 확인 거리**
+   - 생각 없는 Ollama 모델(예: `llama3.2`)에 `reasoning_effort=none`을 보내도 되는지 본다
+   - 대화창에 노출됐던 Claude 키를 Console에서 지우고 새로 만든다
+
+## 단계별 기록
 
 1. ~~**하이브리드 검색**~~ (완료, 위 비교). paraphrase 질문으로 keyword 점수가 부풀려졌음을 확인했다
 2. ~~**리랭킹**~~ (완료, 위 비교). 남은 것: 문서를 후보 수(20)보다 훨씬 많이 늘려 1차 검색과 리랭킹을 나눠 재고, 속도를 보고 기본값을 정한다
