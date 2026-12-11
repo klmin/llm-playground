@@ -127,8 +127,8 @@ uv run wf-graph "..." --no-shop   # 판매 DB 도구 없이
 
 | 도구 | 하는 일 |
 |---|---|
-| `list_tables` | 표 이름과 행 수 |
-| `describe_table` | 열(이름, 타입, 기본 키), 외래 키, 예시 3행. 개인정보 열은 `hidden`으로 알리고 예시에서 가린다 |
+| `list_tables` | 모든 표의 이름, 행 수, 열(`"id INTEGER PK"`처럼 이름·타입 한 줄), 외래 키(`"customer_id -> customers.id"`). 개인정보 열은 `hidden`으로 알린다. 작은 모델이 표마다 `describe_table`을 불러 호출 상한에 걸리지 않게 한 번에 준다 |
+| `describe_table` | 표 하나의 열(이름, 타입, 기본 키), 외래 키, 예시 3행. 개인정보 열은 예시에서 가린다 |
 | `run_sql` | SQLite `SELECT` 한 문장(`WITH` 포함). 오류는 이유와 함께 돌려줘 모델이 고쳐 다시 부르게 한다 |
 
 세 도구 모두 `readOnlyHint`라 사람 승인 없이 실행된다. 그래도 되는 이유는 서버가 쓰기를 막기 때문이다(`shop/query.py`). SQL 문자열을 검사하는 방식(`SELECT`로 시작하는지)은 주석·CTE로 쉽게 빠져나가서, SQLite가 실제로 하려는 동작을 기준으로 겹겹이 막는다.

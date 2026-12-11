@@ -39,14 +39,17 @@ def create_server(db_path: str | Path | None = None) -> MCPServer:
 
     @server.tool(annotations=READ_ONLY)
     def list_tables() -> str:
-        """판매 DB의 표 이름과 행 수. SQL을 쓰기 전에 먼저 본다."""
-        return _dump(query.tables(path))
+        """판매 DB의 모든 표: 이름, 행 수, 열(이름 타입), 외래 키. SQL을 쓰기 전에 한 번 본다.
+
+        대부분은 이것만 보고 바로 run_sql을 쓰면 된다. hidden 표시된 열은 읽을 수 없다.
+        """
+        return _dump(query.overview(path))
 
     @server.tool(annotations=READ_ONLY)
     def describe_table(
         table: Annotated[str, Field(max_length=64, description="표 이름 (list_tables 결과)")],
     ) -> str:
-        """표의 열(이름, 타입), 외래 키, 예시 3행. hidden 표시된 열은 읽을 수 없다."""
+        """표 하나의 열, 외래 키, 예시 3행. 값의 생김새(날짜 형식, 상태 값 등)를 볼 때만 쓴다."""
         info = query.describe(path, table)
         if info is None:
             raise ToolError(f"{table} 표가 없습니다. list_tables로 표 이름을 확인하세요")
