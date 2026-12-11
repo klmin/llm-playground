@@ -189,6 +189,8 @@ uv run jobs-api                       # 터미널 2, http://127.0.0.1:8001
 curl.exe -X POST localhost:8001/jobs -H "Content-Type: application/json" -d '{\"question\": \"VPN 티켓을 in_progress로 바꿔줘\"}'
 curl.exe localhost:8001/jobs/<job_id>                       # status, approval, answer
 curl.exe -X POST localhost:8001/jobs/<job_id>/approval -H "Content-Type: application/json" -d '{\"approval_id\": \"<approval.id>\", \"decisions\": [true]}'
+curl.exe -X POST localhost:8001/jobs/<job_id>/messages -H "Content-Type: application/json" -d '{\"question\": \"방금 바꾼 티켓 제목이 뭐였지?\"}'   # 이어 묻기 → 새 job_id
+curl.exe localhost:8001/threads/<thread_id>                 # 대화의 작업들 (넣은 순서)
 ```
 
 | 상태 | 뜻 |
@@ -202,6 +204,11 @@ curl.exe -X POST localhost:8001/jobs/<job_id>/approval -H "Content-Type: applica
 - **순서:** 메시지 key가 `job_id`라 한 작업의 메시지는 같은 파티션에 들어가 순서대로 처리된다
 - **승인 중복:** API가 `waiting_approval` → `resuming`을 먼저 바꾸므로 같은 승인을 두 번 보내면 두 번째는 409. 메시지를 보내지 못하면 상태를 되돌리고 503
 - **작업자 재시작:** 체크포인터가 SQLite라 작업자가 다시 떠도 승인을 기다리던 작업을 이어 간다. 처리 도중 죽었다면 체크포인트에서 이어 가고(첫 체크포인트 전이면 질문으로 처음부터, 이미 끝났으면 저장된 답·승인 요청으로 상태를 확정), 도구 노드 도중이었다면 그 도구가 다시 돈다(쓰기 도구는 한 번 더 실행될 수 있다)
+- **이어 묻기(멀티턴):** 작업 하나는 질문 하나다. `POST /jobs/{id}/messages`는 같은 `thread_id`를 가진 새 작업을 만들고(첫 작업의 `thread_id`는 자기 id), 작업자는 `thread_id`를 그래프 스레드로 써서 앞 작업이 끝낸 대화에 질문을 덧붙인다. 각 작업의 답·도구 호출은 작업마다 따로 남는다
+  - 대화의 마지막 작업이 `done`일 때만 받는다. 진행 중이거나 승인을 기다리면 409(답하지 않은 도구 호출이 남은 채 질문이 붙지 않게), 실패했으면 그래프가 어디서 멈췄는지 모르므로 409를 주고 새 작업으로 시작하게 한다. 확인과 추가 사이에 다른 요청이 끼지 않게 SQLite 쓰기 잠금(`BEGIN IMMEDIATE`)을 먼저 잡는다
+  - 큐에 넣지 못하면 그 작업을 `failed`로 남기지 않고 지운다. 남기면 실패한 작업이 대화의 마지막이 되어 대화를 더 이어 갈 수 없다
+  - 다시 온 start가 "이 작업이 이미 시작한 체크포인트"인지 "앞 작업이 끝낸 체크포인트"인지는 체크포인트 메타데이터의 `job_id`(그래프 설정 `metadata`로 넘긴다)로 가린다. 앞 것이면 이어 가고, 뒤 것이면 질문을 덧붙인다. 그래야 재전달된 메시지가 질문을 두 번 붙이지 않는다
+  - 기존 `.jobs.db`는 처음 열 때 `thread_id` 칸을 덧붙인다(그때 작업은 모두 자기 대화의 첫 작업)
 - 상태를 바꾸기 전에 그래프 스트림을 끝까지 읽는다. 멈춤 이벤트를 받자마자 빠져나오면 체크포인트가 다 저장되기 전에 끊겨 승인 뒤 이어 가지 못한다(테스트에서 잡았다)
 
 #### DLQ (처리에 계속 실패하는 메시지)

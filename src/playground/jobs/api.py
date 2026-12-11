@@ -3,9 +3,15 @@
 agent-api(SSE)는 요청이 끝날 때까지 연결을 붙잡는다. 오래 걸리거나 클라이언트가 기다릴 수
 없는 일은 여기로 넣고, 작업 id로 상태를 다시 묻는다(폴링).
 
-    POST /jobs                    {"question"}                     → 202 {"job_id", "status"}
-    GET  /jobs/{id}                                                → 작업 상태
-    POST /jobs/{id}/approval      {"approval_id", "decisions"}     → 202
+    POST /jobs                {"question"}                  → 202 {"job_id", "thread_id", "status"}
+    GET  /jobs/{id}                                         → 작업 상태
+    POST /jobs/{id}/approval  {"approval_id", "decisions"}  → 202
+    POST /jobs/{id}/messages  {"question"}                  → 202 {"job_id", "thread_id", "status"}
+                              끝난 작업에 이어 묻는 새 작업. 앞의 대화를 기억한다
+    GET  /threads/{thread_id}                               → 대화의 작업들 (넣은 순서)
+
+작업 하나는 질문 하나다. 이어 묻는 질문은 같은 thread_id를 가진 새 작업이 되고, 작업자는
+thread_id를 그래프 스레드로 써서 앞의 대화(체크포인트)에 질문을 덧붙인다.
 
     uv run jobs-api               # http://127.0.0.1:8001
 """
@@ -76,7 +82,32 @@ def create_app(db_path: str | None = None, make_publisher: MakePublisher | None 
                     error="작업을 큐에 넣지 못했습니다",
                 )
             raise HTTPException(503, "작업을 큐에 넣지 못했습니다")
-        return {"job_id": job["id"], "status": "queued"}
+        return {"job_id": job["id"], "thread_id": job["thread_id"], "status": "queued"}
+
+    @app.post("/jobs/{job_id}/messages", status_code=202)
+    async def follow_up(job_id: str, req: JobRequest) -> dict[str, str]:
+        with closing(store.connect(path)) as conn:
+            try:
+                job = store.follow_up(conn, job_id, req.question)
+            except store.NotReady as e:
+                raise HTTPException(409, _not_ready(e.latest)) from None
+        if job is None:
+            raise HTTPException(404, "없는 작업입니다")
+        if not await publish({"type": "start", "job_id": job["id"]}):
+            # failed로 남기면 이 작업이 대화의 마지막이 되어 대화를 이어 갈 수 없다. 지워서
+            # 같은 질문을 다시 보낼 수 있게 한다
+            with closing(store.connect(path)) as conn:
+                store.discard(conn, job["id"])
+            raise HTTPException(503, "작업을 큐에 넣지 못했습니다")
+        return {"job_id": job["id"], "thread_id": job["thread_id"], "status": "queued"}
+
+    @app.get("/threads/{thread_id}")
+    async def thread(thread_id: str) -> list[dict[str, Any]]:
+        with closing(store.connect(path)) as conn:
+            jobs = store.thread(conn, thread_id)
+        if not jobs:
+            raise HTTPException(404, "없는 대화입니다")
+        return jobs
 
     @app.get("/jobs/{job_id}")
     async def status(job_id: str) -> dict[str, Any]:
@@ -116,6 +147,15 @@ def create_app(db_path: str | None = None, make_publisher: MakePublisher | None 
         return {"job_id": job_id, "status": "resuming"}
 
     return app
+
+
+def _not_ready(latest: dict[str, Any]) -> str:
+    status, latest_id = latest["status"], latest["id"]
+    if status == "waiting_approval":
+        return f"승인을 기다리는 작업({latest_id})이 있습니다. 승인부터 보내세요"
+    if status == "failed":
+        return f"대화의 마지막 작업({latest_id})이 실패했습니다. 새 작업으로 시작하세요"
+    return f"대화의 앞 작업({latest_id})이 아직 진행 중입니다. 끝난 뒤 이어 물으세요"
 
 
 def main() -> None:

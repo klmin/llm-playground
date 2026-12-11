@@ -368,3 +368,137 @@ def test_DLQ에서_다시_넣은_start는_체크포인트에서_이어_간다(en
     assert waiting["status"] == "waiting_approval"
     assert waiting["approval"]["calls"] == [{"name": "write_note", "args": {"text": "메모"}}]
     assert len(model.seen) == 1  # 질문을 덧붙여 모델을 다시 부르지 않는다
+
+
+# ---------------------------------------------------------------- 이어 묻기 (멀티턴)
+
+
+def follow_up(client, job_id, question="?"):
+    return client.post(f"/jobs/{job_id}/messages", json={"question": question})
+
+
+def texts(messages) -> list[str]:
+    return [m["content"] for m in messages if isinstance(m["content"], str)]
+
+
+def test_끝난_작업에_이어_물으면_같은_대화의_새_작업이_앞_대화를_이어_받는다(env):
+    client, queue, db_path = env
+    model = FakeModel(final("15일입니다"), final("반차는 0.5일로 셉니다"))
+    graph = graph_agent.build(TOOLS, chat=model)
+    first = submit(client, "연차는 며칠?")
+    deliver(queue.sent[0], graph, db_path)
+
+    response = follow_up(client, first, "반차는?")
+    assert response.status_code == 202
+    second = response.json()["job_id"]
+    assert second != first
+    assert response.json()["thread_id"] == first  # 첫 작업의 id가 대화 id
+    assert queue.sent[-1] == {"type": "start", "job_id": second}
+    deliver(queue.sent[-1], graph, db_path)
+
+    done = job(client, second)
+    assert (done["status"], done["answer"], done["thread_id"]) == (
+        "done",
+        "반차는 0.5일로 셉니다",
+        first,
+    )
+    assert texts(model.seen[1]) == ["연차는 며칠?", "15일입니다", "반차는?"]
+    assert job(client, first)["answer"] == "15일입니다"  # 앞 작업의 답은 그대로 남는다
+    thread = client.get(f"/threads/{first}").json()
+    assert [j["id"] for j in thread] == [first, second]
+
+    # 대화 안의 어느 작업 id로 물어도 같은 대화에 붙는다. 같은 메시지가 다시 와도 한 번만 돈다
+    third = follow_up(client, first, "그럼 하루 반은?").json()["job_id"]
+    deliver(queue.sent[-1], graph, db_path)
+    deliver(queue.sent[-1], graph, db_path)
+    assert job(client, third)["thread_id"] == first
+    assert len(model.seen) == 3
+    assert texts(model.seen[2])[-1] == "그럼 하루 반은?"
+
+
+def test_대화의_마지막_작업이_끝나지_않았으면_이어_묻지_않는다(env):
+    client, queue, db_path = env
+    graph = graph_agent.build(TOOLS, chat=FakeModel(final("끝")))
+    first = submit(client)
+    assert follow_up(client, first).status_code == 409  # 아직 queued
+    deliver(queue.sent[0], graph, db_path)
+    second = follow_up(client, first).json()["job_id"]
+    response = follow_up(client, first)  # 앞 작업(second)이 아직 queued
+    assert response.status_code == 409 and second in response.json()["detail"]
+
+    waiting = graph_agent.build(TOOLS, chat=FakeModel(calls(("write_note", {"text": "메모"}))))
+    deliver(queue.sent[-1], waiting, db_path)
+    assert job(client, second)["status"] == "waiting_approval"
+    assert "승인" in follow_up(client, second).json()["detail"]
+
+    def crash(messages, *, system, tools):
+        raise RuntimeError("모델 오류")
+
+    other = submit(client)
+    deliver(queue.sent[-1], graph_agent.build(TOOLS, chat=crash), db_path)
+    assert "실패" in follow_up(client, other).json()["detail"]
+
+    assert follow_up(client, "없는-작업").status_code == 404
+    assert follow_up(client, first, "").status_code == 422
+    assert client.get("/threads/없는-대화").status_code == 404
+    assert len(queue.sent) == 3  # 거절한 요청은 큐에 넣지 않았다
+
+
+def test_이어_묻기를_큐에_넣지_못하면_지우고_다시_물을_수_있다(env):
+    client, queue, db_path = env
+    graph = graph_agent.build(TOOLS, chat=FakeModel(final("끝")))
+    first = submit(client)
+    deliver(queue.sent[0], graph, db_path)
+
+    queue.fail = True
+    assert follow_up(client, first).status_code == 503
+    assert [j["id"] for j in client.get(f"/threads/{first}").json()] == [first]
+    queue.fail = False
+    assert follow_up(client, first).status_code == 202
+
+
+def test_이어_묻는_작업이_시작한_뒤_죽었으면_질문을_다시_덧붙이지_않고_이어_간다(env):
+    client, queue, db_path = env
+    model = FakeModel(final("15일"), calls(("write_note", {"text": "메모"})))
+    graph = graph_agent.build(TOOLS, chat=model)
+    first = submit(client, "연차?")
+    deliver(queue.sent[0], graph, db_path)
+    second = follow_up(client, first, "메모해 줘").json()["job_id"]
+
+    async def crash_at_approval():
+        # 이어 묻는 작업이 승인에서 멈춘 뒤 상태를 바꾸기 전에 작업자가 죽은 상황
+        with closing(store.connect(db_path)) as conn:
+            store.transition(conn, second, expect="queued", to="running")
+            config = worker._config(store.get(conn, second))
+        async for _ in graph_agent.events(graph, graph_agent.initial_state("메모해 줘"), config):
+            pass
+
+    asyncio.run(crash_at_approval())
+    deliver(queue.sent[-1], graph, db_path)  # Kafka가 같은 start를 다시 준다
+
+    waiting = job(client, second)
+    assert waiting["status"] == "waiting_approval"
+    assert len(model.seen) == 2  # 모델을 다시 부르지 않았다
+    assert texts(model.seen[1]).count("메모해 줘") == 1
+
+
+def test_thread_id가_없던_작업_DB에_칸을_덧붙인다(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "old.db")
+    with closing(sqlite3.connect(path)) as old:
+        # thread_id 칸이 생기기 전의 표
+        old.execute(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, question TEXT NOT NULL, status TEXT NOT NULL,"
+            " approval TEXT, answer TEXT, error TEXT, events TEXT NOT NULL DEFAULT '[]',"
+            " created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        old.execute(
+            "INSERT INTO jobs (id, question, status, created_at, updated_at)"
+            " VALUES ('j1', '?', 'done', 'x', 'x')"
+        )
+        old.commit()
+    with closing(store.connect(path)) as conn:
+        assert store.get(conn, "j1")["thread_id"] == "j1"
+        assert store.follow_up(conn, "j1", "이어서")["thread_id"] == "j1"
+    store.connect(path).close()  # 두 번 열어도 된다

@@ -8,6 +8,9 @@
 
 상태는 조건부 UPDATE(transition)로만 바꾼다. "지금 이 상태일 때만" 바꾸므로 같은 메시지가
 두 번 와도(Kafka는 최소 한 번 전달) 한 번만 처리된다.
+
+작업 하나는 질문 하나다. 같은 대화로 이어 묻는 질문은 같은 thread_id를 가진 새 작업이 된다
+(follow_up). 첫 작업의 thread_id는 자기 id이고, 작업자는 thread_id를 그래프 스레드로 쓴다.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ Status = Literal["queued", "running", "waiting_approval", "resuming", "done", "f
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
+    thread_id TEXT,             -- 같은 대화의 작업끼리 같다. 첫 작업은 자기 id
     question TEXT NOT NULL,
     status TEXT NOT NULL,
     approval TEXT,              -- {"id", "calls"}: 기다리는(또는 마지막으로 받은) 승인
@@ -34,6 +38,13 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 """
 
+# thread_id 칸이 생기기 전에 만든 DB에 칸을 덧붙인다. 그때 작업은 모두 자기 대화의 첫 작업이다
+_MIGRATE = """
+ALTER TABLE jobs ADD COLUMN thread_id TEXT;
+UPDATE jobs SET thread_id = id WHERE thread_id IS NULL;
+"""
+_INDEX = "CREATE INDEX IF NOT EXISTS jobs_thread ON jobs (thread_id);"
+
 _JSON_FIELDS = ("approval", "events")
 
 
@@ -43,6 +54,13 @@ def connect(path: str) -> sqlite3.Connection:
     # 두 프로세스가 같이 쓰므로 읽기가 쓰기를 막지 않게 한다
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    if "thread_id" not in {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}:
+        try:
+            conn.executescript(_MIGRATE)
+        except sqlite3.OperationalError as e:  # 다른 프로세스가 먼저 덧붙였다
+            if "duplicate column" not in str(e):
+                raise
+    conn.executescript(_INDEX)
     return conn
 
 
@@ -51,17 +69,88 @@ def _now() -> str:
 
 
 def create(conn: sqlite3.Connection, question: str) -> dict[str, Any]:
+    """새 대화를 시작하는 작업"""
     job_id = str(uuid.uuid4())
-    now = _now()
     with conn:
-        conn.execute(
-            "INSERT INTO jobs (id, question, status, created_at, updated_at)"
-            " VALUES (?, ?, 'queued', ?, ?)",
-            (job_id, question, now, now),
-        )
+        _insert(conn, job_id, job_id, question)
     job = get(conn, job_id)
     assert job is not None
     return job
+
+
+class NotReady(Exception):
+    """대화의 마지막 작업이 끝나지(done) 않아 이어 물을 수 없다. latest가 그 작업"""
+
+    def __init__(self, latest: dict[str, Any]) -> None:
+        super().__init__(latest["status"])
+        self.latest = latest
+
+
+def follow_up(conn: sqlite3.Connection, job_id: str, question: str) -> dict[str, Any] | None:
+    """job_id가 속한 대화에 이어 묻는 새 작업. 없는 작업이면 None.
+
+    대화의 마지막 작업이 done일 때만 만든다(아니면 NotReady). 승인을 기다리거나 도는 중인
+    대화에 질문을 넣으면 답하지 않은 도구 호출이 남은 채 질문이 붙는다. 실패한 대화는 그래프가
+    어디서 멈췄는지 알 수 없어 받지 않는다(새 작업으로 시작한다).
+    마지막 작업을 확인하고 넣는 사이에 다른 요청이 끼지 않게 쓰기 잠금(IMMEDIATE)을 먼저 잡는다.
+    """
+    new_id = str(uuid.uuid4())
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        job = get(conn, job_id)
+        if job is None:
+            conn.rollback()
+            return None
+        latest = latest_in_thread(conn, job["thread_id"])
+        if latest["status"] != "done":
+            conn.rollback()
+            raise NotReady(latest)
+        _insert(conn, new_id, job["thread_id"], question)
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    created = get(conn, new_id)
+    assert created is not None
+    return created
+
+
+def latest_in_thread(conn: sqlite3.Connection, thread_id: str) -> dict[str, Any]:
+    """대화에서 가장 나중에 넣은 작업 (created_at은 초 단위라 같은 값이 있어 rowid로 가린다)"""
+    row = conn.execute(
+        "SELECT id FROM jobs WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1", (thread_id,)
+    ).fetchone()
+    job = get(conn, row[0])
+    assert job is not None
+    return job
+
+
+def thread(conn: sqlite3.Connection, thread_id: str) -> list[dict[str, Any]]:
+    """대화의 작업들, 넣은 순서대로"""
+    rows = conn.execute(
+        "SELECT id FROM jobs WHERE thread_id = ? ORDER BY rowid", (thread_id,)
+    ).fetchall()
+    return [job for (job_id,) in rows if (job := get(conn, job_id)) is not None]
+
+
+def discard(conn: sqlite3.Connection, job_id: str) -> bool:
+    """아직 큐에 넣지 못한(queued) 작업을 지운다. 이어 묻기를 큐에 넣지 못했을 때 쓴다.
+
+    failed로 남기면 그 작업이 대화의 마지막 작업이 되어 대화를 더 이어 갈 수 없다.
+    """
+    with conn:
+        cursor = conn.execute("DELETE FROM jobs WHERE id = ? AND status = 'queued'", (job_id,))
+    return cursor.rowcount == 1
+
+
+def _insert(conn: sqlite3.Connection, job_id: str, thread_id: str, question: str) -> None:
+    now = _now()
+    conn.execute(
+        "INSERT INTO jobs (id, thread_id, question, status, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'queued', ?, ?)",
+        (job_id, thread_id, question, now, now),
+    )
 
 
 def get(conn: sqlite3.Connection, job_id: str) -> dict[str, Any] | None:
