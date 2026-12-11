@@ -968,8 +968,8 @@ def _openai_effort(effort: str, provider: str | None = None) -> dict[str, Any]:
 
     local은 LOCAL_THINKING이 아니면 none을 보내 생각을 끈다. Ollama의 thinking 모델(qwen3.5,
     gemma4 등)은 값을 빼면 생각을 켠 채로 답해 CPU에서는 몇 배 느리다.
-    생각을 지원하지 않는 모델에 생각을 켜는 값(low 등)을 보내면 400(does not support thinking)으로
-    거절하므로 LOCAL_THINKING은 thinking 모델에만 켠다.
+    생각을 지원하지 않는 모델(llama3.2 등)도 none은 받지만, 생각을 켜는 값(low 등)은
+    400(does not support thinking)으로 거절하므로 LOCAL_THINKING은 thinking 모델에만 켠다.
     """
     if _is_local(provider) and not LOCAL_THINKING:
         return {"reasoning_effort": "none"}
