@@ -24,7 +24,8 @@ COLLECTION = "docs"
 # 검색 방식: 벡터(뜻), 키워드(BM25, 단어), 둘을 RRF로 합친 하이브리드
 SEARCH_MODES = ("vector", "keyword", "hybrid")
 DEFAULT_MODE = "hybrid"
-# 하이브리드에서 벡터·키워드 각각 이만큼 후보를 가져와 합친 뒤 k개를 고른다
+# 하이브리드에서 벡터·키워드 각각 이만큼 후보를 가져와 합친 뒤 k개를 고른다.
+# 리랭킹도 이만큼 읽는다. 40이면 hit가 조금 오르지만 리랭킹 시간이 두 배다(docs/progress.md)
 CANDIDATES = 20
 
 
