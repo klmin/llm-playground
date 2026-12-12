@@ -198,10 +198,26 @@ async def evaluate(
 
 
 def _recording(chat: Any, texts: list[str]) -> Any:
-    """모델 한 턴을 감싸 그 턴에 쓴 글을 texts에 모은다 (도구를 부르며 쓴 글 포함)."""
+    """모델 한 턴을 감싸 그 턴에 쓴 글을 texts에 모은다 (도구를 부르며 쓴 글 포함).
 
-    def run(*args: Any, **kwargs: Any) -> Any:
-        turn = chat(*args, **kwargs)
+    wf-graph처럼 스트리밍으로 받아, 잘림 등으로 턴이 오류로 끝나도 그 전에 사용자에게
+    보였을 글을 남긴다. 턴이 끝나면 다 받은 글(turn.text)로 센다.
+    """
+
+    def run(*args: Any, on_text: llm.TextCallback | None = None, **kwargs: Any) -> Any:
+        pieces: list[str] = []
+
+        def heard(piece: str) -> None:
+            pieces.append(piece)
+            if on_text:
+                on_text(piece)
+
+        try:
+            turn = chat(*args, on_text=heard, **kwargs)
+        except llm.LLMError:
+            if pieces:
+                texts.append("".join(pieces))
+            raise
         texts.append(turn.text)
         return turn
 
