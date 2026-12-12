@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -12,6 +13,7 @@ from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
 from playground import tracing
+from playground.rag import references
 from playground.rag import rerank as reranking
 from playground.rag.chunking import Chunk
 from playground.rag.keyword import BM25, rrf
@@ -38,6 +40,7 @@ class Hit:
     id: str = ""  # 저장소의 청크 ID (검색 결과를 합칠 때 같은 청크를 알아본다)
     # 키워드면 BM25 점수, 하이브리드면 RRF 점수, 리랭킹했으면 cross-encoder 점수. 클수록 가깝다
     score: float | None = None
+    folder: str = ""  # 색인한 폴더. 참조가 같은 제목의 문서 중 어느 것을 가리키는지 고를 때 쓴다
 
 
 def _embedding_function():
@@ -113,17 +116,25 @@ def chunk_settings() -> list[dict]:
 
 
 def search(
-    query: str, k: int = 4, mode: str = DEFAULT_MODE, rerank: bool = False
+    query: str,
+    k: int = 4,
+    mode: str = DEFAULT_MODE,
+    rerank: bool = False,
+    follow_refs: bool = True,
 ) -> list[Hit]:
     """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES).
 
     rerank=True면 mode로 후보를 CANDIDATES개 가져와 cross-encoder로 다시 순위를 매긴다.
+    follow_refs(기본 켬)면 결과 청크가 "○○ 문서를 따른다"처럼 가리키는 문서에서도 한 청크씩 찾아
+    그 청크 바로 뒤에 넣는다(rag/references.py). 결과는 여전히 k개다.
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
-    settings = {"k": k, "mode": mode, "rerank": rerank}
+    settings = {"k": k, "mode": mode, "rerank": rerank, "follow_refs": follow_refs}
     with tracing.observe("search", as_type="retriever", input=query, metadata=settings) as obs:
         hits = _search_or_rerank(query, k, mode, rerank)
+        if follow_refs and hits:
+            hits = _follow_references(collection(), query, hits, k)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
 
@@ -144,6 +155,37 @@ def _search_or_rerank(query: str, k: int, mode: str, rerank: bool) -> list[Hit]:
         hits = reranking.rerank(query, candidates, k)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
+
+
+def _follow_references(col, query: str, hits: list[Hit], k: int) -> list[Hit]:
+    # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다
+    first = col.get(where={"index": 0}, include=["documents", "metadatas"])
+    # 폴더가 다르면 제목이 같은 문서가 여럿일 수 있어 제목마다 목록으로 모은다
+    places: dict[str, list[dict]] = defaultdict(list)
+    for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
+        title = references.doc_title(doc)
+        if title:
+            places[title].append(meta)
+    by_path = {_display_path(m): m for metas in places.values() for m in metas}
+
+    def locate(h: Hit, title: str) -> str | None:
+        candidates = [(str(m.get("folder") or ""), _display_path(m)) for m in places[title]]
+        return references.pick_target(candidates, h.folder)
+
+    def find(path: str) -> Hit | None:
+        meta = by_path[path]
+        where = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
+        result = col.query(query_texts=[query], n_results=1, where=where)
+        if not result["ids"][0]:
+            return None
+        return _hit(
+            result["ids"][0][0],
+            result["documents"][0][0],
+            result["metadatas"][0][0],
+            distance=result["distances"][0][0],
+        )
+
+    return references.follow(hits, k, list(places), locate, find)
 
 
 def _trace_view(h: Hit) -> dict:
@@ -207,6 +249,7 @@ def _hit(
         index=int(meta.get("index", -1)),
         id=id_,
         score=score,
+        folder=str(meta.get("folder") or ""),
     )
 
 
