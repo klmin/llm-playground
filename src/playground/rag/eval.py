@@ -32,7 +32,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from playground import llm, tracing
+from playground import llm, tracing, usage
 from playground.rag.ask import answer
 from playground.rag.rerank import model_name as rerank_model
 from playground.rag.store import DEFAULT_MODE, SEARCH_MODES, Hit, chunk_settings, search
@@ -63,6 +63,7 @@ class Result:
     verdict: str | None = None
     reason: str | None = None
     trace_id: str | None = None  # Langfuse 트레이스 (트레이싱을 켰을 때만)
+    usage: dict[str, Any] = field(default_factory=dict)  # 이 질문의 답 생성 토큰·비용 (채점 빼고)
 
 
 def load_items(path: Path) -> list[Item]:
@@ -223,11 +224,13 @@ def evaluate(
             metadata={"question_id": item.id, "type": item.type},
         ) as trace:
             try:
-                result = _evaluate_one(item, k, with_judge, mode, rerank, follow_refs)
+                with usage.meter() as spent:
+                    result = _evaluate_one(item, k, with_judge, mode, rerank, follow_refs)
             except llm.RateLimitError as e:
                 print(f"\n호출 한도에 걸려 {n - 1}개까지만 평가합니다: {e}")
                 break
             result.trace_id = tracing.current_trace_id()
+            result.usage = spent.summary()
             trace.update(output=result.answer, metadata={"evidence_rank": result.evidence_rank})
             _score_retrieval(item, result)
         print(f"  [{n}/{len(items)}] {item.id}: {_short(result)}")
@@ -360,9 +363,19 @@ def print_summary(summary: dict[str, Any], k: int) -> None:
         )
 
 
-def save(results: list[Result], summary: dict[str, Any], config: dict[str, Any]) -> Path:
+def save(
+    results: list[Result],
+    summary: dict[str, Any],
+    config: dict[str, Any],
+    spent: dict[str, Any] | None = None,
+) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
-    data = {"config": config, "summary": summary, "results": [asdict(r) for r in results]}
+    data = {
+        "config": config,
+        "summary": summary,
+        "usage": spent,  # 평가 전체(답 + 채점)의 모델별 토큰·비용
+        "results": [asdict(r) for r in results],
+    }
     body = json.dumps(data, ensure_ascii=False, indent=2)
     stamp = f"{datetime.now():%Y%m%d-%H%M%S-%f}"
     # 같은 시각에 저장해도 덮어쓰지 않는다 ("x": 파일이 이미 있으면 실패)
@@ -439,19 +452,26 @@ def main() -> None:
     print(f", 답 {llm.PROVIDER} {llm.MODEL} / 채점 {judge}" if with_judge else ", 검색만")
     # 트레이싱을 켰으면 Langfuse에서 이 ID(세션)로 이번 평가의 트레이스를 모아 본다
     session_id = f"rag-eval-{datetime.now():%Y%m%d-%H%M%S}"
-    results = evaluate(
-        items,
-        args.k,
-        with_judge,
-        judge_model,
-        args.search,
-        args.rerank,
-        session_id,
-        follow_refs=args.follow_refs,
-        judge_provider=judge_provider,
-    )
+    with usage.meter() as total:
+        results = evaluate(
+            items,
+            args.k,
+            with_judge,
+            judge_model,
+            args.search,
+            args.rerank,
+            session_id,
+            follow_refs=args.follow_refs,
+            judge_provider=judge_provider,
+        )
     summary = summarize(items, results)
     print_summary(summary, args.k)
+    # 답과 채점을 다른 모델로 돌리면 by_model에서 나눠 본다
+    spent = total.summary(by_model=True)
+    if with_judge:
+        answers = usage.average([r.usage for r in results])
+        print(f"\n{usage.describe(spent)}")
+        print(f"질문당 답: {answers['tokens']:,.0f}토큰, {usage.format_cost(answers['cost_usd'])}")
 
     config = {
         "k": args.k,
@@ -471,7 +491,7 @@ def main() -> None:
         "embedding_model": os.getenv("EMBEDDING_MODEL") or "chroma-default",
         "trace_session": session_id if tracing.client() else None,
     }
-    print(f"\n결과 저장: {save(results, summary, config)}")
+    print(f"\n결과 저장: {save(results, summary, config, spent)}")
 
     failures = check_thresholds(summary, args.min_hit, args.min_mrr)
     if failures:

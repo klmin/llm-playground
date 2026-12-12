@@ -42,7 +42,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from opentelemetry.trace import SpanKind
 
-from playground import guardrails, llm, telemetry, tracing
+from playground import guardrails, llm, telemetry, tracing, usage
 from playground.workflows import agent_tools
 from playground.workflows.agent import search_docs
 from playground.workflows.agent_tools import AgentTool
@@ -507,10 +507,11 @@ def main() -> None:
     args = parser.parse_args()
 
     telemetry.setup("wf-graph")
-    with tracing.trace("wf-graph", input=args.question) as trace:
+    with tracing.trace("wf-graph", input=args.question) as trace, usage.meter() as spent:
         text = asyncio.run(amain(args))
         trace.update(output=text)
     print()  # 답은 스트리밍으로 이미 찍었다
+    print(f"\n({usage.describe(spent.summary())})")
 
 
 if __name__ == "__main__":
