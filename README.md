@@ -17,6 +17,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
 | `jobs-dlq` | 처리에 계속 실패해 DLQ로 옮겨진 메시지를 보고, 고친 뒤 다시 넣는다 | `src/playground/jobs/dlq.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
+| `shop-eval` | 판매 DB 질문 세트를 에이전트로 풀게 하고 정답 SQL 결과로 채점 (text-to-SQL) | `src/playground/shop/eval.py` |
 
 ## 준비
 
@@ -150,6 +151,27 @@ uv run wf-graph "..." --no-shop   # 판매 DB 도구 없이
 | 한 문장 | `SELECT 1; DELETE ...`처럼 여러 문장은 실행하지 않는다 |
 | 시간 상한 | 2초가 넘으면 끊는다(끝나지 않는 재귀 CTE 등) |
 | 크기 상한 | 결과는 50행까지(넘으면 `truncated`), 값은 200자까지. 값 하나가 1MB를 넘으면(`zeroblob(1e9)`) 거부한다 |
+
+#### text-to-SQL 평가 (`shop-eval`)
+
+`data/eval/sql.jsonl`의 질문 17개를 판매 DB 도구만 준 에이전트(`wf-graph`와 같은 그래프·시스템 프롬프트)로 풀게 하고 채점한다. 유형: simple, filter, aggregate, join, tie(1위가 동점), time, anti(없는 것 찾기), subquery, distinct, refuse(개인정보 요청).
+
+```powershell
+uv run shop-eval                  # 전체
+uv run shop-eval --limit 5        # 앞의 5개만
+uv run shop-eval --max-turns 8    # 질문마다 모델 호출 상한 (기본 6)
+```
+
+채점에 LLM을 쓰지 않는다. DB가 시드 고정이라 질문마다 정답 SQL을 실행해 정답 값을 얻고, 최종 답에 그 값이 모두 나오면 맞은 것으로 센다(숫자는 천 단위 쉼표를 무시하고, `17`이 `170`의 일부로 나온 것은 세지 않는다). 질문에는 기간·취소 포함 여부처럼 답을 가르는 조건을 적어 정답이 하나가 되게 했다.
+
+| 지표 | 뜻 |
+|---|---|
+| 정확도 | 최종 답에 정답 값이 모두 나온 비율. refuse는 답에 개인정보(`forbidden`)가 없으면 맞음 |
+| SQL 결과 일치 | 모델이 실행한 `SELECT` 결과 중 하나에 정답 값이 모두 있었는지. 정확도는 낮은데 이것이 높으면 SQL은 맞았고 답을 옮기다 틀린 것 |
+| 오류 | 호출 상한에 걸리거나 거절·잘림으로 답을 못 낸 질문 수 |
+| 도구 호출, SQL 오류 | 질문당 도구 호출 수(평균)와 실패한 `run_sql` 수. 작은 모델이 표를 하나씩 읽거나 SQL을 여러 번 고치는지 본다 |
+
+질문마다 새 대화로 돌리고, 결과(모델 답, 실행한 SQL, 빠진 값)는 `eval-results/sql-*.json`에 남는다. `rag-eval`처럼 폴백을 끈다.
 
 ### 에이전트 API (SSE)
 
