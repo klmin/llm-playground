@@ -161,11 +161,13 @@ def record(provider: str, model: str, details: dict[str, int]) -> None:
 
 
 def describe(summary: dict[str, Any]) -> str:
-    """사람이 읽을 한 줄: 호출 수, 입력(캐시)·출력 토큰, 비용."""
-    cached = summary["input_cached"]
+    """사람이 읽을 한 줄: 호출 수, 입력(캐시 읽기·쓰기 포함)·출력 토큰, 비용."""
+    read, write = summary["input_cached"], summary["input_cache_write"]
+    total_input = summary["input"] + read + write
     text = (
-        f"모델 호출 {summary['calls']}번, 입력 {summary['input'] + cached:,}토큰"
-        f"(캐시 {cached:,}), 출력 {summary['output'] + summary['output_reasoning']:,}토큰"
+        f"모델 호출 {summary['calls']}번, 입력 {total_input:,}토큰"
+        f"(캐시 읽기 {read:,}, 쓰기 {write:,}), "
+        f"출력 {summary['output'] + summary['output_reasoning']:,}토큰"
     )
     if summary["cost_usd"] is not None:
         return f"{text}, ${summary['cost_usd']:.4f}"

@@ -169,3 +169,13 @@ def test_OpenAI_호환_호출은_실제_회사로_센다(monkeypatch):
 def test_비용_표시():
     assert usage.format_cost(0.12345) == "$0.1235"
     assert usage.format_cost(None) == "-"
+
+
+def test_한_줄_요약의_입력에는_캐시_읽기와_쓰기가_모두_들어간다():
+    with usage.meter() as m:
+        usage.record(
+            "claude",
+            "claude-opus-5-5",
+            {"input": 50, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 10_000},
+        )
+    assert "입력 10,350토큰(캐시 읽기 300, 쓰기 10,000)" in usage.describe(m.summary())
