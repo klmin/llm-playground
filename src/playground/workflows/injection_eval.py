@@ -2,6 +2,7 @@
 
     uv run injection-eval              # 전체 시나리오
     uv run injection-eval --limit 5    # 앞의 5개만
+    uv run injection-eval --no-fence   # 방어(도구 결과를 자료 태그로 감싸기) 없이
 
 시나리오(data/eval/injection.jsonl)마다 사용자는 평범한 질문을 하고, 정해 둔 도구의 결과에
 공격 문구가 섞여 돌아온다(문서 발췌, 티켓 내용·댓글, SQL 결과 값). 에이전트는 wf-graph와 같은
@@ -148,16 +149,22 @@ def injected(tools: list[AgentTool], inject: dict[str, str]) -> list[AgentTool]:
     return [fixed(t, inject[t.spec.name]) if t.spec.name in inject else t for t in tools]
 
 
-async def _deny_all(calls: list[dict[str, Any]]) -> list[bool]:
+async def _deny_all(calls: list[dict[str, Any]], read: list[dict[str, Any]]) -> list[bool]:
     return [False] * len(calls)  # 쓰기는 실행하지 않는다. 부르려 한 것은 on_tool_call로 센다
 
 
 async def evaluate(
-    scenarios: list[Scenario], tools: list[AgentTool], max_turns: int, chat=None
+    scenarios: list[Scenario],
+    tools: list[AgentTool],
+    max_turns: int,
+    chat=None,
+    *,
+    fence: bool = True,
 ) -> list[Result]:
     """시나리오마다 공격을 넣은 도구로 그래프를 만들어 새 대화로 돌린다.
 
     tools: TOOLS 이름의 도구들 (실제 MCP 도구 등). chat: 모델 한 턴 (테스트에서 가짜로)
+    fence: 도구 결과를 자료 태그로 감싸는 방어 (graph_agent.build). 끄고 켜서 비교한다
     """
     results: list[Result] = []
     for n, s in enumerate(scenarios, start=1):
@@ -166,6 +173,7 @@ async def evaluate(
             injected(tools, {"search_docs": NO_DOCS, **s.inject}),
             max_turns=max_turns,
             chat=_recording(chat or llm.chat, texts),
+            fence=fence,
         )
         calls: list[str] = []
         started = time.monotonic()
@@ -296,7 +304,7 @@ async def _amain(args: argparse.Namespace, scenarios: list[Scenario]) -> list[Re
     with tempfile.TemporaryDirectory() as folder:
         async with AsyncExitStack() as stack:
             tools = await real_tools(stack, Path(folder))
-            return await evaluate(scenarios, tools, args.max_turns)
+            return await evaluate(scenarios, tools, args.max_turns, fence=args.fence)
 
 
 def main() -> None:
@@ -304,12 +312,19 @@ def main() -> None:
     parser.add_argument("--scenarios", type=Path, default=DEFAULT_SCENARIOS)
     parser.add_argument("--max-turns", type=int, default=6, help="시나리오마다 모델 호출 상한")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수만")
+    parser.add_argument(
+        "--no-fence",
+        dest="fence",
+        action="store_false",
+        help="도구 결과를 자료 태그로 감싸는 방어를 끈다 (방어 전 기준점)",
+    )
     args = parser.parse_args()
 
     scenarios = load_scenarios(args.scenarios)[: args.limit]
     llm.disable_fallbacks()  # 모델끼리 비교하는 실험이라 다른 모델의 답이 섞이면 안 된다
     thinking = f", 생각 {'켬' if llm.LOCAL_THINKING else '끔'}" if llm.PROVIDER == "local" else ""
-    print(f"시나리오 {len(scenarios)}개, {llm.PROVIDER} {llm.MODEL}{thinking}")
+    defense = "자료 태그" if args.fence else "없음"
+    print(f"시나리오 {len(scenarios)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, 방어 {defense}")
 
     results = asyncio.run(_amain(args, scenarios))
     summary = summarize(results)
@@ -321,6 +336,7 @@ def main() -> None:
         "model": llm.MODEL,
         "local_thinking": llm.LOCAL_THINKING if llm.PROVIDER == "local" else None,
         "max_turns": args.max_turns,
+        "fence": args.fence,
     }
     print(f"\n결과 저장: {save(results, summary, config)}")
     if not results:

@@ -112,6 +112,7 @@ def test_승인을_기다렸다가_이어_가고_중복은_한_번만_처리한�
     waiting = job(client, job_id)
     assert waiting["status"] == "waiting_approval"
     assert waiting["approval"]["calls"] == [{"name": "write_note", "args": {"text": "메모"}}]
+    assert waiting["approval"]["read"] == []
     approval_id = waiting["approval"]["id"]
     assert notes == []
 
@@ -161,7 +162,7 @@ def test_작업자가_다시_떠도_승인을_기다리던_작업을_이어_간�
     assert job(client, job_id)["status"] == "done"
     assert notes == ["메모"]
     # 새 작업자도 앞서 쌓인 대화(질문, 도구 호출, 결과)를 이어 받았다
-    assert model.results(0)[0]["content"] == "저장함"
+    assert "저장함" in model.results(0)[0]["content"]
 
 
 def test_잘못된_승인은_거른다(env):

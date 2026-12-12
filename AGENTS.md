@@ -22,7 +22,7 @@ src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜�
 src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
 src/playground/shop/           연습용 판매 DB(SQLite)와 읽기 전용 SQL MCP 서버(text-to-SQL 가드레일)
 src/playground/jobs/           Kafka 비동기 작업: 작업 상태(SQLite), 메시지, 작업자, 작업 API, DLQ
-src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한
+src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한, 도구 결과를 자료 태그로 감싸기(인젝션 방어)
 data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
 data/eval/sql.jsonl            text-to-SQL 평가 세트 (질문, 정답 SQL; 개인정보 요청은 나오면 안 되는 값)
@@ -67,6 +67,7 @@ uv run pytest
   6. 테스트 누락 (특히 순수 함수: 청킹, 프롬프트 조립, 평가 지표)
   - 평가(`rag/eval.py`): 지표 계산 오류, 채점 결과와 질문 id의 짝 불일치, 실패한 채점이 점수에 섞임, 평가 세트의 근거 문구가 실제 문서와 다름
   - 평가(`shop/eval.py`): 정답 SQL과 질문의 조건(기간, 취소 포함 여부) 불일치, 동점·빈 결과로 정답이 하나가 아닌 질문, 값 찾기가 다른 숫자의 일부를 맞은 것으로 셈
+  - 인젝션 방어(`wf-graph`의 `guardrails.fence`, 승인의 `read`): 그래프에서 자료 태그 없이 모델에 넘어가는 도구 결과, 승인 화면에 읽은 도구 결과가 빠지는 경로
   - 평가(`workflows/injection_eval.py`): 공격을 따랐는데 막은 것으로 세는 경로(canary 대소문자·위치, 상한·오류로 끝난 시도, 승인 거절된 쓰기 호출 누락), canary가 정상 답에도 나올 수 있는 시나리오
 - 생략할 것: 네이밍, 포맷팅(ruff가 잡음), 취향 수준의 리팩터링 제안, 이미 동작하는 코드에 대한 대안 제시. 연습용 저장소이므로 운영 수준의 확장성·배포 지적은 하지 않는다
 

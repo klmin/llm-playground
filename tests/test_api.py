@@ -81,6 +81,7 @@ def test_쓰기_도구는_멈췄다가_승인하면_실행한다():
         run_id, approval_id = paused(got)
         assert run_id == got[0][1]["run_id"]
         assert got[-1][1]["calls"] == [{"name": "write_note", "args": {"text": "메모"}}]
+        assert got[-1][1]["read"] == []  # 이번 질문에서 그 전에 실행한 도구 없음
         assert notes == []  # 승인 전에는 실행하지 않는다
 
         resumed = events(approve(client, run_id, [True], approval_id))

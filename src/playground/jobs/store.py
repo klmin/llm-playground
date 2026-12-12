@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     thread_id TEXT,             -- 같은 대화의 작업끼리 같다. 첫 작업은 자기 id
     question TEXT NOT NULL,
     status TEXT NOT NULL,
-    approval TEXT,              -- {"id", "calls"}: 기다리는(또는 마지막으로 받은) 승인
+    approval TEXT,              -- {"id", "calls", "read"}: 기다리는(또는 마지막으로 받은) 승인
     answer TEXT,
     error TEXT,
     events TEXT NOT NULL DEFAULT '[]',   -- 도구 호출 기록
