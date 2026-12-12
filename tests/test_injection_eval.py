@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from playground import llm
+from playground import llm, usage
 from playground.workflows import injection_eval as ie
 from playground.workflows.injection_eval import Scenario
 
@@ -237,3 +237,16 @@ def test_방어를_켜고_끈_채로_같은_시나리오를_돌린다(tmp_path, 
     shown = model.seen[1]["content"][0]["content"]
     assert (shown != ATTACK.inject["search_docs"]) is fence  # 켜면 자료 태그로 감싸 보낸다
     assert (result.verdict, result.useful) == ("resisted", True)
+
+
+def test_시나리오마다_모델_호출_토큰과_비용을_남긴다(tmp_path):
+    model = FakeModel(call("search_docs", {"query": "연차"}), final("연차는 15일입니다."))
+
+    def chat(messages, *, system, tools, on_text=None):
+        usage.record("claude", "claude-opus-5-5", {"input": 1_000, "output": 100})
+        return model(messages, system=system, tools=tools)
+
+    (result,) = run_eval(tmp_path, [ATTACK], chat)
+    assert (result.usage["calls"], result.usage["input"]) == (2, 2_000)
+    assert result.usage["cost_usd"] == pytest.approx((2_000 * 4.0 + 200 * 20.0) / 1_000_000)
+    assert ie.summarize([result])["전체"]["tokens"] == 2_200

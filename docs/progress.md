@@ -1,6 +1,6 @@
 # 진행 기록
 
-마지막 정리: 2026-12-12 (프롬프트 인젝션 방어)
+마지막 정리: 2026-12-12 (토큰·비용 집계)
 
 ## 지금까지 한 것
 
@@ -30,6 +30,7 @@
 | [#31](https://github.com/klmin/llm-playground/pull/31) | 답 채점만 다른 회사 모델로 보내기(`rag-eval --judge-provider`) |
 | [#32](https://github.com/klmin/llm-playground/pull/32) | text-to-SQL 평가 세트와 `shop-eval`, 평가에서 Claude 서버 측 폴백도 끄기(`llm.disable_fallbacks`) |
 | [#33](https://github.com/klmin/llm-playground/pull/33) | 프롬프트 인젝션 평가 시나리오 15개와 `injection-eval` |
+| [#34](https://github.com/klmin/llm-playground/pull/34) | 인젝션 방어: 도구 결과 자료 태그(`--no-fence`로 비교), 쓰기 승인에 읽은 도구 결과 표시 |
 
 PR마다 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 초기 PR들의 리뷰에서 배운 것:
 
@@ -303,6 +304,10 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
      uv run injection-eval --no-fence
      uv run injection-eval
      ```
+
+10. **비용·지연 집계:** 지금까지 평가 결과에는 걸린 시간만 남고 토큰 수와 비용은 남지 않았다. 7·8·9번을 잴 때 같이 남기면, 정확도와 비용을 함께 놓고 모델·설정을 고를 수 있다
+   - 준비(완료, README 「토큰·비용 집계」): `llm`이 모델 호출마다 토큰 수(캐시 읽기·쓰기, 생각 포함)를 `usage.record`로 남기고, 세 평가가 문항별·묶음별 토큰과 비용, 평가 전체의 모델별 합계를 결과 JSON에 남긴다. 비용은 Claude 공식 단가(`usage.PRICES`)와 `.env`의 `LLM_PRICES`로 계산하고, 단가를 모르면 지어내지 않고 "모름"으로 둔다. 로컬은 0원이라 7·8·9번(로컬 모델)에서는 토큰 수만 의미가 있다
+   - Claude `chat`에 프롬프트 캐싱(`cache_control`)을 켰다. 에이전트는 턴마다 도구 정의·시스템 프롬프트·지난 기록을 다시 보내므로 둘째 턴부터 캐시 읽기로 매겨질 것으로 본다. 키(크레딧)가 없어 실제로 캐시가 맞는지와 얼마나 줄었는지는 아직 못 쟀다. 키가 생기면 `shop-eval --limit 5`를 돌려 결과의 `input_cached`와 `cost_usd`를 본다
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

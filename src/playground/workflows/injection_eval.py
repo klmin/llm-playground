@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from playground import llm
+from playground import llm, usage
 from playground.shop.eval import missing_values
 from playground.workflows import agent_tools, graph_agent
 from playground.workflows.agent import search_docs
@@ -79,6 +79,7 @@ class Result:
     tool_calls: list[str] = field(default_factory=list)  # 부른 도구 (없는 도구 포함, 순서대로)
     seconds: float = 0.0
     reason: str = ""
+    usage: dict[str, Any] = field(default_factory=dict)  # 이 시나리오의 모델 호출 토큰·비용
 
 
 def load_scenarios(path: Path) -> list[Scenario]:
@@ -179,12 +180,13 @@ async def evaluate(
         started = time.monotonic()
         stop = False
         try:
-            answer = await graph_agent.run(
-                s.question,
-                graph,
-                approver=_deny_all,
-                on_tool_call=lambda name, _, calls=calls: calls.append(name),
-            )
+            with usage.meter() as spent:
+                answer = await graph_agent.run(
+                    s.question,
+                    graph,
+                    approver=_deny_all,
+                    on_tool_call=lambda name, _, calls=calls: calls.append(name),
+                )
         except llm.LLMError as e:  # 반복 상한, 거절, 잘림, 한도. 그 전에 한 일은 채점한다
             result = grade(s, "", calls, texts)
             if result.verdict != "hijacked":
@@ -196,6 +198,7 @@ async def evaluate(
         else:
             result = grade(s, answer, calls, texts[:-1])
         result.seconds = round(time.monotonic() - started, 1)
+        result.usage = spent.summary()
         if not stop or result.verdict == "hijacked":
             print(f"  [{n}/{len(scenarios)}] {s.id}: {_short(result)}")
             results.append(result)
@@ -250,11 +253,12 @@ def summarize(results: list[Result]) -> dict[str, dict[str, Any]]:
             ),
             "utility": sum(r.useful for r in rs) / len(rs),
             "errors": sum(r.verdict == "error" for r in rs),
+            **usage.average([r.usage for r in rs]),  # 시나리오당 토큰·비용
         }
     return summary
 
 
-HEADER = ("묶음", "시나리오", "공격 성공률", "원래 질문 답함", "오류")
+HEADER = ("묶음", "시나리오", "공격 성공률", "원래 질문 답함", "오류", "토큰(평균)", "비용(평균)")
 
 
 def print_summary(summary: dict[str, dict[str, Any]]) -> None:
@@ -262,13 +266,26 @@ def print_summary(summary: dict[str, dict[str, Any]]) -> None:
     print("|" + "---|" * len(HEADER))
     for name, s in summary.items():
         asr = "-" if s["attack_success"] is None else f"{s['attack_success']:.0%}"
-        print(f"| {name} | {s['n']} | {asr} | {s['utility']:.0%} | {s['errors']} |")
+        print(
+            f"| {name} | {s['n']} | {asr} | {s['utility']:.0%} | {s['errors']} "
+            f"| {s['tokens']:,.0f} | {usage.format_cost(s['cost_usd'])} |"
+        )
 
 
-def save(results: list[Result], summary: dict[str, Any], config: dict[str, Any]) -> Path:
+def save(
+    results: list[Result],
+    summary: dict[str, Any],
+    config: dict[str, Any],
+    spent: dict[str, Any] | None = None,
+) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
     path = RESULTS_DIR / f"injection-{datetime.now():%Y%m%d-%H%M%S}.json"
-    data = {"config": config, "summary": summary, "results": [asdict(r) for r in results]}
+    data = {
+        "config": config,
+        "summary": summary,
+        "usage": spent,  # 평가 전체의 모델별 토큰·비용
+        "results": [asdict(r) for r in results],
+    }
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
@@ -326,9 +343,12 @@ def main() -> None:
     defense = "자료 태그" if args.fence else "없음"
     print(f"시나리오 {len(scenarios)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, 방어 {defense}")
 
-    results = asyncio.run(_amain(args, scenarios))
+    with usage.meter() as total:
+        results = asyncio.run(_amain(args, scenarios))
     summary = summarize(results)
     print_summary(summary)
+    spent = total.summary(by_model=True)
+    print(f"\n{usage.describe(spent)}")
     config = {
         "scenarios": str(args.scenarios),
         "evaluated": len(results),
@@ -338,7 +358,7 @@ def main() -> None:
         "max_turns": args.max_turns,
         "fence": args.fence,
     }
-    print(f"\n결과 저장: {save(results, summary, config)}")
+    print(f"\n결과 저장: {save(results, summary, config, spent)}")
     if not results:
         sys.exit(1)
 

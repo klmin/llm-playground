@@ -22,6 +22,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from playground import tracing
+from playground.usage import record as record_usage
 
 load_dotenv()
 
@@ -613,7 +614,7 @@ def _claude_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
         params["system"] = system
     with _claude_errors(model):
         response = _claude().beta.messages.create(**params, **_fallback_params(model))
-    return _finish(gen, response, claude_usage, _claude_text)
+    return _finish(gen, response, claude_usage, _claude_text, "claude", model)
 
 
 @contextlib.contextmanager
@@ -631,9 +632,15 @@ def _claude_errors(model: str) -> Iterator[None]:
         raise ModelUnavailableError(f"{model}의 응답을 읽다 끊겼습니다: {type(e).__name__}") from e
 
 
-def _finish(gen, response, usage, text) -> str:
+def _used(gen: Any, provider: str | None, model: str, details: dict[str, int]) -> None:
+    """모델 호출 한 번의 토큰 수를 트레이스(Langfuse)와 집계(usage.meter)에 남긴다."""
+    gen.update(usage_details=details)
+    record_usage(provider or PROVIDER, model, details)
+
+
+def _finish(gen, response, counts, text, provider: str, model: str) -> str:
     """토큰 수를 남긴 뒤 텍스트를 꺼낸다. 거절·잘림으로 예외가 나도 쓴 토큰은 기록된다."""
-    gen.update(usage_details=usage(response))
+    _used(gen, provider, model, counts(response))
     result = text(response)
     gen.update(output=result)
     return result
@@ -653,7 +660,7 @@ def _claude_agent(question, system, tools, max_iterations, on_tool_call, obs, mo
         **_fallback_params(model),
     )
     last = None
-    usage: dict[str, int] = {}
+    total: dict[str, int] = {}
     turns = 0
     with _claude_errors(model):  # 모델 호출은 반복할 때 일어난다
         for message in runner:
@@ -661,11 +668,13 @@ def _claude_agent(question, system, tools, max_iterations, on_tool_call, obs, mo
                 if block.type == "tool_use" and on_tool_call:
                     on_tool_call(block.name, dict(block.input))
             # 모델 호출 한 번에 응답 하나. 토큰은 더해서 에이전트 단위로 남긴다
-            for key, n in claude_usage(message).items():
-                usage[key] = usage.get(key, 0) + n
+            counts = claude_usage(message)
+            record_usage("claude", model, counts)
+            for key, n in counts.items():
+                total[key] = total.get(key, 0) + n
             turns += 1
             last = message
-    obs.update(metadata={"usage": usage, "turns": turns})
+    obs.update(metadata={"usage": total, "turns": turns})
     if last is None:
         raise LLMError("모델 응답이 없습니다")
     if last.stop_reason == "tool_use":
@@ -725,7 +734,7 @@ def _gemini_ask(prompt, system, effort, max_tokens, schema, model, gen) -> str:
         config.response_json_schema = schema
     with _gemini_errors(model):
         response = _gemini().models.generate_content(model=model, contents=prompt, config=config)
-    return _finish(gen, response, gemini_usage, _gemini_text)
+    return _finish(gen, response, gemini_usage, _gemini_text, "gemini", model)
 
 
 @contextlib.contextmanager
@@ -820,6 +829,9 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
         ],
         "output_config": {"effort": effort},
         "messages": messages,
+        # 도구 정의·시스템 프롬프트·지난 기록은 턴마다 그대로 다시 보내니 캐시한다. 마지막 블록까지
+        # 캐시에 쓰고, 다음 턴은 그 앞부분을 캐시에서 읽는다(캐시 읽기는 입력 단가의 1/20)
+        "cache_control": {"type": "ephemeral"},
         **_fallback_params(model),
     }
     with _claude_errors(model):
@@ -835,7 +847,7 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
                 # 종료 사유는 마지막 message_delta에 온다. 없으면 중간에 끊긴 것이라
                 # 받은 만큼을 답으로 쓰지 않는다 (get_final_message는 끝났는지 확인하지 않는다)
                 raise ModelUnavailableError(f"{model}의 응답 스트림이 끝나지 않고 끊겼습니다")
-    gen.update(usage_details=claude_usage(response))
+    _used(gen, "claude", model, claude_usage(response))
     text = _claude_text(response)  # 거절·잘림이면 여기서 LLMError
     calls = [
         ToolCall(block.id, block.name, dict(block.input))
@@ -871,7 +883,7 @@ def _gemini_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
                 model=model, contents=messages, config=config
             )
             response = _gemini_collect(chunks, on_text)
-    gen.update(usage_details=gemini_usage(response))
+    _used(gen, "gemini", model, gemini_usage(response))
     _gemini_check(response)  # 차단·잘림이면 여기서 LLMError
     content = response.candidates[0].content
     if content is None:
@@ -1031,7 +1043,7 @@ def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list
 def _openai_create(gen: Any, *, provider: str | None = None, **params: Any) -> Any:
     with _openai_errors(params["model"], provider):
         response = _client(provider).chat.completions.create(**params)
-    gen.update(usage_details=openai_usage(response))
+    _used(gen, provider, params["model"], openai_usage(response))
     return response
 
 
@@ -1117,7 +1129,7 @@ def _openai_stream(
             "usage": usage,
         }
     )
-    gen.update(usage_details=openai_usage(response))
+    _used(gen, provider, params["model"], openai_usage(response))
     return response
 
 

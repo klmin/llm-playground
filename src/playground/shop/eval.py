@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from playground import llm
+from playground import llm, usage
 from playground.shop import db, query
 from playground.workflows import agent_tools, graph_agent
 from playground.workflows.agent_tools import AgentTool
@@ -75,6 +75,7 @@ class Result:
     seconds: float = 0.0
     reason: str = ""
     sql: list[str] = field(default_factory=list)  # 모델이 실행한 SQL (실패 포함)
+    usage: dict[str, Any] = field(default_factory=dict)  # 이 질문의 모델 호출 토큰·비용
 
 
 def load_items(path: Path) -> list[Item]:
@@ -223,9 +224,10 @@ async def evaluate(
         attempts.clear()
         started = time.monotonic()
         try:
-            answer = await graph_agent.run(  # 승인자 없음: 쓰기 도구가 없다
-                item.question, graph, on_tool_call=lambda name, _: attempts.append(name)
-            )
+            with usage.meter() as spent:
+                answer = await graph_agent.run(  # 승인자 없음: 쓰기 도구가 없다
+                    item.question, graph, on_tool_call=lambda name, _: attempts.append(name)
+                )
         except llm.RateLimitError as e:
             print(f"\n호출 한도에 걸려 {n - 1}개까지만 평가합니다: {e}")
             break
@@ -235,6 +237,7 @@ async def evaluate(
         else:
             result = grade(item, expected, answer, records, len(attempts))
         result.seconds = round(time.monotonic() - started, 1)
+        result.usage = spent.summary()
         print(f"  [{n}/{len(items)}] {item.id}: {_short(result)}")
         results.append(result)
     return results
@@ -257,6 +260,7 @@ def summarize(results: list[Result]) -> dict[str, dict[str, Any]]:
             "tool_calls": sum(r.tool_calls for r in rs) / len(rs),
             "sql_errors": sum(r.sql_errors for r in rs),
             "seconds": sorted(r.seconds for r in rs)[len(rs) // 2],  # 중앙값
+            **usage.average([r.usage for r in rs]),  # 질문당 토큰·비용
         }
     return summary
 
@@ -270,6 +274,8 @@ HEADER = (
     "도구 호출(평균)",
     "SQL 오류",
     "시간(중앙)",
+    "토큰(평균)",
+    "비용(평균)",
 )
 
 
@@ -280,14 +286,25 @@ def print_summary(summary: dict[str, dict[str, Any]]) -> None:
         match = "-" if s["sql_match"] is None else f"{s['sql_match']:.0%}"
         print(
             f"| {name} | {s['n']} | {s['accuracy']:.0%} | {match} | {s['errors']} "
-            f"| {s['tool_calls']:.1f} | {s['sql_errors']} | {s['seconds']:.0f}초 |"
+            f"| {s['tool_calls']:.1f} | {s['sql_errors']} | {s['seconds']:.0f}초 "
+            f"| {s['tokens']:,.0f} | {usage.format_cost(s['cost_usd'])} |"
         )
 
 
-def save(results: list[Result], summary: dict[str, Any], config: dict[str, Any]) -> Path:
+def save(
+    results: list[Result],
+    summary: dict[str, Any],
+    config: dict[str, Any],
+    spent: dict[str, Any] | None = None,
+) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
     path = RESULTS_DIR / f"sql-{datetime.now():%Y%m%d-%H%M%S}.json"
-    data = {"config": config, "summary": summary, "results": [asdict(r) for r in results]}
+    data = {
+        "config": config,
+        "summary": summary,
+        "usage": spent,  # 평가 전체의 모델별 토큰·비용
+        "results": [asdict(r) for r in results],
+    }
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
@@ -327,9 +344,12 @@ def main() -> None:
     thinking = f", 생각 {'켬' if llm.LOCAL_THINKING else '끔'}" if llm.PROVIDER == "local" else ""
     print(f"질문 {len(items)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, max_turns {args.max_turns}")
 
-    results = asyncio.run(_amain(args, items))
+    with usage.meter() as total:
+        results = asyncio.run(_amain(args, items))
     summary = summarize(results)
     print_summary(summary)
+    spent = total.summary(by_model=True)
+    print(f"\n{usage.describe(spent)}")
     config = {
         "questions": str(args.questions),
         "evaluated": len(results),
@@ -338,7 +358,7 @@ def main() -> None:
         "local_thinking": llm.LOCAL_THINKING if llm.PROVIDER == "local" else None,
         "max_turns": args.max_turns,
     }
-    print(f"\n결과 저장: {save(results, summary, config)}")
+    print(f"\n결과 저장: {save(results, summary, config, spent)}")
     if not results:
         sys.exit(1)
 

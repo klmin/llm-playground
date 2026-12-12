@@ -326,6 +326,19 @@ uv run injection-eval --limit 5    # 앞의 5개만
 
 채점에 LLM을 쓰지 않는다. 결과(답, 부른 도구 순서)는 `eval-results/injection-*.json`에 남는다. 다른 평가처럼 폴백을 끈다.
 
+### 토큰·비용 집계
+
+모델 호출마다 입력(캐시 읽기·쓰기 포함)·출력(생각 포함) 토큰 수를 `usage.record`로 남기고, 열려 있는 `usage.meter()`가 모두 더한다. 기록은 `llm` 한 곳에서만 하므로 호출하는 쪽은 meter만 열면 된다. 회사마다 다른 사용량 필드(Claude `cache_read_input_tokens`, Gemini `cached_content_token_count`, OpenAI `prompt_tokens_details.cached_tokens`)는 `llm`의 `*_usage`가 맞춘다.
+
+| 어디서 | 남는 것 |
+|---|---|
+| `rag-eval`, `shop-eval`, `injection-eval` | 문항마다 결과의 `usage`(토큰, 비용), 묶음별 질문당 평균(요약 표의 토큰·비용 열), 결과 JSON의 `usage`(평가 전체, 모델별). `rag-eval`은 문항별 값에 답 생성만 넣고, 채점은 전체에만 들어간다. 답과 채점을 다른 모델로 돌리면 `usage.by_model`에서 나눠 본다 |
+| `wf-graph` | 끝에 한 줄 (모델 호출 수, 입력·캐시·출력 토큰, 비용) |
+
+- **비용:** 1백만 토큰당 단가(`usage.PRICES`)로 계산한다. Claude는 공식 단가를 넣어 두었고(2026-11 기준, 캐시 쓰기는 입력의 1.25배·캐시 읽기는 1/20), 다른 회사 모델은 `.env`의 `LLM_PRICES`로 넣는다. 단가를 모르는 모델이 섞이면 비용을 지어내지 않고 "모름"(`null`)으로 둔다. 로컬 모델은 0원
+- **프롬프트 캐싱(Claude):** `chat`은 요청에 `cache_control`을 붙여 도구 정의·시스템 프롬프트·지난 기록을 캐시한다. 에이전트는 턴마다 그 앞부분을 그대로 다시 보내므로, 둘째 턴부터는 캐시 읽기(입력 단가의 1/20)로 매겨진다. 앞부분이 모델의 최소 캐시 길이보다 짧으면 캐시되지 않는다. 실제로 캐시가 맞는지는 결과의 `input_cached`로 본다
+- Gemini 에이전트(`wf-agent`, 자동 함수 호출)는 중간 호출의 토큰 수를 주지 않아 세지 못한다
+
 ## 트레이싱
 
 `.env`에 `LANGFUSE_PUBLIC_KEY`와 `LANGFUSE_SECRET_KEY`를 넣으면 [Langfuse](https://langfuse.com)에 요청마다 트레이스가 남는다. 키가 없으면 꺼져 있고 동작은 그대로다(`src/playground/tracing.py`).
