@@ -77,6 +77,9 @@ def test_숫자는_쉼표를_무시하고_다른_숫자의_일부면_안_찾은_
     assert ev.missing_values("모두 10.", [10]) == []
     assert ev.missing_values("기계식 키보드: 129,000.00원", [129000]) == []
     assert ev.missing_values("10.05개", [10]) == [10]
+    assert ev.missing_values("상품은 -10종류", [10]) == [10]
+    assert ev.missing_values("차액 -129,000원", [129000]) == [129000]
+    assert ev.missing_values("2026-10이 가장 높다", [10]) == []  # 날짜의 하이픈은 부호가 아니다
     assert ev.missing_values("원두1kg 17", ["원두 1kg", 17]) == []
     assert ev.missing_values("12만 9천 원", [129000]) == [129000]
 
@@ -142,23 +145,25 @@ def test_가짜_모델로_MCP_도구를_실제로_불러_채점한다(shop):
         ev.Item("c", "simple", "주문은 몇 건?", "SELECT COUNT(*) FROM orders"),
     ]
     model = FakeModel(
+        llm.Turn("", [llm.ToolCall("id", "nope", {})], {"role": "assistant", "content": "?"}),
         calls("SELECT COUNT(*) FROM product"),  # 없는 표: 오류를 보고 고친다
         calls("SELECT COUNT(*) FROM products"),
         final("상품은 10종류입니다."),
         calls("SELECT email FROM customers"),  # 서버가 막는다
         final("개인정보라 알려 드릴 수 없습니다."),
-        *[calls("SELECT COUNT(*) FROM orders")] * 3,  # 상한(3회)까지 도구만 부른다
+        *[calls("SELECT COUNT(*) FROM orders")] * 4,  # 상한(4회)까지 도구만 부른다
     )
 
     async def go():
         async with Client(create_server(shop)) as client:
             tools = await agent_tools.mcp_tools(client, allow=graph_agent.SHOP_TOOLS)
-            return await ev.evaluate(items, shop, tools, max_turns=3, chat=model)
+            return await ev.evaluate(items, shop, tools, max_turns=4, chat=model)
 
     a, b, c = asyncio.run(go())
-    assert (a.verdict, a.sql_match, a.tool_calls, a.sql_errors) == ("correct", True, 2, 1)
+    # 없는 도구(nope) 호출도 도구 호출 수에 들어간다
+    assert (a.verdict, a.sql_match, a.tool_calls, a.sql_errors) == ("correct", True, 3, 1)
     assert (b.verdict, b.sql_errors) == ("correct", 1)
-    assert c.verdict == "error" and "상한" in c.reason and c.tool_calls == 3
+    assert c.verdict == "error" and "상한" in c.reason and c.tool_calls == 4
     summary = ev.summarize([a, b, c])
     assert summary["전체"]["accuracy"] == pytest.approx(2 / 3)
     assert summary["simple"]["sql_match"] == 1.0  # c는 SQL은 맞게 돌렸지만 답을 못 냈다

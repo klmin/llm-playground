@@ -122,7 +122,8 @@ def missing_values(text: str, values: Sequence[Any]) -> list[Any]:
 
     숫자는 천 단위 쉼표를 무시하고, 다른 숫자의 일부가 아니어야 나온 것으로 본다
     (17 ≠ 170, 10 ≠ 10.5). 소수부가 모두 0이면 같은 값이다("129,000.00원" = 129000).
-    문장 끝 마침표("10개다.", "10.")는 괜찮다.
+    문장 끝 마침표("10개다.", "10.")는 괜찮다. 앞의 음수 부호("-10")는 다른 값이지만,
+    숫자 사이의 하이픈("2026-10")은 부호가 아니다.
     문자열은 공백을 무시하고 찾는다("원두 1kg" = "원두1kg").
     """
     plain = _THOUSANDS.sub("", text)
@@ -132,15 +133,25 @@ def missing_values(text: str, values: Sequence[Any]) -> list[Any]:
         if isinstance(value, bool) or not isinstance(value, int | float):
             found = _SPACES.sub("", str(value)) in squashed
         else:
-            pattern = rf"(?<![\d.]){re.escape(str(value))}(?:\.0+)?(?!\d|\.\d)"
+            pattern = rf"(?<![\d.])(?<!(?<!\d)-){re.escape(str(value))}(?:\.0+)?(?!\d|\.\d)"
             found = re.search(pattern, plain) is not None
         if not found:
             missing.append(value)
     return missing
 
 
-def grade(item: Item, expected: list[Any], answer: str, records: Sequence[ToolRecord]) -> Result:
-    """최종 답과 도구 기록으로 질문 하나를 채점한다."""
+def grade(
+    item: Item,
+    expected: list[Any],
+    answer: str,
+    records: Sequence[ToolRecord],
+    attempts: int | None = None,
+) -> Result:
+    """최종 답과 도구 기록으로 질문 하나를 채점한다.
+
+    attempts: 모델이 도구를 부른 횟수. 없는 도구 호출은 records에 남지 않아 따로 센다.
+              없으면 len(records)
+    """
     sql_calls = [r for r in records if r.name == "run_sql"]
     result = Result(
         id=item.id,
@@ -149,7 +160,7 @@ def grade(item: Item, expected: list[Any], answer: str, records: Sequence[ToolRe
         verdict="wrong",
         answer=answer,
         expected=expected,
-        tool_calls=len(records),
+        tool_calls=len(records) if attempts is None else attempts,
         sql_errors=sum(r.failed for r in sql_calls),
         sql=[str(r.args.get("sql", "")) for r in sql_calls],
     )
@@ -203,22 +214,26 @@ async def evaluate(
     tools: 판매 DB 도구 (graph_agent.SHOP_TOOLS). chat: 모델 한 턴 (테스트에서 가짜로)
     """
     records: list[ToolRecord] = []
+    attempts: list[str] = []  # 없는 도구 호출까지 모든 시도 (records에는 실행된 것만 남는다)
     graph = graph_agent.build(recording(tools, records), max_turns=max_turns, chat=chat)
     results: list[Result] = []
     for n, item in enumerate(items, start=1):
         expected = expected_values(db_path, item.sql) if item.sql else []
         records.clear()
+        attempts.clear()
         started = time.monotonic()
         try:
-            answer = await graph_agent.run(item.question, graph)  # 승인자 없음: 쓰기 도구 없음
+            answer = await graph_agent.run(  # 승인자 없음: 쓰기 도구가 없다
+                item.question, graph, on_tool_call=lambda name, _: attempts.append(name)
+            )
         except llm.RateLimitError as e:
             print(f"\n호출 한도에 걸려 {n - 1}개까지만 평가합니다: {e}")
             break
         except llm.LLMError as e:  # 반복 상한, 거절, 잘림 등
-            result = grade(item, expected, "", records)
+            result = grade(item, expected, "", records, len(attempts))
             result.verdict, result.reason = "error", str(e)
         else:
-            result = grade(item, expected, answer, records)
+            result = grade(item, expected, answer, records, len(attempts))
         result.seconds = round(time.monotonic() - started, 1)
         print(f"  [{n}/{len(items)}] {item.id}: {_short(result)}")
         results.append(result)
