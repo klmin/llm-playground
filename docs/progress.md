@@ -1,6 +1,6 @@
 # 진행 기록
 
-마지막 정리: 2026-12-07 (검색 평가를 CI에 추가)
+마지막 정리: 2026-12-12 (답 채점을 다른 회사 모델로 나누기)
 
 ## 지금까지 한 것
 
@@ -20,6 +20,13 @@
 | [#13](https://github.com/klmin/llm-playground/pull/13) | OpenTelemetry: HTTP → Kafka → 작업자 → 모델·도구를 한 트레이스로 (Jaeger) |
 | [#14](https://github.com/klmin/llm-playground/pull/14) | DLQ: 처리에 계속 실패하는 메시지를 옮기고 `jobs-dlq`로 다시 넣기 |
 | [#22](https://github.com/klmin/llm-playground/pull/22) | 판매 DB MCP 서버(`shop-mcp`): text-to-SQL, 읽기 전용 가드레일 |
+| [#24](https://github.com/klmin/llm-playground/pull/24) | `list_tables`가 모든 표의 열과 외래 키를 한 번에 돌려줌 |
+| [#25](https://github.com/klmin/llm-playground/pull/25) | `jobs-api` 멀티턴(`POST /jobs/{id}/messages`) |
+| [#26](https://github.com/klmin/llm-playground/pull/26) | 같은 회사 모델이 다 막히면 로컬 모델로 넘기기(`FALLBACK_PROVIDER=local`) |
+| [#27](https://github.com/klmin/llm-playground/pull/27) | 문서 30개로 늘려 리랭킹 기본값을 정하고 CI 검색 기준 조정 |
+| [#28](https://github.com/klmin/llm-playground/pull/28) | 생각 없는 로컬 모델에도 `reasoning_effort=none`을 보내도 됨을 확인 |
+| [#29](https://github.com/klmin/llm-playground/pull/29) | 구어체 질문: 큰 임베딩(bge-m3)과 query rewrite 비교 |
+| [#30](https://github.com/klmin/llm-playground/pull/30) | 참조 따라가기(`rag/references.py`), 기본으로 켬 |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
@@ -258,6 +265,17 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
    - 로컬 모델 (2026-12-10, `LLM_PROVIDER=local`): 내 PC의 OpenAI 호환 서버를 OpenAI 경로에 주소만 바꿔 붙였다. 처음 Msty Studio 내장 엔진의 `qwen2.5-coder` 7B·`llama3.2` 3B는 `reasoning_effort`를 400(does not support thinking)으로 거절했고, 연결은 됐지만 도구를 부르지 않거나 도구 호출을 글로 써 버렸다. Ollama(11434)의 `qwen3.5:4b`·`gemma4:12b`(CPU만)로는 `ask`·`ask_json`·`wf-graph` 도구 호출 → 출처 있는 답 → 이어 묻기까지 맞게 됐다. 이 둘은 thinking 모델이라 값을 빼면 생각부터 해서 "수도는?" 한 번에 14초(출력 188토큰)였고 `none`이면 1초 안(2토큰)이라 기본으로 생각을 끈다. 끄면 `wf-graph` 두 질문이 qwen3.5 83→45초, gemma4 91→59초로 줄었지만, qwen3.5는 이어 묻기에서 검색을 2건만 가져와 병가 규정을 연차로 착각해 답했다(생각을 켰을 때는 맞았다). 정확도가 중요하면 `LOCAL_THINKING=true`나 더 큰 모델을 쓴다
    - 생각 없는 모델에 `none` 보내기 (2026-12-11, Ollama 0.40, `llama3.2:1b`, 기능에 `thinking` 없음): `none`과 값 없음은 둘 다 그냥 답했고, `low`·`high`만 400(`does not support thinking`)이었다. 그래서 생각을 끈 기본값(`none`)은 생각 없는 모델에도 그대로 쓸 수 있고, `LOCAL_THINKING=true`만 thinking 모델에 켜야 한다(`llm.ask`로도 같은 결과). 비교로 `qwen3.5:4b`는 값을 빼거나 `low`·`high`면 생각만 하다 상한(200토큰)에 걸려 빈 답이었고 `none`이면 바로 답했다
    - 로컬로 넘기기 (2026-12-11, `FALLBACK_PROVIDER=local`): 같은 회사 모델이 다 막히면 마지막에 로컬 모델로 넘긴다. `chat`은 Claude·Gemini 기록(도구 호출·결과 포함)을 OpenAI 형식으로 바꿔 보내고, 한 번 넘긴 대화는 로컬 메시지가 기록에 남는 동안 로컬로 계속 간다(되바꾸지 않으려고). Claude 주소를 닫힌 포트로 바꿔 연결 실패를 만들고 `gemma4:12b`로 확인했다. `wf-graph` "9월 판매 상위 3개"는 첫 호출에서 한 번 넘긴 뒤 클라우드를 다시 거치지 않고 도구 4번 → 정답(원두 17, 이어폰 14, 배터리 7), `rag-ask` "연차는 며칠이야?"도 출처 있는 맞는 답을 냈다. 클라우드 회사끼리(Claude ↔ Gemini)는 아직 넘기지 않는다
+
+7. **답 품질 다시 재기:** 답 점수(98%)는 문서 4개(청크 8개)일 때 잰 것이다. 그 뒤 문서를 30개로 늘리고 리랭킹·참조 따라가기를 넣었지만 검색(hit/MRR)만 쟀다. 참조 청크("○○ 문서를 따른다")와 가리킨 문서의 청크를 함께 받은 모델이 둘을 엮어 맞게 답하는지, 비슷한 규정이 늘어도 문서에 없는 질문 3개를 여전히 "찾지 못했다"고 답하는지 본다
+   - 준비(완료): 채점만 다른 회사로 보낼 수 있게 했다(`--judge-provider`, `JUDGE_PROVIDER`, `llm.ask(provider=...)`). 답은 질문마다 한 번이라 무료 등급(모델마다 하루 20회)으로는 37문항을 못 넘기고, 채점은 10개씩 묶어 4번이면 된다. 그래서 답은 로컬 모델, 채점은 Gemini로 나눈다. 회사가 다르니 자기 답에 후해지는 문제도 줄어든다
+   - 잴 것(MiniLM 색인, 청크 400/80, hybrid, k=4, 답 `gemma4:12b` 생각 끔, 채점 `gemini-3.8-flash`): 참조 따라가기 끔 / 켬 / 켬 + 리랭킹. 세 번이면 채점 호출 12번으로 하루 한도 안이다
+     ```powershell
+     $env:LLM_PROVIDER="local"; $env:LOCAL_MODEL="gemma4:12b"
+     uv run rag-eval -k 4 --judge-provider gemini --judge-model gemini-3.8-flash --no-follow-refs
+     uv run rag-eval -k 4 --judge-provider gemini --judge-model gemini-3.8-flash
+     uv run rag-eval -k 4 --judge-provider gemini --judge-model gemini-3.8-flash --rerank
+     ```
+   - 결과는 「답 품질 다시 재기」 섹션으로 정리한다(유형별 답 점수, 틀린 질문과 이유)
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

@@ -43,8 +43,15 @@ LOCAL_BASE_URL = os.getenv("LOCAL_BASE_URL") or "http://localhost:11434/v1"  # O
 # 로컬 thinking 모델은 보내지 않아도 생각부터 해서 CPU에서는 몇 배 느리다. 기본은 끈다
 LOCAL_THINKING = os.getenv("LOCAL_THINKING", "").strip().lower() in ("1", "true", "yes", "on")
 
-# CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL / LOCAL_MODEL 로 바꿀 수 있다
-MODEL = os.getenv(f"{PROVIDER.upper()}_MODEL") or _DEFAULT_MODELS[PROVIDER]
+PROVIDERS = tuple(_DEFAULT_MODELS)
+
+
+def default_model(provider: str) -> str:
+    """provider의 모델. CLAUDE_MODEL / GEMINI_MODEL / OPENAI_MODEL / LOCAL_MODEL 로 바꿀 수 있다."""
+    return os.getenv(f"{provider.upper()}_MODEL") or _DEFAULT_MODELS[provider]
+
+
+MODEL = default_model(PROVIDER)
 
 # 모델이 한도·서버 오류로 막히면 같은 회사의 이 모델들로 차례로 넘긴다.
 # GEMINI_FALLBACK_MODELS 처럼 쉼표로 적고, 빈 값이면 넘기지 않는다.
@@ -63,7 +70,7 @@ if FALLBACK_PROVIDER not in ("", "local"):
     )
 if PROVIDER == "local":
     FALLBACK_PROVIDER = ""  # 이미 로컬이다
-LOCAL_FALLBACK_MODEL = os.getenv("LOCAL_MODEL") or _DEFAULT_MODELS["local"]
+LOCAL_FALLBACK_MODEL = default_model("local")
 
 log = logging.getLogger(__name__)
 
@@ -165,14 +172,21 @@ def ask(
     max_tokens: int = 16000,
     schema: dict[str, Any] | None = None,
     model: str | None = None,
+    provider: str | None = None,
 ) -> str:
     """프롬프트 하나를 보내고 답 텍스트를 돌려준다.
 
     effort: low | medium | high | xhigh | max. 간단한 분류는 low, 답변은 medium.
     schema: JSON Schema를 주면 그 형식에 맞는 JSON 문자열로만 답한다.
-    model: 이 호출만 다른 모델로 (예: 채점용). 없으면 MODEL. 같은 회사 모델이어야 한다.
+    model: 이 호출만 다른 모델로 (예: 채점용). 없으면 MODEL, 다른 회사면 그 회사의 default_model.
+    provider: 이 호출만 다른 회사로 (예: 답은 로컬, 채점은 Gemini). 없으면 PROVIDER.
+              다른 회사로 보낸 호출은 FALLBACK_MODELS(PROVIDER의 모델)로 넘기지 않는다.
     """
-    model = model or MODEL
+    provider = provider or PROVIDER
+    if provider not in PROVIDERS:
+        raise ValueError(f"provider는 {', '.join(PROVIDERS)} 중 하나여야 합니다: {provider!r}")
+    other = provider != PROVIDER  # 이 호출만 다른 회사로
+    model = model or (default_model(provider) if other else MODEL)
     messages = [{"role": "system", "content": system}] if system else []
     messages.append({"role": "user", "content": prompt})
     with tracing.observe(
@@ -181,15 +195,19 @@ def ask(
         model=model,
         model_parameters={"effort": effort, "max_tokens": max_tokens, "json": schema is not None},
         input=messages,
-        metadata={"provider": PROVIDER},
+        metadata={"provider": provider},
     ) as gen:
 
         def once(m: str) -> str:
-            if PROVIDER == "gemini":
+            if provider == "gemini":
                 return _gemini_ask(prompt, system, effort, max_tokens, schema, m, gen)
-            if PROVIDER in _OPENAI_COMPATIBLE:
-                return _openai_ask(messages, effort, max_tokens, schema, m, gen)
+            if provider in _OPENAI_COMPATIBLE:
+                target = provider if other else None
+                return _openai_ask(messages, effort, max_tokens, schema, m, gen, provider=target)
             return _claude_ask(prompt, system, effort, max_tokens, schema, m, gen)
+
+        if other:
+            return once(model)
 
         def local(m: str) -> str:
             return _openai_ask(messages, effort, max_tokens, schema, m, gen, provider="local")
@@ -936,19 +954,27 @@ def _new_local_client() -> Any:
 
 
 _local_client: Any = None
+_cloud_openai_client: Any = None
 
 
 def _client(provider: str | None) -> Any:
     """provider(없으면 PROVIDER)의 OpenAI 호환 클라이언트.
 
-    클라우드 회사에서 로컬로 넘겼을 때는 PROVIDER와 다른 로컬 클라이언트가 따로 필요하다.
+    클라우드 회사에서 로컬로 넘겼거나, 호출 하나만 다른 회사로 보낼 때(ask의 provider)는
+    PROVIDER와 다른 클라이언트가 따로 필요하다.
     """
+    global _local_client, _cloud_openai_client
     if provider in (None, PROVIDER):
         return _openai()
-    global _local_client
-    if _local_client is None:
-        _local_client = _new_local_client()
-    return _local_client
+    if provider == "local":
+        if _local_client is None:
+            _local_client = _new_local_client()
+        return _local_client
+    if _cloud_openai_client is None:  # PROVIDER가 local인데 이 호출만 OpenAI로
+        import openai
+
+        _cloud_openai_client = openai.OpenAI(max_retries=3)
+    return _cloud_openai_client
 
 
 def _is_local(provider: str | None) -> bool:
