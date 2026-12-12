@@ -120,7 +120,8 @@ _SPACES = re.compile(r"\s+")
 def missing_values(text: str, values: Sequence[Any]) -> list[Any]:
     """text에 나오지 않는 값들.
 
-    숫자는 천 단위 쉼표를 무시하고, 앞뒤에 숫자가 붙지 않아야 나온 것으로 본다(17 ≠ 170).
+    숫자는 천 단위 쉼표를 무시하고, 다른 숫자의 일부가 아니어야 나온 것으로 본다
+    (17 ≠ 170, 10 ≠ 10.5). 문장 끝 마침표("10개다.", "10.")는 괜찮다.
     문자열은 공백을 무시하고 찾는다("원두 1kg" = "원두1kg").
     """
     plain = _THOUSANDS.sub("", text)
@@ -130,7 +131,8 @@ def missing_values(text: str, values: Sequence[Any]) -> list[Any]:
         if isinstance(value, bool) or not isinstance(value, int | float):
             found = _SPACES.sub("", str(value)) in squashed
         else:
-            found = re.search(rf"(?<![\d.]){re.escape(str(value))}(?![\d])", plain) is not None
+            pattern = rf"(?<![\d.]){re.escape(str(value))}(?!\d|\.\d)"
+            found = re.search(pattern, plain) is not None
         if not found:
             missing.append(value)
     return missing
@@ -157,8 +159,25 @@ def grade(item: Item, expected: list[Any], answer: str, records: Sequence[ToolRe
         return result
     result.missing = missing_values(answer, expected)
     result.verdict = "wrong" if result.missing else "correct"
-    result.sql_match = any(not r.failed and not missing_values(r.text, expected) for r in sql_calls)
+    result.sql_match = any(not r.failed and _rows_cover(r.text, expected) for r in sql_calls)
     return result
+
+
+def _rows_cover(text: str, expected: Sequence[Any]) -> bool:
+    """run_sql 결과(JSON)의 행 값에 정답 값이 모두 있는지. 열 이름·row_count는 보지 않는다."""
+    try:
+        rows = json.loads(text)["rows"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    cells = [_cell_key(v) for row in rows for v in row]
+    return all(_cell_key(v) in cells for v in expected)
+
+
+def _cell_key(value: Any) -> Any:
+    """같은 값끼리 같게: 10과 10.0, "원두 1kg"과 "원두1kg"."""
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value)
+    return _SPACES.sub("", str(value))
 
 
 def recording(tools: list[AgentTool], records: list[ToolRecord]) -> list[AgentTool]:

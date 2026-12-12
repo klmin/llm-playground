@@ -72,6 +72,9 @@ def test_숫자는_쉼표를_무시하고_다른_숫자의_일부면_안_찾은_
     assert ev.missing_values("17개", [17]) == []
     assert ev.missing_values("170개, 2017년", [17]) == [17]
     assert ev.missing_values("1.5배", [5]) == [5]
+    assert ev.missing_values("상품은 10.5종류", [10]) == [10]
+    assert ev.missing_values("상품은 10종류. 끝", [10]) == []
+    assert ev.missing_values("모두 10.", [10]) == []
     assert ev.missing_values("원두1kg 17", ["원두 1kg", 17]) == []
     assert ev.missing_values("12만 9천 원", [129000]) == [129000]
 
@@ -89,6 +92,13 @@ def test_답에_값이_다_있어야_맞고_SQL_결과_일치는_따로_본다()
     assert right.verdict == "correct" and right.sql_match
     assert right.tool_calls == 2 and right.sql_errors == 1
     assert right.sql == ["SELEC", "SELECT ..."]
+
+    # 행 값이 아닌 곳(열 이름, row_count)에 나온 숫자는 일치로 보지 않는다
+    meta_only = record(
+        "SELECT price ...", '{"columns": ["price"], "rows": [[89000]], "row_count": 17}'
+    )
+    assert not ev.grade(item, [17], "?", [meta_only]).sql_match
+    assert not ev.grade(item, [17], "?", [record("SELECT", "깨진 JSON")]).sql_match
 
     # SQL은 맞았는데 답에 옮기다 틀렸다
     wrong = ev.grade(item, ["원두 1kg", 17], "원두 1kg이 16개", [ok_sql])
