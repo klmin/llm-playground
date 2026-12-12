@@ -193,3 +193,21 @@ def test_잴_질문이_없으면_통과시키지_않는다():
     # 근거 있는 질문이 하나도 없거나 평가가 비면 점수가 None이다. 조용히 통과하면 안 된다
     assert check_thresholds({"전체": {"hit_rate": None, "mrr": None}}, min_hit=0.5) != []
     assert check_thresholds({}, min_mrr=0.5) != []
+
+
+def test_채점은_지정한_회사와_모델로_보낸다(monkeypatch):
+    items = [Item("0", "single", "q", "a", ["근거"])]
+    seen = {}
+
+    def fake_ask_json(prompt, schema, **kwargs):
+        seen.update(kwargs)
+        return {"grades": [{"id": "0", "verdict": "partial", "reason": "일부"}]}
+
+    monkeypatch.setattr(ev, "answer", lambda *a, **kw: ("답", fake_hits("근거 있음")))
+    monkeypatch.setattr(llm, "ask_json", fake_ask_json)
+    results = ev.evaluate(
+        items, k=2, with_judge=True, judge_model="judge-model", judge_provider="gemini"
+    )
+
+    assert seen["provider"] == "gemini" and seen["model"] == "judge-model"
+    assert results[0].verdict == "partial"

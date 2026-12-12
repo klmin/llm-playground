@@ -243,6 +243,7 @@ uv run jobs-dlq --replay 0:0     # 원인을 고친 뒤 DLQ 파티션:offset으�
 ```powershell
 uv run rag-eval --no-judge          # 검색만 (LLM 호출 없음)
 uv run rag-eval                     # 검색 + 답 채점
+uv run rag-eval --judge-provider gemini       # 답은 LLM_PROVIDER, 채점만 Gemini (묶어 보내 37문항에 4번)
 uv run rag-eval --no-judge --search vector   # 검색 방식 비교 (vector | keyword | hybrid, 기본 hybrid)
 uv run rag-ingest --size 200 --overlap 40    # 청크 크기를 바꿔 다시 색인
 ```
@@ -260,6 +261,8 @@ uv run rag-ingest --size 200 --overlap 40    # 청크 크기를 바꿔 다시 �
 | 검색 hit@k | 답에 필요한 근거 문구(`evidence`)가 상위 k개 발췌 안에 모두 있는 비율. 청크를 어떻게 잘랐는지와 상관없이 잰다 |
 | MRR | 근거가 몇 번째에 나왔는지(1위면 1, 2위면 0.5 …)의 평균. 높을수록 앞쪽에서 찾음 |
 | 답 점수 | 다른 LLM이 기대 답과 비교해 correct 1 / partial 0.5 / wrong 0으로 채점한 평균 |
+
+채점은 답한 모델과 다른 모델로 한다(`JUDGE_MODEL`, 회사까지 바꾸려면 `JUDGE_PROVIDER`·`--judge-provider`). 답은 질문마다 한 번씩 부르지만 채점은 10개씩 묶어 보내므로, Gemini 무료 등급(모델마다 하루 20회)이면 답은 로컬 모델로, 채점은 Gemini로 나누는 것이 맞다.
 
 결과는 `eval-results/`에 설정(k, 모델, 임베딩)과 함께 JSON으로 남는다. 무엇이든 바꾸고 다시 돌려 숫자로 비교한다.
 

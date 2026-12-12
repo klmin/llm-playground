@@ -11,6 +11,9 @@
     uv run rag-eval --no-judge -k 2 --min-hit 0.64 --min-mrr 0.57  # 기준 미달이면 종료 코드 1 (CI)
 
 채점은 답한 모델과 다른 모델로 하는 게 좋다(자기 답에 후해지기 쉽다): .env의 JUDGE_MODEL.
+회사도 나눌 수 있다(JUDGE_PROVIDER). 답은 로컬 모델로, 채점은 묶어서 보내 호출이 적으니 Gemini로:
+
+    LLM_PROVIDER=local uv run rag-eval --judge-provider gemini   # 37문항이면 채점 호출 4번
 
 결과는 eval-results/ 에 JSON으로 남는다 (git 제외). 문서를 바꿨으면 먼저 rag-ingest 한다.
 """
@@ -171,7 +174,9 @@ CASE = """<case id="{id}">
 </case>"""
 
 
-def judge_batch(pairs: list[tuple[Item, str]], model: str | None) -> dict[str, dict[str, str]]:
+def judge_batch(
+    pairs: list[tuple[Item, str]], model: str | None, provider: str | None = None
+) -> dict[str, dict[str, str]]:
     """(질문, 모델 답) 여러 개를 한 번에 채점해 id별 결과를 돌려준다. 빠진 id는 결과에 없다."""
     cases = "\n".join(
         CASE.format(
@@ -182,7 +187,13 @@ def judge_batch(pairs: list[tuple[Item, str]], model: str | None) -> dict[str, d
         )
         for item, model_answer in pairs
     )
-    data = llm.ask_json(JUDGE_PROMPT.format(cases=cases), JUDGE_SCHEMA, effort="low", model=model)
+    data = llm.ask_json(
+        JUDGE_PROMPT.format(cases=cases),
+        JUDGE_SCHEMA,
+        effort="low",
+        model=model,
+        provider=provider,
+    )
     wanted = {item.id for item, _ in pairs}
     return {g["id"]: g for g in data.get("grades", []) if g.get("id") in wanted}
 
@@ -196,6 +207,7 @@ def evaluate(
     rerank: bool = False,
     session_id: str | None = None,
     follow_refs: bool = True,
+    judge_provider: str | None = None,
 ) -> list[Result]:
     """질문마다 검색(과 답)을 하고, 답은 마지막에 묶어서 채점한다.
 
@@ -222,7 +234,7 @@ def evaluate(
         results.append(result)
 
     if with_judge:
-        _grade(items, results, judge_model, session_id)
+        _grade(items, results, judge_model, session_id, judge_provider)
     return results
 
 
@@ -264,7 +276,11 @@ def _score_retrieval(item: Item, result: Result) -> None:
 
 
 def _grade(
-    items: list[Item], results: list[Result], judge_model: str | None, session_id: str | None
+    items: list[Item],
+    results: list[Result],
+    judge_model: str | None,
+    session_id: str | None,
+    judge_provider: str | None = None,
 ) -> None:
     by_id = {i.id: i for i in items}
     todo = [r for r in results if r.answer is not None]
@@ -272,7 +288,8 @@ def _grade(
         batch = todo[start : start + JUDGE_BATCH]
         try:
             with tracing.trace("rag-eval.judge", session_id=session_id):
-                grades = judge_batch([(by_id[r.id], r.answer or "") for r in batch], judge_model)
+                pairs = [(by_id[r.id], r.answer or "") for r in batch]
+                grades = judge_batch(pairs, judge_model, judge_provider)
         except (llm.LLMError, json.JSONDecodeError) as e:
             # 채점이 실패한 묶음은 요약에서 빠진다. 다음 묶음은 계속한다
             for r in batch:
@@ -394,9 +411,15 @@ def main() -> None:
     parser.add_argument("--min-mrr", type=float, help="전체 MRR이 이보다 낮으면 실패 (0~1)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수만 (호출 한도가 빠듯할 때)")
     parser.add_argument(
+        "--judge-provider",
+        choices=llm.PROVIDERS,
+        default=os.getenv("JUDGE_PROVIDER") or llm.PROVIDER,
+        help="채점할 회사 (기본: .env의 JUDGE_PROVIDER, 없으면 답한 회사 LLM_PROVIDER)",
+    )
+    parser.add_argument(
         "--judge-model",
         default=os.getenv("JUDGE_MODEL"),
-        help="채점 모델 (기본: .env의 JUDGE_MODEL, 없으면 답한 모델과 같음)",
+        help="채점 모델 (기본: .env의 JUDGE_MODEL, 없으면 채점할 회사의 기본 모델)",
     )
     args = parser.parse_args()
 
@@ -406,12 +429,14 @@ def main() -> None:
     # 폴백을 끄고, 한도에 걸리면 지금처럼 거기서 멈춘다
     llm.FALLBACK_MODELS = []
     llm.FALLBACK_PROVIDER = ""  # 로컬 모델로도 넘기지 않는다
-    judge_model = args.judge_model or llm.MODEL
+    judge_provider = args.judge_provider
+    judge_model = args.judge_model or llm.default_model(judge_provider)
     chunking = chunk_settings()
     rerank = f" + 리랭킹({rerank_model()})" if args.rerank else ""
     rerank += " + 참조 따라가기" if args.follow_refs else ""
     print(f"질문 {len(items)}개, k={args.k}, 검색 {args.search}{rerank}, 청크 {chunking}", end="")
-    print(f", 답 {llm.MODEL} / 채점 {judge_model}" if with_judge else ", 검색만")
+    judge = f"{judge_provider} {judge_model}"
+    print(f", 답 {llm.PROVIDER} {llm.MODEL} / 채점 {judge}" if with_judge else ", 검색만")
     # 트레이싱을 켰으면 Langfuse에서 이 ID(세션)로 이번 평가의 트레이스를 모아 본다
     session_id = f"rag-eval-{datetime.now():%Y%m%d-%H%M%S}"
     results = evaluate(
@@ -423,6 +448,7 @@ def main() -> None:
         args.rerank,
         session_id,
         follow_refs=args.follow_refs,
+        judge_provider=judge_provider,
     )
     summary = summarize(items, results)
     print_summary(summary, args.k)
@@ -440,6 +466,7 @@ def main() -> None:
         "judge": with_judge,
         "provider": llm.PROVIDER if with_judge else None,
         "model": llm.MODEL if with_judge else None,
+        "judge_provider": judge_provider if with_judge else None,
         "judge_model": judge_model if with_judge else None,
         "embedding_model": os.getenv("EMBEDDING_MODEL") or "chroma-default",
         "trace_session": session_id if tracing.client() else None,
