@@ -1,6 +1,6 @@
 # 진행 기록
 
-마지막 정리: 2026-12-12 (답 채점을 다른 회사 모델로 나누기)
+마지막 정리: 2026-12-12 (text-to-SQL 평가 세트)
 
 ## 지금까지 한 것
 
@@ -27,6 +27,7 @@
 | [#28](https://github.com/klmin/llm-playground/pull/28) | 생각 없는 로컬 모델에도 `reasoning_effort=none`을 보내도 됨을 확인 |
 | [#29](https://github.com/klmin/llm-playground/pull/29) | 구어체 질문: 큰 임베딩(bge-m3)과 query rewrite 비교 |
 | [#30](https://github.com/klmin/llm-playground/pull/30) | 참조 따라가기(`rag/references.py`), 기본으로 켬 |
+| [#31](https://github.com/klmin/llm-playground/pull/31) | 답 채점만 다른 회사 모델로 보내기(`rag-eval --judge-provider`) |
 
 두 PR 모두 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 리뷰에서 배운 것:
 
@@ -276,6 +277,16 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
      uv run rag-eval -k 4 --judge-provider gemini --judge-model gemini-3.8-flash --rerank
      ```
    - 결과는 「답 품질 다시 재기」 섹션으로 정리한다(유형별 답 점수, 틀린 질문과 이유)
+
+8. **text-to-SQL 평가 세트:** `shop-mcp`는 질문 3개를 손으로 확인한 것이 전부라, 모델(qwen3.5·gemma4), 생각 켬/끔, `list_tables` 변경을 비교할 때마다 정답을 사람이 맞춰 봐야 했다
+   - 준비(완료): `shop-eval`과 `data/eval/sql.jsonl` 17문항(README 「text-to-SQL 평가」). LLM 채점 없이 정답 SQL 실행 결과로 채점해 무료 등급 한도를 쓰지 않는다. 지표: 정확도, SQL 결과 일치(SQL은 맞고 답을 옮기다 틀렸는지 가른다), 오류(상한 도달), 도구 호출·SQL 오류 수, 시간
+   - 질문을 고를 때 본 것: "9월 상위 3개"는 취소를 넣으면 3위가 보조 배터리(7) → 텀블러(8)로 바뀐다. 그래서 질문에 조건을 적었다. "주문이 가장 많은 고객"은 정하준·김민준이 18건 동점이라, 둘 다 말하는지 보는 문항(tie-01)으로 남겼다
+   - 잴 것: `qwen3.5:4b` 생각 끔 / 켬, `gemma4:12b` 생각 끔. 실제 Gemini도 하루 한도 안이면(질문당 모델 호출 2~4번이라 17문항이면 넘는다) `--limit`로 나눠 돈다
+     ```powershell
+     $env:LLM_PROVIDER="local"; $env:LOCAL_MODEL="qwen3.5:4b"; uv run shop-eval
+     $env:LOCAL_THINKING="true"; uv run shop-eval
+     $env:LOCAL_THINKING=""; $env:LOCAL_MODEL="gemma4:12b"; uv run shop-eval
+     ```
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

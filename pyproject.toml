@@ -38,6 +38,7 @@ jobs-worker = "playground.jobs.worker:main"
 jobs-dlq = "playground.jobs.dlq:main"
 tickets-mcp = "playground.tickets.server:main"
 shop-mcp = "playground.shop.server:main"
+shop-eval = "playground.shop.eval:main"
 
 [dependency-groups]
 dev = [

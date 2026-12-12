@@ -427,8 +427,8 @@ def main() -> None:
     with_judge = not args.no_judge
     # 점수를 모델끼리 비교하는 실험이라, 한도에 걸려 다른 모델로 넘어간 답·채점이 섞이면 안 된다.
     # 폴백을 끄고, 한도에 걸리면 지금처럼 거기서 멈춘다
-    llm.FALLBACK_MODELS = []
-    llm.FALLBACK_PROVIDER = ""  # 로컬 모델로도 넘기지 않는다
+    # (같은 회사 모델, 로컬, Claude 서버 측 폴백 모두)
+    llm.disable_fallbacks()
     judge_provider = args.judge_provider
     judge_model = args.judge_model or llm.default_model(judge_provider)
     chunking = chunk_settings()

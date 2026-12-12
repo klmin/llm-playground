@@ -70,6 +70,22 @@ if FALLBACK_PROVIDER not in ("", "local"):
     )
 if PROVIDER == "local":
     FALLBACK_PROVIDER = ""  # 이미 로컬이다
+# Claude 서버 측 폴백(_fallback_params). 평가처럼 한 모델만 재야 할 때 disable_fallbacks로 끈다
+SERVER_FALLBACK = True
+
+
+def disable_fallbacks() -> None:
+    """다른 모델로 넘기는 길을 모두 끈다: 같은 회사 모델, 로컬, Claude 서버 측 폴백.
+
+    점수를 모델끼리 비교하는 평가(rag-eval, shop-eval)에서 다른 모델의 답이 섞이지 않게 쓴다.
+    막히면 넘기지 않고 오류(RateLimitError 등)가 그대로 난다.
+    """
+    global FALLBACK_MODELS, FALLBACK_PROVIDER, SERVER_FALLBACK
+    FALLBACK_MODELS = []
+    FALLBACK_PROVIDER = ""
+    SERVER_FALLBACK = False
+
+
 LOCAL_FALLBACK_MODEL = default_model("local")
 
 log = logging.getLogger(__name__)
@@ -578,7 +594,7 @@ def _claude() -> Any:
 
 
 def _fallback_params(model: str) -> dict[str, Any]:
-    if model not in _FALLBACK_MODELS:
+    if not SERVER_FALLBACK or model not in _FALLBACK_MODELS:
         return {}
     return {"betas": [_FALLBACK_BETA], "fallbacks": "default"}
 
