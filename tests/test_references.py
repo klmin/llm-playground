@@ -92,3 +92,15 @@ def test_같은_제목이_여럿인데_같은_폴더에_없으면_고르지_않�
     # 하나뿐이면 다른 폴더라도 따라간다
     assert pick_target([("/b", "b/sec.md")], "/a") == "b/sec.md"
     assert pick_target([], "/a") is None
+
+
+def test_k개가_채워지면_남은_참조는_찾지_않는다():
+    pointer = hit("equip.md", "보안은 정보보안 규정 문서를, 근무는 사내 근무 규정 문서를 따른다")
+    asked = []
+
+    def find(path):
+        asked.append(path)
+        return hit(path, id_=f"{path}#0")
+
+    assert [h.source for h in follow([pointer], 2, TITLES, locate, find)] == ["equip.md", "sec.md"]
+    assert asked == ["sec.md"]

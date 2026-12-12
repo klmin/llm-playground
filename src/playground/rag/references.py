@@ -93,4 +93,6 @@ def follow(
             if found is not None and found.id not in ids:
                 ids.add(found.id)
                 out.append(found)
-    return out[:k]
+                if len(out) >= k:  # 채워졌으면 남은 참조는 찾지 않는다 (찾을 때마다 검색 한 번)
+                    return out
+    return out
