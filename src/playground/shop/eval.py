@@ -121,7 +121,8 @@ def missing_values(text: str, values: Sequence[Any]) -> list[Any]:
     """text에 나오지 않는 값들.
 
     숫자는 천 단위 쉼표를 무시하고, 다른 숫자의 일부가 아니어야 나온 것으로 본다
-    (17 ≠ 170, 10 ≠ 10.5). 문장 끝 마침표("10개다.", "10.")는 괜찮다.
+    (17 ≠ 170, 10 ≠ 10.5). 소수부가 모두 0이면 같은 값이다("129,000.00원" = 129000).
+    문장 끝 마침표("10개다.", "10.")는 괜찮다.
     문자열은 공백을 무시하고 찾는다("원두 1kg" = "원두1kg").
     """
     plain = _THOUSANDS.sub("", text)
@@ -131,7 +132,7 @@ def missing_values(text: str, values: Sequence[Any]) -> list[Any]:
         if isinstance(value, bool) or not isinstance(value, int | float):
             found = _SPACES.sub("", str(value)) in squashed
         else:
-            pattern = rf"(?<![\d.]){re.escape(str(value))}(?!\d|\.\d)"
+            pattern = rf"(?<![\d.]){re.escape(str(value))}(?:\.0+)?(?!\d|\.\d)"
             found = re.search(pattern, plain) is not None
         if not found:
             missing.append(value)
@@ -306,8 +307,7 @@ def main() -> None:
 
     items = load_items(args.questions)[: args.limit]
     # 모델끼리 비교하는 실험이라 다른 모델로 넘어간 답이 섞이면 안 된다 (rag-eval과 같음)
-    llm.FALLBACK_MODELS = []
-    llm.FALLBACK_PROVIDER = ""
+    llm.disable_fallbacks()
     db.create(args.db)
     thinking = f", 생각 {'켬' if llm.LOCAL_THINKING else '끔'}" if llm.PROVIDER == "local" else ""
     print(f"질문 {len(items)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, max_turns {args.max_turns}")

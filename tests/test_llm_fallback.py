@@ -241,3 +241,13 @@ def test_평가는_폴백을_끈다(monkeypatch):
     with pytest.raises(SystemExit):
         rag_eval.main()
     assert seen == [[]]  # 다른 모델의 답·채점이 섞이면 점수를 비교할 수 없다
+
+
+def test_disable_fallbacks는_모든_폴백_경로를_끈다(monkeypatch):
+    monkeypatch.setattr(llm, "FALLBACK_PROVIDER", "local")
+    monkeypatch.setattr(llm, "SERVER_FALLBACK", True)
+    assert llm._fallback_params("claude-opus-5-5")  # 켜져 있으면 서버 측 폴백을 보낸다
+
+    llm.disable_fallbacks()
+    assert llm.FALLBACK_MODELS == [] and llm.FALLBACK_PROVIDER == ""
+    assert llm._fallback_params("claude-opus-5-5") == {}

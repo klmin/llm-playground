@@ -75,6 +75,8 @@ def test_숫자는_쉼표를_무시하고_다른_숫자의_일부면_안_찾은_
     assert ev.missing_values("상품은 10.5종류", [10]) == [10]
     assert ev.missing_values("상품은 10종류. 끝", [10]) == []
     assert ev.missing_values("모두 10.", [10]) == []
+    assert ev.missing_values("기계식 키보드: 129,000.00원", [129000]) == []
+    assert ev.missing_values("10.05개", [10]) == [10]
     assert ev.missing_values("원두1kg 17", ["원두 1kg", 17]) == []
     assert ev.missing_values("12만 9천 원", [129000]) == [129000]
 
