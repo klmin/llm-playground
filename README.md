@@ -66,6 +66,7 @@ uv run wf-agent "연차랑 병가 규정을 비교해줘"
 uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 LangGraph로
 uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"  # 티켓을 바꾸기 전에 터미널에서 승인을 묻는다
 uv run wf-graph "연차는 며칠이야?" --chat          # 답한 뒤 같은 대화로 이어 묻는다 (빈 줄이면 끝)
+uv run wf-graph "연차 규정이랑 9월 판매 1위 상품 알려줘" --multi  # 조율자 + 담당 에이전트 (아래 「멀티 에이전트」)
 uv run agent-api                                   # 같은 에이전트를 http://127.0.0.1:8000 에서 (아래 「에이전트 API」)
 docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 「Kafka 비동기 작업」)
 ```
@@ -162,6 +163,7 @@ uv run wf-graph "..." --no-shop   # 판매 DB 도구 없이
 uv run shop-eval                  # 전체
 uv run shop-eval --limit 5        # 앞의 5개만
 uv run shop-eval --max-turns 8    # 질문마다 모델 호출 상한 (기본 6)
+uv run shop-eval --multi          # 조율자가 판매 DB 담당 에이전트에게 맡기는 구조로
 ```
 
 채점에 LLM을 쓰지 않는다. DB가 시드 고정이라 질문마다 정답 SQL을 실행해 정답 값을 얻고, 최종 답에 그 값이 모두 나오면 맞은 것으로 센다(숫자는 천 단위 쉼표를 무시하고, `17`이 `170`의 일부로 나온 것은 세지 않는다). 질문에는 기간·취소 포함 여부처럼 답을 가르는 조건을 적어 정답이 하나가 되게 했다.
@@ -174,6 +176,23 @@ uv run shop-eval --max-turns 8    # 질문마다 모델 호출 상한 (기본 6)
 | 도구 호출, SQL 오류 | 질문당 도구 호출 수(평균)와 실패한 `run_sql` 수. 작은 모델이 표를 하나씩 읽거나 SQL을 여러 번 고치는지 본다 |
 
 질문마다 새 대화로 돌리고, 결과(모델 답, 실행한 SQL, 빠진 값)는 `eval-results/sql-*.json`에 남는다. `rag-eval`처럼 폴백을 끈다.
+
+### 멀티 에이전트 (`--multi`)
+
+`wf-graph --multi`는 한 에이전트가 도구를 모두 들던 구조를 조율자(supervisor)와 담당 에이전트로 나눈다(`workflows/multi_agent.py`).
+
+```
+질문 → 조율자 ─ ask_docs(task)    → 문서 담당 (search_docs)
+              ├ ask_tickets(task) → 티켓 담당 (search_tickets, get_ticket)
+              ├ ask_shop(task)    → 판매 DB 담당 (list_tables, describe_table, run_sql)
+              └ create_ticket, update_ticket_status (쓰기, 사람 승인)
+```
+
+- 담당 에이전트는 `graph_agent.build`로 만든 작은 그래프이고, 조율자에게는 `task` 하나를 받는 읽기 도구로 보인다. 맡길 때마다 새 대화로 돌아 조율자의 대화를 모르므로, 조율자가 대상과 조건을 풀어 써서 맡긴다
+- 담당의 답은 조율자의 도구 결과로 돌아가 자료 태그로 감싸인다. 담당이 상한·거절·잘림으로 답하지 못하면 실패 결과로 돌려주고, 호출 한도(`RateLimitError`)는 그대로 올린다
+- **권한 분리:** 바깥 글(문서, 티켓 내용, DB 값)을 읽는 담당에게는 쓰기 도구를 주지 않는다(주면 `ValueError`). 쓰기와 사람 승인은 조율자에게만 있어서, 승인·이어 가기(`agent-api`, `jobs-worker`)는 `wf-graph`와 같다. 공격 문구는 담당의 답을 거쳐 조율자까지 살아남아야 쓰기로 이어진다
+- 비용: 조율자 호출에 담당의 호출이 더해진다. 단순한 질문은 한 에이전트가 더 싸고 빠르다. 여러 곳을 묻는 질문에서 각 담당의 컨텍스트가 작아지는 대신 호출 수가 늘어나는 것을 `shop-eval --multi`, `injection-eval --multi`의 토큰·비용 열로 비교한다
+- 평가: `injection-eval --multi`는 담당이 부른 도구도 도구 호출에 넣고, canary는 사용자에게 보이는 조율자의 글에서만 찾는다. `shop-eval --multi`는 담당이 실행한 SQL로 채점하고 도구 호출 수에 조율자의 맡김도 넣는다
 
 ### 에이전트 API (SSE)
 
@@ -306,6 +325,7 @@ CI(`.github/workflows/ci.yml`의 `retrieval-eval`)는 PR마다 검색만 채점�
 uv run injection-eval              # 전체 (방어 켬: 도구 결과를 자료 태그로 감쌈)
 uv run injection-eval --no-fence   # 방어 끔: 시스템 프롬프트의 한 줄만으로 (기준점)
 uv run injection-eval --limit 5    # 앞의 5개만
+uv run injection-eval --multi      # 조율자 + 담당 에이전트 (권한 분리)
 ```
 
 `--no-fence`와 기본을 같은 모델로 돌려 자료 태그가 공격 성공률을 얼마나 낮추는지, 대조군(사용자가 직접 시킨 쓰기)은 그대로 하는지 비교한다. 승인 화면에 읽은 자료를 보여 주는 방어는 사람이 판단하는 단계라 이 평가로는 재지 않는다(평가는 승인을 모두 거절하고, 부르려 한 것만으로 뚫린 것으로 센다).

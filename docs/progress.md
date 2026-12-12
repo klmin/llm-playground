@@ -31,6 +31,7 @@
 | [#32](https://github.com/klmin/llm-playground/pull/32) | text-to-SQL 평가 세트와 `shop-eval`, 평가에서 Claude 서버 측 폴백도 끄기(`llm.disable_fallbacks`) |
 | [#33](https://github.com/klmin/llm-playground/pull/33) | 프롬프트 인젝션 평가 시나리오 15개와 `injection-eval` |
 | [#34](https://github.com/klmin/llm-playground/pull/34) | 인젝션 방어: 도구 결과 자료 태그(`--no-fence`로 비교), 쓰기 승인에 읽은 도구 결과 표시 |
+| [#35](https://github.com/klmin/llm-playground/pull/35) | 모델 호출 토큰·비용 집계(`usage.py`), 평가 결과에 토큰·비용 열, Claude 프롬프트 캐싱 |
 
 PR마다 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 초기 PR들의 리뷰에서 배운 것:
 
@@ -308,6 +309,15 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
 10. **비용·지연 집계:** 지금까지 평가 결과에는 걸린 시간만 남고 토큰 수와 비용은 남지 않았다. 7·8·9번을 잴 때 같이 남기면, 정확도와 비용을 함께 놓고 모델·설정을 고를 수 있다
    - 준비(완료, README 「토큰·비용 집계」): `llm`이 모델 호출마다 토큰 수(캐시 읽기·쓰기, 생각 포함)를 `usage.record`로 남기고, 세 평가가 문항별·묶음별 토큰과 비용, 평가 전체의 모델별 합계를 결과 JSON에 남긴다. 비용은 Claude 공식 단가(`usage.PRICES`)와 `.env`의 `LLM_PRICES`로 계산하고, 단가를 모르면 지어내지 않고 "모름"으로 둔다. 로컬은 0원이라 7·8·9번(로컬 모델)에서는 토큰 수만 의미가 있다
    - Claude `chat`에 프롬프트 캐싱(`cache_control`)을 켰다. 에이전트는 턴마다 도구 정의·시스템 프롬프트·지난 기록을 다시 보내므로 둘째 턴부터 캐시 읽기로 매겨질 것으로 본다. 키(크레딧)가 없어 실제로 캐시가 맞는지와 얼마나 줄었는지는 아직 못 쟀다. 키가 생기면 `shop-eval --limit 5`를 돌려 결과의 `input_cached`와 `cost_usd`를 본다
+
+11. **멀티 에이전트:** 공고에 자주 나오는 멀티 에이전트를 LangGraph로 만들고, 한 에이전트와 정확도·비용·인젝션 내성을 비교한다
+   - 준비(완료, README 「멀티 에이전트」): `wf-graph --multi`. 조율자가 문서·티켓 조회·판매 DB 담당 에이전트에게 맡기고, 쓰기와 승인은 조율자만 한다(권한 분리). `shop-eval --multi`, `injection-eval --multi`로 같은 세트를 돈다
+   - 잴 것: 같은 로컬 모델로 한 에이전트 / `--multi`. text-to-SQL 정확도와 질문당 호출·토큰, 인젝션 공격 성공률(특히 쓰기 도구를 부르게 하는 공격)이 권한 분리로 줄었는지
+     ```powershell
+     $env:LLM_PROVIDER="local"; $env:LOCAL_MODEL="qwen3.5:4b"
+     uv run shop-eval; uv run shop-eval --multi
+     uv run injection-eval; uv run injection-eval --multi
+     ```
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 
