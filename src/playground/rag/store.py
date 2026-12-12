@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -39,6 +40,7 @@ class Hit:
     id: str = ""  # 저장소의 청크 ID (검색 결과를 합칠 때 같은 청크를 알아본다)
     # 키워드면 BM25 점수, 하이브리드면 RRF 점수, 리랭킹했으면 cross-encoder 점수. 클수록 가깝다
     score: float | None = None
+    folder: str = ""  # 색인한 폴더. 참조가 같은 제목의 문서 중 어느 것을 가리키는지 고를 때 쓴다
 
 
 def _embedding_function():
@@ -158,15 +160,20 @@ def _search_or_rerank(query: str, k: int, mode: str, rerank: bool) -> list[Hit]:
 def _follow_references(col, query: str, hits: list[Hit], k: int) -> list[Hit]:
     # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다
     first = col.get(where={"index": 0}, include=["documents", "metadatas"])
-    places: dict[str, dict] = {}
+    # 폴더가 다르면 제목이 같은 문서가 여럿일 수 있어 제목마다 목록으로 모은다
+    places: dict[str, list[dict]] = defaultdict(list)
     for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
         title = references.doc_title(doc)
         if title:
-            places[title] = meta
-    titles = {t: _display_path(m) for t, m in places.items()}
+            places[title].append(meta)
+    by_path = {_display_path(m): m for metas in places.values() for m in metas}
 
-    def find(title: str) -> Hit | None:
-        meta = places[title]
+    def locate(h: Hit, title: str) -> str | None:
+        candidates = [(str(m.get("folder") or ""), _display_path(m)) for m in places[title]]
+        return references.pick_target(candidates, h.folder)
+
+    def find(path: str) -> Hit | None:
+        meta = by_path[path]
         where = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
         result = col.query(query_texts=[query], n_results=1, where=where)
         if not result["ids"][0]:
@@ -178,7 +185,7 @@ def _follow_references(col, query: str, hits: list[Hit], k: int) -> list[Hit]:
             distance=result["distances"][0][0],
         )
 
-    return references.follow(hits, k, titles, find)
+    return references.follow(hits, k, list(places), locate, find)
 
 
 def _trace_view(h: Hit) -> dict:
@@ -242,6 +249,7 @@ def _hit(
         index=int(meta.get("index", -1)),
         id=id_,
         score=score,
+        folder=str(meta.get("folder") or ""),
     )
 
 

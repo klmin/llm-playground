@@ -209,3 +209,18 @@ def test_참조_따라가기는_가리킨_문서의_청크를_바로_뒤에_넣�
     hits = store.search("잃어버리면", k=2, mode="keyword")  # 기본으로 켜져 있다
     assert [h.source.rsplit("/", 1)[-1] for h in hits] == ["equip.md", "sec.md"]
     assert "보안팀" in hits[1].text
+
+
+def test_같은_제목의_문서가_폴더마다_있으면_참조한_청크의_폴더를_따라간다(tmp_path):
+    for name, rule in (("a", "1시간 안에 보안팀에 신고"), ("b", "다음 날까지 총무팀에 신고")):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "equip.md").write_text(
+            f"# 장비 안내 {name}\n\n잃어버리면 정보보안 규정 문서를 따른다.", encoding="utf-8"
+        )
+        (folder / "sec.md").write_text(f"# 정보보안 규정\n\n{rule}한다.", encoding="utf-8")
+        ingest(folder)
+
+    hits = store.search("장비 안내 a", k=2, mode="keyword")
+    assert [h.source.rsplit("/", 2)[-2:] for h in hits] == [["a", "equip.md"], ["a", "sec.md"]]
+    assert "보안팀" in hits[1].text

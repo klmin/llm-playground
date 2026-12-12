@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 # 제목 끝의 괄호 설명. "# 정보보안 규정 (연습용 예시 문서)" → "정보보안 규정"
 _TRAILING_NOTE = re.compile(r"\s*\([^()]*\)\s*$")
 
-# 문서 이름 → 그 문서 안에서 질문과 가장 가까운 청크 (없으면 None)
+# 참조 청크와 그 청크가 가리킨 제목 → 가리킨 문서의 출처 (정할 수 없으면 None)
+Locator = Callable[["Hit", str], "str | None"]
+# 출처 → 그 문서 안에서 질문과 가장 가까운 청크 (없으면 None)
 Finder = Callable[[str], "Hit | None"]
 
 
@@ -52,11 +54,26 @@ def referenced_titles(text: str, titles: Sequence[str]) -> list[str]:
     return out
 
 
-def follow(hits: Sequence[Hit], k: int, titles: Mapping[str, str], find: Finder) -> list[Hit]:
+def pick_target(candidates: Sequence[tuple[str, str]], folder: str) -> str | None:
+    """같은 제목인 문서들 (폴더, 출처) 중 folder의 청크가 가리키는 하나.
+
+    폴더가 다르면 같은 제목의 문서가 여럿일 수 있다. 같은 폴더의 문서를 먼저 보고,
+    그래도 하나로 정해지지 않으면 엉뚱한 문서를 근거로 넣지 않도록 None을 돌려준다.
+    """
+    same = [source for f, source in candidates if f == folder]
+    pool = same or [source for _, source in candidates]
+    return pool[0] if len(pool) == 1 else None
+
+
+def follow(
+    hits: Sequence[Hit], k: int, titles: Sequence[str], locate: Locator, find: Finder
+) -> list[Hit]:
     """hits에서 다른 문서를 가리키는 청크 바로 뒤에 가리킨 문서의 청크를 넣고 앞의 k개를 돌려준다.
 
-    titles: 제목 → 출처(Hit.source). 자기 문서나 이미 결과에 있는 문서는 다시 넣지 않는다.
-    find: 제목을 받아 그 문서에서 질문과 가장 가까운 청크를 찾는다.
+    titles: 색인된 문서 제목들.
+    locate: 참조 청크와 제목으로 가리킨 문서의 출처(Hit.source)를 정한다.
+    자기 문서나 이미 결과에 있는 문서는 다시 넣지 않는다.
+    find: 출처를 받아 그 문서에서 질문과 가장 가까운 청크를 찾는다.
     """
     if k <= 0:
         return []
@@ -67,11 +84,12 @@ def follow(hits: Sequence[Hit], k: int, titles: Mapping[str, str], find: Finder)
         out.append(h)
         if len(out) >= k:
             break
-        for t in referenced_titles(h.text, list(titles)):
-            if titles[t] in present:
+        for t in referenced_titles(h.text, titles):
+            target = locate(h, t)
+            if target is None or target in present:
                 continue
-            present.add(titles[t])
-            found = find(t)
+            present.add(target)
+            found = find(target)
             if found is not None and found.id not in ids:
                 ids.add(found.id)
                 out.append(found)
