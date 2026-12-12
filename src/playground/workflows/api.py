@@ -15,7 +15,10 @@ SSE 이벤트 (event: 이름, data: JSON)
     run        {"run_id"}                  첫 이벤트. 승인을 보낼 때 쓴다
     token      {"text"}                    모델이 쓰는 중인 글 조각. 이어 붙이면 그 턴의 글이 된다
     tool_call  {"name", "args"}            모델이 도구를 불렀다
-    approval   {"run_id", "approval_id", "calls"}  쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다
+    approval   {"run_id", "approval_id", "calls", "read"}
+                                           쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다.
+                                           read는 이번 질문에서 그 전에 실행한 도구
+                                           (무엇을 읽고 나온 요청인지)
     answer     {"text"}                    최종 답
     error      {"message"}                 실패. 내부 예외 내용은 서버 로그에만 남긴다
 
@@ -125,6 +128,7 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
                                 "run_id": run_id,
                                 "approval_id": event["id"],
                                 "calls": event["calls"],
+                                "read": event["read"],
                             }
                         yield sse(kind, event)
             except llm.LLMError as e:

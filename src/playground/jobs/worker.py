@@ -167,7 +167,7 @@ async def _run(conn: Any, job_id: str, graph: Any, inputs: Any, config: dict[str
         outcome = await _saved_outcome(graph, config)
     # 상태는 체크포인트가 저장된 뒤에 바꾼다. 그래야 API가 받은 승인을 이어 갈 수 있다
     if outcome and outcome["type"] == "approval":
-        approval = {"id": outcome["id"], "calls": outcome["calls"]}
+        approval = {"id": outcome["id"], "calls": outcome["calls"], "read": outcome["read"]}
         store.transition(conn, job_id, expect="running", to="waiting_approval", approval=approval)
     elif outcome and outcome["type"] == "answer":
         store.transition(conn, job_id, expect="running", to="done", answer=outcome["text"])
@@ -178,8 +178,7 @@ async def _run(conn: Any, job_id: str, graph: Any, inputs: Any, config: dict[str
 async def _saved_outcome(graph: Any, config: dict[str, Any]) -> dict[str, Any] | None:
     snapshot = await graph.aget_state(config)
     if snapshot.interrupts:
-        pause = snapshot.interrupts[0]
-        return {"type": "approval", "id": pause.id, "calls": pause.value["calls"]}
+        return graph_agent.approval_event(snapshot.interrupts[0])
     values = snapshot.values or {}
     if not snapshot.next and values.get("messages") and not values.get("pending"):
         return {"type": "answer", "text": values.get("answer", "")}

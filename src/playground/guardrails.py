@@ -3,6 +3,7 @@
 - find_secret: API 키·토큰처럼 보이는 문자열. 티켓 같은 외부 시스템에 비밀값을 적지 않게 막는다
 - redact: 비밀값을 가린 사본. 예외 내용을 로그에 남기기 전에 쓴다
 - clip: 도구 결과 길이 제한. 큰 결과가 대화 기록에 쌓여 매 턴 다시 보내지는 비용을 막는다
+- fence: 도구 결과를 매번 다른 id의 태그로 감싼다. 모델이 자료와 지시를 구분하게 (인젝션 방어)
 
 정규식이라 완벽하지 않다. 흔한 형식을 잡아 실수를 줄이는 정도다.
 """
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 
 _SECRET_PATTERNS = {
     "Anthropic API 키": r"sk-ant-[A-Za-z0-9_-]{20,}",
@@ -51,3 +53,13 @@ def clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return f"{text[:limit]}\n…(결과가 길어 {len(text) - limit}자를 잘랐습니다)"
+
+
+def fence(text: str, source: str) -> str:
+    """바깥에서 들어온 글을 <자료> 태그로 감싼다.
+
+    id를 매번 새로 만들어, 글 안에서 닫는 태그(</자료>, </document>)를 흉내 내도 자료 밖으로
+    나온 것처럼 보이게 할 수 없다. 시스템 프롬프트가 "같은 id의 닫는 태그까지가 자료"라고 알린다.
+    """
+    tag = secrets.token_hex(4)
+    return f'<자료 id="{tag}" 출처="{source}">\n{text}\n</자료 id="{tag}">'

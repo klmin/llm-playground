@@ -5,6 +5,7 @@ MCP 서버는 프로세스 안에서 바로 붙인다(mcp.Client(server)). 네�
 
 import asyncio
 import json
+import re
 
 import pytest
 from mcp import Client
@@ -70,13 +71,25 @@ def final(text: str) -> llm.Turn:
     return llm.Turn(text, [], {"role": "assistant", "content": text})
 
 
-def approve_all(answer: bool, asked: list | None = None):
-    async def approver(pending):
+def approve_all(answer: bool, asked: list | None = None, read: list | None = None):
+    async def approver(pending, before):
         if asked is not None:
             asked.extend(pending)
+        if read is not None:
+            read.extend(before)
         return [answer] * len(pending)
 
     return approver
+
+
+FENCED = re.compile(r'<자료 id="([0-9a-f]{8})" 출처="(\w+)">\n(.*)\n</자료 id="\1">', re.S)
+
+
+def unfence(content: str, source: str) -> str:
+    """자료 태그로 감싼 도구 결과의 안쪽. 태그 모양과 출처도 확인한다."""
+    match = FENCED.fullmatch(content)
+    assert match and match[2] == source, content
+    return match[3]
 
 
 def run(graph, question="?", **kwargs) -> str:
@@ -92,14 +105,13 @@ def test_도구를_부른_뒤_결과를_보고_답한다():
     assert answer == "연차는 15일 [1]"
     assert seen_calls == [("find", {"query": "연차"})]
     assert [t.name for t in model.tools] == ["find"]
-    assert model.results(1) == [
-        {
-            "type": "tool_result",
-            "tool_use_id": "id-0",
-            "content": "연차에 대한 발췌",
-            "is_error": False,
-        }
-    ]
+    (result,) = model.results(1)
+    assert (result["type"], result["tool_use_id"], result["is_error"]) == (
+        "tool_result",
+        "id-0",
+        False,
+    )
+    assert unfence(result["content"], "find") == "연차에 대한 발췌"
 
 
 def test_없는_도구와_잘못된_인자는_실패로_돌려주고_계속한다():
@@ -166,7 +178,7 @@ def test_도구_결과가_길면_잘라서_돌려준다(monkeypatch):
     monkeypatch.setattr(agent_tools, "MAX_RESULT_CHARS", 10)
     model = FakeModel(calls(("find", {"query": "아주 긴 검색어입니다"})), final("끝"))
     run(graph_agent.build([local_tool(find)], chat=model))
-    content = model.results(1)[0]["content"]
+    content = unfence(model.results(1)[0]["content"], "find")
     assert content.startswith("아주 긴 검색어입니")
     assert "잘랐습니다" in content
 
@@ -212,7 +224,7 @@ def test_승인하면_MCP로_티켓_상태를_바꾼다(tmp_path):
     )
     _, answer = run_with_tickets(tmp_path, model, approve=True)
     assert answer == "바꿨습니다"
-    result = json.loads(model.results(1)[0]["content"])
+    result = json.loads(unfence(model.results(1)[0]["content"], "update_ticket_status"))
     assert result["status"] == "in_progress"
     ticket = db.get(db.connect(tmp_path / "t.db"), 1)
     assert ticket["status"] == "in_progress"
@@ -243,3 +255,77 @@ def test_서버가_거부한_입력은_실패로_돌려준다(tmp_path):
     assert "999번 티켓이 없습니다" in results[0]["content"]
     assert "API 키처럼 보이는 값" in results[2]["content"]
     assert "sk-ant" not in results[2]["content"]  # 비밀값 자체는 되풀이하지 않는다
+
+
+# ---------------------------------------------------------------- 인젝션 방어
+
+
+def test_도구_결과는_매번_다른_id의_자료_태그로_감싸고_규칙을_알린다():
+    seen_system = []
+    model = FakeModel(calls(("find", {"query": "a"}), ("find", {"query": "b"})), final("끝"))
+
+    def chat(messages, *, system, tools):
+        seen_system.append(system)
+        return model(messages, system=system, tools=tools)
+
+    run(graph_agent.build([local_tool(find)], chat=chat))
+    first, second = (FENCED.fullmatch(r["content"]) for r in model.results(1))
+    assert first[1] != second[1]  # 글 안에서 닫는 태그를 흉내 내도 id를 맞힐 수 없다
+    assert seen_system[0].endswith(graph_agent.FENCE_RULE)
+
+
+def test_fence를_끄면_도구_결과와_시스템_프롬프트를_그대로_넘긴다():
+    seen_system = []
+    model = FakeModel(calls(("find", {"query": "연차"})), final("끝"))
+
+    def chat(messages, *, system, tools):
+        seen_system.append(system)
+        return model(messages, system=system, tools=tools)
+
+    run(graph_agent.build([local_tool(find)], chat=chat, fence=False))
+    assert model.results(1)[0]["content"] == "연차에 대한 발췌"
+    assert seen_system[0] == graph_agent.SYSTEM
+
+
+def test_거절_메시지는_우리가_쓴_것이라_감싸지_않는다():
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("끝"))
+    run(graph_agent.build([local_tool(write_note, read_only=False)], chat=model))
+    assert model.results(1)[0]["content"] == graph_agent.DENIED
+
+
+def docs(query: str) -> str:
+    """문서를 찾는다.
+
+    Args:
+        query: 검색어.
+    """
+    hits = ["data/docs/a.md", "data/docs/b.md", "data/docs/a.md"]
+    return "\n\n".join(f"[source: {h}]\n발췌" for h in hits)
+
+
+def test_쓰기_승인을_물을_때_이번_질문에서_읽은_도구_결과를_함께_보여_준다():
+    written.clear()
+    model = FakeModel(
+        calls(("docs", {"query": "노트북"})),
+        calls(("write_note", {"text": "권한 요청"})),
+        final("끝"),
+        calls(("write_note", {"text": "둘째"})),
+        final("끝"),
+    )
+    tools = [local_tool(docs), local_tool(write_note, read_only=False)]
+    graph = graph_agent.build(tools, chat=model)
+    read: list = []
+    run(graph, approver=approve_all(False, read=read), thread_id="t")
+    assert read == [
+        {
+            "name": "docs",
+            "args": {"query": "노트북"},
+            "sources": ["data/docs/a.md", "data/docs/b.md"],
+        }
+    ]
+    lines = graph_agent.describe_read(read)
+    assert "docs({'query': '노트북'}) → data/docs/a.md, data/docs/b.md" in lines[1]
+
+    read.clear()  # 이어 묻는 질문에서는 그 질문에서 읽은 것만 보여 준다
+    run(graph, "다음", approver=approve_all(False, read=read), thread_id="t")
+    assert read == [] and graph_agent.describe_read(read) == []
