@@ -177,3 +177,23 @@ def test_호출_한도에_걸리면_거기까지만_돌려준다(shop):
 
     items = [ev.Item("a", "simple", "?", "SELECT COUNT(*) FROM products")]
     assert asyncio.run(ev.evaluate(items, shop, [], max_turns=2, chat=blocked)) == []
+
+
+def test_멀티_에이전트로_판매_DB_담당에게_맡겨_채점한다(shop):
+    items = [ev.Item("a", "simple", "상품은 몇 종류?", "SELECT COUNT(*) FROM products")]
+    ask = llm.ToolCall("id", "ask_shop", {"task": "상품 종류 수"})
+    model = FakeModel(  # 조율자와 담당이 같은 가짜 모델을 차례로 쓴다
+        llm.Turn("", [ask], {"role": "assistant", "content": "(맡김)"}),
+        calls("SELECT COUNT(*) FROM products"),
+        final("products 표 기준 10종류"),
+        final("상품은 10종류입니다."),
+    )
+
+    async def go():
+        async with Client(create_server(shop)) as client:
+            tools = await agent_tools.mcp_tools(client, allow=graph_agent.SHOP_TOOLS)
+            return await ev.evaluate(items, shop, tools, max_turns=4, chat=model, multi=True)
+
+    (a,) = asyncio.run(go())
+    # 담당이 실행한 SQL로 채점하고, 호출 수에는 조율자의 맡김(ask_shop)도 들어간다
+    assert (a.verdict, a.sql_match, a.tool_calls) == ("correct", True, 2)

@@ -20,6 +20,7 @@ wf-agent는 SDK(tool_runner, 자동 함수 호출)가 "모델 → 도구 → 모
     uv run wf-graph "9월에 가장 많이 팔린 상품은?"      # 판매 DB를 SQL로 조회
     uv run wf-graph "..." --no-tickets --no-shop   # 문서 검색만
     uv run wf-graph "연차는 며칠이야?" --chat   # 답한 뒤 같은 대화로 이어 묻는다
+    uv run wf-graph "..." --multi   # 조율자 + 담당 에이전트로 나눠서 (multi_agent.py)
 """
 
 from __future__ import annotations
@@ -478,7 +479,12 @@ async def _stdio_tools(
 async def amain(args: argparse.Namespace) -> str:
     async with AsyncExitStack() as stack:
         tools = await default_tools(stack, tickets=not args.no_tickets, shop=not args.no_shop)
-        graph = build(tools, max_turns=args.max_turns, stream_tokens=True)
+        if args.multi:
+            from playground.workflows import multi_agent
+
+            graph = multi_agent.build(tools, max_turns=args.max_turns, stream_tokens=True)
+        else:
+            graph = build(tools, max_turns=args.max_turns, stream_tokens=True)
         thread_id = str(uuid.uuid4())
         question = args.question
         while True:
@@ -504,6 +510,9 @@ def main() -> None:
     parser.add_argument("--no-tickets", action="store_true", help="티켓(MCP) 도구 없이")
     parser.add_argument("--no-shop", action="store_true", help="판매 DB(MCP) 도구 없이")
     parser.add_argument("--chat", action="store_true", help="답한 뒤 같은 대화로 이어 묻는다")
+    parser.add_argument(
+        "--multi", action="store_true", help="조율자와 담당 에이전트(문서·티켓·판매 DB)로 나눠서"
+    )
     args = parser.parse_args()
 
     telemetry.setup("wf-graph")
