@@ -33,6 +33,7 @@
 | [#34](https://github.com/klmin/llm-playground/pull/34) | 인젝션 방어: 도구 결과 자료 태그(`--no-fence`로 비교), 쓰기 승인에 읽은 도구 결과 표시 |
 | [#35](https://github.com/klmin/llm-playground/pull/35) | 모델 호출 토큰·비용 집계(`usage.py`), 평가 결과에 토큰·비용 열, Claude 프롬프트 캐싱 |
 | [#36](https://github.com/klmin/llm-playground/pull/36) | 멀티 에이전트(`--multi`): 조율자와 문서·티켓·판매 DB 담당, 쓰기·승인은 조율자만 |
+| [#37](https://github.com/klmin/llm-playground/pull/37) | 문서 권한(ACL): 사용자별 검색 범위, 참조 따라가기도 범위 안에서, `rag-acl-eval` 누출 평가(CI 누출 0) |
 
 PR마다 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 초기 PR들의 리뷰에서 배운 것:
 
@@ -323,6 +324,15 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
    - 준비(완료, README 「문서 권한 (ACL)」): 권한은 색인 밖(`ACL_PATH`)에 두고 검색마다 사용자 범위로 Chroma 조건을 건다. 벡터·키워드·리랭킹·참조 따라가기 모두 범위 안에서만 찾는다. `rag-ask`·`wf-agent`·`wf-graph --user`, 에이전트 도구는 요청 맥락의 사용자로 찾는다
    - 잰 것: `rag-acl-eval`(검색만) 누출 0, 막음 6/7, 찾음 83% (Chroma 기본 임베딩) / 누출 0, 막음 5/7, 찾음 83% (CI의 다국어 MiniLM). CI에서 누출 0을 지킨다
    - 남은 것: 답 단계에서 막힌 문서가 있을 때 모델이 "찾지 못했다"고 하는지, 아는 대로 지어내는지(로컬 모델로 `rag-ask --user lee`). `agent-api`·`jobs`에 인증을 붙여 사용자를 넘기기
+13. **파일 이벤트 증분 색인:** 드라이브에서는 파일이 바뀔 때마다 그 파일만 다시 색인해야 한다
+   - 준비(완료, README 「증분 색인」): `rag-index-worker`가 Kafka `file-events`에서 upsert·delete를 받아 한 파일씩 반영한다. 파일별 버전 장부(SQLite)로 중복·늦게 온 옛 이벤트를 거르고, 지운 파일은 tombstone으로 남긴다. 내용이 같으면 다시 임베딩하지 않는다. 메시지 처리·DLQ는 작업과 같은 `bus`
+   - 잴 것: 로컬 Kafka로 문서 하나를 고친 뒤 `rag-ask`에 바로 반영되는지, 같은 이벤트를 여러 번 보내도 임베딩이 한 번인지(작업자 로그의 `unchanged`·`stale`)
+     ```powershell
+     docker compose up -d kafka
+     uv run rag-index-worker                    # 터미널 1
+     uv run rag-index-event upsert leave.md     # 터미널 2. 파일을 고친 뒤 다시 보내 본다
+     ```
+   - 남은 것: DLQ 다시 넣기(`jobs-dlq`를 토픽별로), 장부와 폴더를 맞춰 보는 주기적 점검(이벤트를 잃었을 때)
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

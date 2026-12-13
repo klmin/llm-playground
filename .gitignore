@@ -21,6 +21,7 @@ build/
 .shop.db
 .jobs.db*
 .checkpoints.db*
+.index.db*
 
 # 평가 결과 (rag-eval)
 eval-results/
