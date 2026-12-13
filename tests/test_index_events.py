@@ -135,6 +135,27 @@ def test_장부_기록이_실패한_뒤_내용이_돌아와도_색인을_바로�
     assert texts("a.md") == ["내용 A"]
 
 
+def test_예전_청크를_지우다_실패하면_재시도에서_마저_지운다(docs, run, monkeypatch):
+    (docs / "a.md").write_text("가나다라마바사 " * 10, encoding="utf-8")
+    run(("upsert", "a.md", 1), size=30, overlap=5)
+    assert len(texts("a.md")) > 1
+    (docs / "a.md").write_text("짧아짐", encoding="utf-8")
+    col = store.collection()
+    delete = col.delete
+
+    def fail(*args, **kwargs):
+        raise OSError("삭제 실패")
+
+    monkeypatch.setattr(col, "delete", fail)
+    with pytest.raises(OSError):
+        run(("upsert", "a.md", 2), size=30, overlap=5)  # 새 청크는 저장, 예전 청크는 남음
+    assert len(texts("a.md")) > 1
+
+    monkeypatch.setattr(col, "delete", delete)
+    assert run(("upsert", "a.md", 2), size=30, overlap=5) == ["indexed"]
+    assert texts("a.md") == ["짧아짐"]
+
+
 def test_청크_설정이_바뀌면_내용이_같아도_다시_색인한다(docs, run):
     (docs / "a.md").write_text("가나다라마바사 " * 10, encoding="utf-8")
     run(("upsert", "a.md", 1))

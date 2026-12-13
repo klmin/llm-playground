@@ -104,10 +104,15 @@ def remove_source(source: str, folder: str = "") -> None:
 
 
 def source_fingerprint(source: str, folder: str = "") -> str | None:
-    """한 문서의 청크에 남긴 fingerprint (replace_source의 extra). 청크나 값이 없으면 None"""
-    got = collection().get(where=_in_folder(folder, source), limit=1, include=["metadatas"])
-    metadatas = got["metadatas"] or []
-    value = metadatas[0].get("fingerprint") if metadatas else None
+    """한 문서의 청크에 남긴 fingerprint (replace_source의 extra).
+
+    모든 청크가 같은 값일 때만 돌려준다. 청크가 없거나, 값이 없거나, 섞여 있으면 None.
+    replace_source가 새 청크를 저장한 뒤 예전 청크를 지우다 실패하면 값이 섞여 남는데,
+    그때 같다고 보면 예전 청크가 계속 검색된다
+    """
+    got = collection().get(where=_in_folder(folder, source), include=["metadatas"])
+    values = {m.get("fingerprint") for m in got["metadatas"] or []}
+    value = values.pop() if len(values) == 1 else None
     return str(value) if value is not None else None
 
 
