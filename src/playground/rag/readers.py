@@ -73,14 +73,17 @@ def _docx(path: Path) -> list[Page]:
     blocks: list[str] = []
     for block in Document(str(path)).iter_inner_content():
         if isinstance(block, Table):
-            # 셀이 병합되면 같은 셀이 여러 번 나오므로 이웃한 같은 칸은 한 번만 쓴다
             for row in block.rows:
-                cells = [c.text.strip() for c in row.cells]
-                kept = [c for i, c in enumerate(cells) if i == 0 or c != cells[i - 1]]
-                blocks.append(" | ".join(kept))
+                blocks.append(" | ".join(_row_cells(row.cells)))
         elif text := block.text.strip():
             blocks.append(f"{_heading_mark(block.style.name if block.style else '')}{text}")
     return [Page("\n\n".join(blocks))]
+
+
+def _row_cells(cells: list) -> list[str]:
+    """한 행의 칸 글. 가로로 병합한 셀은 칸마다 같은 셀(XML 요소 하나)로 나오므로 한 번만 쓴다.
+    글이 같아도 다른 셀이면(국내·해외 한도가 같은 값) 남기고, 빈 칸도 열 위치를 지키려고 남긴다"""
+    return [c.text.strip() for i, c in enumerate(cells) if i == 0 or c._tc is not cells[i - 1]._tc]
 
 
 def _heading_mark(style: str) -> str:

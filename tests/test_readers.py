@@ -61,6 +61,15 @@ def test_DOCX_병합한_셀은_한_번만_쓴다(tmp_path):
     assert read(tmp_path / "a.docx")[0].text == "합친 칸 | 끝"
 
 
+def test_DOCX_병합하지_않은_셀은_글이_같거나_비어도_남긴다(tmp_path):
+    doc = Document()
+    table = doc.add_table(rows=1, cols=4)
+    for cell, value in zip(table.rows[0].cells, ["숙박비", "10만 원", "10만 원", ""], strict=True):
+        cell.text = value
+    doc.save(tmp_path / "a.docx")
+    assert read(tmp_path / "a.docx")[0].text == "숙박비 | 10만 원 | 10만 원 | "
+
+
 def test_글자_층이_없는_PDF는_읽지_못한다(tmp_path):
     writer = PdfWriter()
     writer.add_blank_page(width=200, height=200)  # 스캔한 쪽처럼 글자가 없다
