@@ -114,6 +114,27 @@ def test_내용이_같으면_다시_임베딩하지_않는다(docs, run):
     assert CountingEmbedding.texts == 1
 
 
+def test_장부_기록이_실패한_뒤_내용이_돌아와도_색인을_바로잡는다(docs, run, monkeypatch):
+    # A를 반영 → B로 색인을 바꾼 뒤 장부 기록 실패(장부는 A) → 파일이 A로 돌아온 뒤 재전달
+    (docs / "a.md").write_text("내용 A", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (docs / "a.md").write_text("내용 B", encoding="utf-8")
+    record = index_events._record
+
+    def fail(*args):
+        raise OSError("디스크 오류")
+
+    monkeypatch.setattr(index_events, "_record", fail)
+    with pytest.raises(OSError):
+        run(("upsert", "a.md", 2))
+    assert texts("a.md") == ["내용 B"]
+
+    monkeypatch.setattr(index_events, "_record", record)
+    (docs / "a.md").write_text("내용 A", encoding="utf-8")
+    assert run(("upsert", "a.md", 2)) == ["indexed"]
+    assert texts("a.md") == ["내용 A"]
+
+
 def test_청크_설정이_바뀌면_내용이_같아도_다시_색인한다(docs, run):
     (docs / "a.md").write_text("가나다라마바사 " * 10, encoding="utf-8")
     run(("upsert", "a.md", 1))

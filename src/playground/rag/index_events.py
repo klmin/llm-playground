@@ -11,7 +11,8 @@
   마지막으로 반영한 version을 장부(SQLite)에 남기고, 그보다 크지 않은 이벤트는 건너뛴다.
   같은 이벤트가 두 번 와도(최소 한 번 전달) 결과가 같고, 늦게 온 옛 이벤트가 새 상태를 덮지
   않는다. 지운 파일도 장부에 남겨(fingerprint = NULL) 늦게 온 옛 upsert가 되살리지 못하게 한다
-- 내용과 청크 설정이 그대로면(fingerprint가 같고 청크가 색인에 있으면) 다시 임베딩하지 않는다
+- 내용과 청크 설정이 그대로면 다시 임베딩하지 않는다. 비교는 장부가 아니라 청크에 함께 저장한
+  fingerprint로 한다. 장부는 색인보다 늦게 쓰므로 그사이 실패하면 장부가 옛 내용을 가리킬 수 있다
 - 색인을 바꾼 뒤에 장부를 쓴다. 그사이 죽으면 같은 이벤트가 다시 와 한 번 더 반영할 뿐이다
 """
 
@@ -38,7 +39,7 @@ CREATE TABLE IF NOT EXISTS indexed (
     folder TEXT NOT NULL,
     source TEXT NOT NULL,
     version INTEGER NOT NULL,   -- 마지막으로 반영한 이벤트의 version
-    fingerprint TEXT,           -- 내용 + 청크 설정의 해시. NULL이면 지운 파일
+    fingerprint TEXT,           -- 내용 + 청크 설정의 해시 (기록용). NULL이면 지운 파일
     updated_at TEXT NOT NULL,
     PRIMARY KEY (folder, source)
 );
@@ -105,11 +106,12 @@ def apply(
         return "deleted"
 
     fingerprint = _fingerprint(text, size, overlap)
-    if last and last["fingerprint"] == fingerprint and store.has_source(event.source, key):
+    if store.source_fingerprint(event.source, key) == fingerprint:
         _record(conn, key, event, fingerprint)
         return "unchanged"
     chunks = chunk_document(text, event.source, size, overlap)
-    store.replace_source(event.source, chunks, folder=key, extra={"size": size, "overlap": overlap})
+    extra = {"size": size, "overlap": overlap, "fingerprint": fingerprint}
+    store.replace_source(event.source, chunks, folder=key, extra=extra)
     _record(conn, key, event, fingerprint)
     return "indexed"
 

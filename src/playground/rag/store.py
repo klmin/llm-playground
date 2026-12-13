@@ -103,9 +103,12 @@ def remove_source(source: str, folder: str = "") -> None:
     collection().delete(where=_in_folder(folder, source))
 
 
-def has_source(source: str, folder: str = "") -> bool:
-    """한 문서의 청크가 색인에 있는가"""
-    return bool(collection().get(where=_in_folder(folder, source), limit=1, include=[])["ids"])
+def source_fingerprint(source: str, folder: str = "") -> str | None:
+    """한 문서의 청크에 남긴 fingerprint (replace_source의 extra). 청크나 값이 없으면 None"""
+    got = collection().get(where=_in_folder(folder, source), limit=1, include=["metadatas"])
+    metadatas = got["metadatas"] or []
+    value = metadatas[0].get("fingerprint") if metadatas else None
+    return str(value) if value is not None else None
 
 
 def _in_folder(folder: str, source: str) -> dict:
