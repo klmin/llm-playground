@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS answers (
     key TEXT NOT NULL,          -- 모델 + 시스템 프롬프트 + 근거의 해시
     question TEXT NOT NULL,     -- normalize한 질문
     vector TEXT,                -- 질문 임베딩 (JSON). 비슷한 질문을 켰을 때만
+    embed_model TEXT,           -- vector를 만든 임베딩 모델. 다른 모델의 벡터와는 비교하지 않는다
     answer TEXT NOT NULL,
     hit_ids TEXT NOT NULL,      -- 답할 때 발췌 순서 (인용 번호 [n]이 가리키는 순서)
     usage TEXT NOT NULL,        -- 답을 만들 때 쓴 토큰·비용 (usage.Meter.summary)
@@ -76,12 +77,18 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=True)) / norm if norm else 0.0
 
 
+def embedding_model() -> str:
+    """색인과 같은 규칙(store._embedding_function)으로 정한 임베딩 모델 이름"""
+    return os.getenv("EMBEDDING_MODEL") or "chroma-default"
+
+
 @dataclass
 class AnswerCache:
     path: str
     threshold: float = THRESHOLD
     ttl: float = TTL_SECONDS
     embed: Embed | None = None  # 기본: 색인과 같은 임베딩 (store.embed)
+    embed_model: str = field(default_factory=embedding_model)  # embed의 이름
     last: Cached | None = field(default=None, init=False)  # 마지막 get의 결과 (CLI 표시용)
     _vectors: dict[str, list[float]] = field(default_factory=dict, init=False, repr=False)
 
@@ -120,7 +127,7 @@ class AnswerCache:
         self.last = None
         with self._db() as conn:
             rows = conn.execute(
-                "SELECT question, vector, answer, hit_ids, usage FROM answers"
+                "SELECT question, vector, embed_model, answer, hit_ids, usage FROM answers"
                 " WHERE key = ? AND created_at >= ? ORDER BY id DESC",
                 (key, time.time() - self.ttl),
             ).fetchall()
@@ -128,14 +135,16 @@ class AnswerCache:
         best, similarity = next(((r, 1.0) for r in rows if r[0] == asked), (None, 0.0))
         if best is None and self.semantic:
             vector = self._vector(question)
-            scored = [(cosine(vector, json.loads(r[1])), r) for r in rows if r[1]]
+            # 임베딩 모델을 바꾸면 벡터 공간(차원)이 달라 옛 벡터와는 비교할 수 없다
+            same_space = [r for r in rows if r[1] and r[2] == self.embed_model]
+            scored = [(cosine(vector, json.loads(r[1])), r) for r in same_space]
             if scored:
                 similarity, best = max(scored, key=lambda pair: pair[0])
             if similarity < self.threshold:
                 best = None
         if best is None:
             return None
-        _, _, answer, hit_ids, used = best
+        _, _, _, answer, hit_ids, used = best
         self.last = Cached(answer, json.loads(hit_ids), json.loads(used), similarity)
         return self.last
 
@@ -143,16 +152,19 @@ class AnswerCache:
         self, key: str, question: str, answer: str, hit_ids: list[str], usage: dict[str, Any]
     ) -> None:
         vector = json.dumps(self._vector(question)) if self.semantic else None
+        model = self.embed_model if self.semantic else None
         now = time.time()
         with self._db() as conn:
             conn.execute("DELETE FROM answers WHERE created_at < ?", (now - self.ttl,))
             conn.execute(
-                "INSERT INTO answers (key, question, vector, answer, hit_ids, usage, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO answers"
+                " (key, question, vector, embed_model, answer, hit_ids, usage, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     key,
                     normalize(question),
                     vector,
+                    model,
                     answer,
                     json.dumps(hit_ids),
                     json.dumps(usage, ensure_ascii=False),

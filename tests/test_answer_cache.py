@@ -88,6 +88,29 @@ def test_찾지_못한_질문은_캐시하지_않는다(calls, searching, cache,
     assert calls == []
 
 
+def test_재색인으로_같은_발췌의_청크_번호가_바뀌면_다시_묻는다(calls, searching, cache):
+    # 앞에 내용을 넣어 같은 문단이 #0에서 #1로 밀린 경우. 저장한 hit_ids로 되돌릴 수 없다
+    searching["연차?"] = [Hit("같은 문단", "docs/a.md", 0.1, 0, "a.md#0", path="a.md")]
+    rag_ask.answer("연차?", cache=cache)
+    searching["연차?"] = [Hit("같은 문단", "docs/a.md", 0.1, 1, "a.md#1", path="a.md")]
+    _, hits = rag_ask.answer("연차?", cache=cache)
+    assert len(calls) == 2 and [h.id for h in hits] == ["a.md#1"]
+
+
+def test_모델이_찾지_못했다고_답하면_저장하지_않는다(calls, searching, cache, monkeypatch):
+    replies = iter(["문서에서 찾지 못했습니다.", "15일입니다 [1]", "다른 답"])
+
+    def fake_ask(prompt, system):
+        calls.append(prompt)
+        return next(replies)
+
+    monkeypatch.setattr(rag_ask, "ask", fake_ask)
+    assert rag_ask.answer("연차?", cache=cache)[0] == "문서에서 찾지 못했습니다."
+    assert rag_ask.answer("연차?", cache=cache)[0] == "15일입니다 [1]"  # 다시 물었다
+    assert rag_ask.answer("연차?", cache=cache)[0] == "15일입니다 [1]"  # 찾은 답은 쓴다
+    assert len(calls) == 2
+
+
 def test_TTL이_지나면_쓰지_않고_새로_저장할_때_지운다(tmp_path, monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(answer_cache.time, "time", lambda: now[0])
@@ -119,6 +142,24 @@ def test_비슷한_질문은_켰을_때만_기준값_이상이면_쓴다(tmp_pat
     found = close.get("k", "연차 일수?")
     assert found is not None and found.answer == "15일" and 0.9 <= found.similarity < 1
     assert close.get("k", "이월 기한?") is None
+
+
+def test_임베딩_모델이_바뀌면_옛_벡터와_비교하지_않는다(tmp_path):
+    path = str(tmp_path / "c.db")
+    old = AnswerCache(path, threshold=0.9, embed=lambda t: [[1.0, 0.0]], embed_model="minilm")
+    old.put("k", "연차 며칠?", "15일", ["a"], {})
+    # 차원이 다른 모델(bge-m3 등)로 바꿔도 오류 없이 놓치고, 같은 모델이면 맞힌다
+    new = AnswerCache(path, threshold=0.9, embed=lambda t: [[1.0, 0.0, 0.0]], embed_model="bge")
+    assert new.get("k", "연차 일수?") is None
+    same = AnswerCache(path, threshold=0.9, embed=lambda t: [[1.0, 0.0]], embed_model="minilm")
+    assert same.get("k", "연차 일수?").answer == "15일"
+
+
+def test_임베딩_모델_이름은_색인과_같은_규칙(monkeypatch):
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    assert answer_cache.embedding_model() == "chroma-default"
+    monkeypatch.setenv("EMBEDDING_MODEL", "BAAI/bge-m3")
+    assert answer_cache.embedding_model() == "BAAI/bge-m3"
 
 
 @pytest.mark.parametrize("threshold", [0, -1, 1.5])
