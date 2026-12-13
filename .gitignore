@@ -22,6 +22,7 @@ build/
 .jobs.db*
 .checkpoints.db*
 .index.db*
+.answer-cache.db*
 
 # 평가 결과 (rag-eval)
 eval-results/

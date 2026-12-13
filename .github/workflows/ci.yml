@@ -56,3 +56,7 @@ jobs:
       - run: uv run rag-acl-eval --max-leak 0
         env:
           CHROMA_PATH: ${{ runner.temp }}/chroma
+      # 답 캐시의 재사용 기준(cache.THRESHOLD)이 묻는 것이 다른 질문에 답을 다시 쓰지 않는지
+      - run: uv run rag-cache-eval --max-false 0
+        env:
+          CHROMA_PATH: ${{ runner.temp }}/chroma

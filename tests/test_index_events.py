@@ -26,9 +26,9 @@ def temp_store(tmp_path, monkeypatch):
     monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
     monkeypatch.setattr(store, "_embedding_function", CountingEmbedding)
     CountingEmbedding.texts = 0
-    store.collection.cache_clear()
+    store.reset()
     yield
-    store.collection.cache_clear()
+    store.reset()
 
 
 @pytest.fixture
