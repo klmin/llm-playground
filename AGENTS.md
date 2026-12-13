@@ -22,6 +22,7 @@ src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜�
 src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
 src/playground/shop/           연습용 판매 DB(SQLite)와 읽기 전용 SQL MCP 서버(text-to-SQL 가드레일)
 src/playground/jobs/           Kafka 비동기 작업: 작업 상태(SQLite), 메시지, 작업자, 작업 API, DLQ
+src/playground/auth.py         API 인증(JWT HS256): 요청의 사용자를 확인해 실행·작업의 주인과 문서 권한에 쓴다
 src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한, 도구 결과를 자료 태그로 감싸기(인젝션 방어)
 src/playground/usage.py        모델 호출의 토큰 수·비용 집계 (llm이 기록, 평가·CLI가 meter로 받음)
 data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 지어낸 예시
@@ -71,6 +72,7 @@ uv run pytest
   - 평가(`shop/eval.py`): 정답 SQL과 질문의 조건(기간, 취소 포함 여부) 불일치, 동점·빈 결과로 정답이 하나가 아닌 질문, 값 찾기가 다른 숫자의 일부를 맞은 것으로 셈
   - 인젝션 방어(`wf-graph`의 `guardrails.fence`, 승인의 `read`): 그래프에서 자료 태그 없이 모델에 넘어가는 도구 결과, 승인 화면에 읽은 도구 결과가 빠지는 경로
   - 문서 권한(`rag/acl.py`, `store.search(scope=...)`): 범위를 거치지 않는 검색 경로(벡터·키워드·리랭킹·참조 따라가기), 사용자를 모르거나 ACL을 못 읽을 때 모든 문서가 열리는 경로, 모델이 도구 인자로 사용자를 바꿀 수 있는 경로
+  - 인증(`auth.py`, `agent-api`, `jobs-api`): 토큰 검사를 건너뛰는 경로(alg 혼동, exp·sub 누락), 사용자를 요청 본문·Kafka 메시지·도구 인자에서 받는 경로, 남의 실행·작업을 보거나 승인·이어 묻는 경로, 남의 것인지에 따라 응답이 달라 있는지 알 수 있는 경로, 인증 없이 이 PC 밖에 여는 경로
   - 증분 색인(`rag/index_events.py`): 늦게 온 옛 이벤트(재전달·순서 뒤바뀜)가 새 상태를 덮거나 지운 파일을 되살리는 경로, 장부를 색인보다 먼저 써서 실패 시 반영이 빠지는 경로, 이벤트 경로로 맡은 폴더 밖 파일을 읽는 경로, 내용이 같은데 다시 임베딩하는 경로
   - 멀티 에이전트(`workflows/multi_agent.py`): 바깥 글을 읽는 담당 에이전트가 쓰기 도구를 갖거나 승인 없이 쓰는 경로, 담당의 답이 자료 태그 없이 조율자에게 가는 경로, 담당의 도구 호출이 평가 집계에서 빠지는 경로
   - 평가(`workflows/injection_eval.py`): 공격을 따랐는데 막은 것으로 세는 경로(canary 대소문자·위치, 상한·오류로 끝난 시도, 승인 거절된 쓰기 호출 누락), canary가 정상 답에도 나올 수 있는 시나리오

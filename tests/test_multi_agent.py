@@ -207,3 +207,29 @@ def approve(read):
         return [False] * len(calls_)
 
     return deny
+
+
+def test_실행_설정의_사용자로_담당도_문서를_찾는다():
+    from playground.rag import acl
+
+    seen = []
+
+    def search_docs(query: str) -> str:
+        """문서를 찾는다.
+
+        Args:
+            query: 검색어.
+        """
+        seen.append(acl.current_user())
+        return "발췌"
+
+    boss = FakeModel(calls(("ask_docs", {"task": "연차"})), final("답"))
+    worker = FakeModel(calls(("search_docs", {"query": "연차"})), final("15일"))
+    graph = multi_agent.build([local_tool(search_docs)], chat=boss, worker_chat=worker)
+    config = {"configurable": {"thread_id": "t", "user": "kim"}}
+
+    async def drain():
+        return [e async for e in graph_agent.events(graph, graph_agent.initial_state("?"), config)]
+
+    assert asyncio.run(drain())[-1] == {"type": "answer", "text": "답"}
+    assert seen == ["kim"]

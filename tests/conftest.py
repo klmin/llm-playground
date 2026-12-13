@@ -49,6 +49,12 @@ def spans(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_auth(monkeypatch):
+    """.env에 AUTH_SECRET이 있어도 테스트는 인증 없이 시작한다 (필요한 테스트만 켠다)."""
+    monkeypatch.delenv("AUTH_SECRET", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_acl(monkeypatch):
     """.env에 ACL_PATH가 있어도 테스트는 권한 검사 없이 시작한다 (필요한 테스트만 켠다)."""
     monkeypatch.delenv("ACL_PATH", raising=False)

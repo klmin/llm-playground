@@ -16,6 +16,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `agent-api` | `wf-graph` 에이전트를 HTTP로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
 | `jobs-api` | 작업을 Kafka에 넣고 상태를 보는 API. 에이전트는 돌리지 않는다 | `src/playground/jobs/api.py` |
 | `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
+| `auth-token` | `agent-api`·`jobs-api`에 보낼 개발용 JWT를 만든다 (`AUTH_SECRET`으로 서명) | `src/playground/auth.py` |
 | `jobs-dlq` | 처리에 계속 실패해 DLQ로 옮겨진 메시지를 보고, 고친 뒤 다시 넣는다 | `src/playground/jobs/dlq.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 | `rag-acl-eval` | 사용자별 질문으로 검색해 볼 수 없는 문서가 섞이는지(누출) 잰다 | `src/playground/rag/acl_eval.py` |
@@ -104,7 +105,7 @@ uv run wf-graph "배포 중 장애가 나면?" --user park --multi
 - 청크에 권한을 복사해 두지 않으므로 공유를 바꾸거나 그룹 구성원이 바뀌어도 다시 색인하지 않고 다음 검색부터 반영된다. 대신 문서가 많고 막힌 문서가 많으면 조건 목록이 길어진다. 그때는 문서 ID 대신 권한 그룹 ID를 청크에 두는 식으로 바꾼다
 - `ACL_PATH`가 없으면 권한 검사를 하지 않는다(지금까지처럼). 있으면 사용자를 모를 때 누구나(`*`)에게 열린 문서만 본다. 파일이 없거나 모양이 틀리면 열리는 쪽으로 넘어가지 않고 실패한다
 - 에이전트의 `search_docs`는 사용자를 도구 인자로 받지 않는다. 모델이 사용자를 바꿔 부를 수 있으면 권한이 의미가 없으므로, 요청의 맥락(`acl.acting_as`)에서 읽는다. `--multi`의 담당 에이전트도 같은 사용자로 찾는다
-- `agent-api`, `jobs-worker`는 인증이 없어 사용자를 알 수 없으므로 `ACL_PATH`를 켜면 누구나에게 열린 문서만 찾는다. 요청 본문에 사용자를 받으면 누구나 다른 사람인 척할 수 있어, 인증을 붙일 때 함께 넣는다
+- `agent-api`, `jobs-api`는 인증한 사용자(아래 「인증」)의 권한으로 찾는다. 인증을 끄면 익명이라 누구나에게 열린 문서만 찾는다
 
 #### 누출 평가 (`rag-acl-eval`)
 
@@ -258,7 +259,32 @@ curl.exe -N -X POST localhost:8000/runs/<run_id>/messages -H "Content-Type: appl
 - **이어 묻기(멀티턴):** 답이 끝난 실행에 `POST /runs/{run_id}/messages`로 질문을 보내면 같은 스레드에 이어 붙어 앞의 대화를 기억한다. 모델 호출 상한은 질문마다 새로 센다. 승인을 기다리거나 오류로 멈춘 실행에는 409로 받지 않는다(답하지 않은 도구 호출이 기록에 남거나 기다리던 승인이 버려지지 않게)
 - 기록은 모두 체크포인터에 남지만 모델에는 최근 질문 5개(`build(history=5)`)만 보낸다. 다 보내면 질문할수록 입력 토큰이 끝없이 는다. 질문이 시작되는 위치(`starts`)에서 잘라 도구 호출과 결과, thinking 서명이 갈라지지 않게 한다
 - 그 앞으로 밀려난 질문은 버리지 않고 요약한다. 질문마다 `compact` 노드가 새로 밀려난 질문의 질문·최종 답을 이전 요약에 합쳐 다시 요약하고(`llm.ask`, effort low), 모델에는 시스템 프롬프트 끝에 "이전 대화 요약"으로 붙여 보낸다. 도구 호출·결과는 요약 재료에서 빼서(회사마다 형식이 다르고, 문서·티켓 내용은 필요하면 다시 찾으면 된다) 요약 호출이 작다. 요약은 자료로만 다루라고 적어 그 안의 지시를 따르지 않게 하고, 2000자에서 자른다. 요약에 실패하면 요약 없이 답하고 다음 질문 때 다시 접는다
-- 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다. 인증이 없으므로 기본은 `127.0.0.1`에만 연다
+- 체크포인터가 메모리라 서버를 다시 띄우면 멈춰 있던 실행은 사라진다
+
+#### 인증 (`AUTH_SECRET`)
+
+`agent-api`와 `jobs-api`는 요청의 사용자를 JWT(HS256)로 확인하고, 그 사용자의 권한(ACL)으로 문서를 찾는다.
+
+```powershell
+$env:AUTH_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"   # 보통은 .env에
+$token = uv run auth-token kim                       # 개발용 토큰 (기본 1시간, --ttl 초)
+curl.exe -N -X POST localhost:8000/runs -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d '{\"question\": \"승진 심사는 언제 해?\"}'
+```
+
+```
+요청 ─(Authorization: Bearer)→ auth.current_user ─→ 실행·작업의 주인으로 저장
+                                                     │
+ agent-api: 그래프 설정 configurable.user ←───────────┤
+ jobs-worker: 작업 DB의 owner → configurable.user ←───┘
+                     └→ 도구 노드가 acl.acting_as(user) 안에서 search_docs → 그 사용자의 범위로 검색
+```
+
+- **토큰:** `AUTH_SECRET`(32바이트 이상)으로 서명한 HS256만 받는다. 토큰 헤더의 `alg`를 믿지 않아 `none`이나 다른 알고리즘으로 서명 검사를 피할 수 없다. `sub`(사용자)와 `exp`(만료)가 꼭 있어야 한다. 없거나 틀리면 401(`WWW-Authenticate: Bearer`)이고, 어느 검사에서 막혔는지는 알리지 않는다
+- **사용자는 토큰에서만:** 요청 본문이나 Kafka 메시지로 사용자를 받지 않는다. `jobs-worker`는 메시지가 아니라 API가 작업을 만들 때 저장한 `owner`로 찾으므로, 메시지를 꾸며도 다른 사람의 권한으로 찾지 못한다
+- **주인만:** 실행·작업은 시작한 사용자의 것이다. 다른 사용자가 보거나(`GET /jobs/{id}`, `/threads/{id}`) 승인하거나 이어 물으면 없는 것처럼 404를 준다(403이면 그 id가 있다는 것을 알려 준다). 주인 검사는 승인 상태 같은 다른 검사보다 먼저 한다
+- **도구에 사용자 넘기기:** 그래프 실행 설정의 `configurable.user`를 도구 노드가 읽어 `acl.acting_as`로 감싼다. SSE 응답(async generator) 안에서 ContextVar를 바꾸면 끊긴 스트림이 다른 맥락에서 닫힐 때 되돌리지 못하므로, 보통 함수인 노드 안에서 바꾼다. `--multi`의 담당 에이전트도 같은 사용자로 찾는다. 모델은 사용자를 바꿀 수 없다(도구 인자가 아니다)
+- **인증 끔:** `AUTH_SECRET`이 없으면 모든 요청이 익명이라 지금까지처럼 돈다. 이때는 `--host`를 `127.0.0.1`·`localhost`·`::1` 밖으로 주면 시작하지 않는다. 인증 전에 넣은 작업(`owner`가 없음)은 인증을 켜면 아무도 보지 못한다
+- 연습용이라 토큰 발급(로그인)·폐기·역할은 없다. 실제로는 IdP(OIDC)가 발급한 토큰을 공개키(RS256, JWKS)로 검사하고, 그룹은 ACL 파일 대신 IdP 클레임에서 받는다
 
 ### Kafka 비동기 작업
 

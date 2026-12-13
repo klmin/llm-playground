@@ -4,6 +4,10 @@
 기다리며 붙잡혀 있을 수 없다. 그래서 승인이 필요하면 스트림을 끝내고, 사람이 답하면
 새 요청으로 같은 스레드를 이어 간다. 멈춘 상태는 그래프의 체크포인터가 들고 있다.
 
+인증(auth.py): AUTH_SECRET이 있으면 모든 /runs 요청에 Authorization: Bearer <JWT>가 있어야
+한다(없거나 틀리면 401). 실행은 시작한 사용자의 것이라 다른 사용자가 승인·이어 묻기를 하면
+없는 실행처럼 404를 준다. 문서 검색은 그 사용자의 권한(ACL)으로 한다.
+
     POST /runs                 {"question"}  → SSE: run, token·tool_call…, approval | answer
     POST /runs/{id}/approval   {"approval_id", "decisions"}
                                              → SSE: token·tool_call…, approval | answer
@@ -47,7 +51,7 @@ from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field, StrictBool
 
-from playground import guardrails, llm, telemetry, tracing
+from playground import auth, guardrails, llm, telemetry, tracing
 from playground.workflows import graph_agent
 
 log = logging.getLogger(__name__)
@@ -75,10 +79,14 @@ def sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
-    """make_graph: 그래프를 만드는 함수. 테스트에서 가짜 모델 그래프로 바꾼다(기본: 문서 + 티켓)"""
+def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFAULT) -> FastAPI:
+    """make_graph: 그래프를 만드는 함수. 테스트에서 가짜 모델 그래프로 바꾼다(기본: 문서 + 티켓)
+    auth_key: 토큰 서명 키. 기본은 AUTH_SECRET, None이면 인증 끔(모두 익명)
+    """
     make_graph = make_graph or default_graph
     running: set[str] = set()  # 지금 스트림을 돌고 있는 run_id
+    # 실행을 시작한 사용자. 체크포인터처럼 메모리에 두므로 서버를 다시 띄우면 함께 사라진다
+    owners: dict[str, auth.User] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -88,9 +96,11 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
 
     app = FastAPI(title="llm-playground agent", lifespan=lifespan)
     telemetry.instrument_app(app)
+    auth.install(app, auth_key)
 
     def stream(
         run_id: str,
+        user: auth.User,
         inputs: Any,
         *,
         first: tuple[str, ...] = (),
@@ -108,7 +118,7 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
                 yield sse("error", {"message": "이 실행은 아직 진행 중입니다"})
                 return
             running.add(run_id)
-            config = {"configurable": {"thread_id": run_id}}
+            config = {"configurable": {"thread_id": run_id, "user": user}}
             try:
                 if interrupt_id is not None and await _waiting_on(config) != interrupt_id:
                     # 같은 승인을 두 번 보낸 경우. 두 번째가 다음 승인 요청에 잘못 붙지 않게 한다
@@ -164,17 +174,27 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    def owned(run_id: str, user: auth.User) -> None:
+        # 남의 실행은 있는지도 알리지 않는다(403이 아니라 404). 다른 검사보다 먼저 한다
+        if run_id not in owners or owners[run_id] != user:
+            raise HTTPException(404, "없는 실행입니다")
+
     @app.post("/runs")
-    async def start(req: RunRequest) -> StreamingResponse:
+    async def start(req: RunRequest, user: auth.CurrentUser) -> StreamingResponse:
         run_id = str(uuid.uuid4())
+        owners[run_id] = user
         return stream(
             run_id,
+            user,
             graph_agent.initial_state(req.question),
             first=(sse("run", {"run_id": run_id}),),
         )
 
     @app.post("/runs/{run_id}/approval")
-    async def approve(run_id: str, req: ApprovalRequest) -> StreamingResponse:
+    async def approve(
+        run_id: str, req: ApprovalRequest, user: auth.CurrentUser
+    ) -> StreamingResponse:
+        owned(run_id, user)
         # 같은 승인을 두 번 보내면 쓰기가 두 번 실행될 수 있다. 돌고 있는 실행은 받지 않는다
         # (여기서 거르고, 동시에 들어온 경우는 스트림 안에서 한 번 더 거른다)
         if run_id in running:
@@ -191,10 +211,11 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
         asked = pause.value["calls"]
         if len(req.decisions) != len(asked):
             raise HTTPException(422, f"승인할 호출이 {len(asked)}개입니다")
-        return stream(run_id, Command(resume=req.decisions), interrupt_id=pause.id)
+        return stream(run_id, user, Command(resume=req.decisions), interrupt_id=pause.id)
 
     @app.post("/runs/{run_id}/messages")
-    async def follow_up(run_id: str, req: RunRequest) -> StreamingResponse:
+    async def follow_up(run_id: str, req: RunRequest, user: auth.CurrentUser) -> StreamingResponse:
+        owned(run_id, user)
         if run_id in running:
             raise HTTPException(409, "이 실행은 아직 진행 중입니다")
         config = {"configurable": {"thread_id": run_id}}
@@ -205,7 +226,7 @@ def create_app(make_graph: GraphFactory | None = None) -> FastAPI:
             raise HTTPException(409, "승인을 기다리는 실행입니다. 승인부터 보내세요")
         if snapshot.next:
             raise HTTPException(409, "끝나지 않은 실행입니다(오류로 멈춤). 새 실행을 시작하세요")
-        return stream(run_id, graph_agent.initial_state(req.question), follow_up=True)
+        return stream(run_id, user, graph_agent.initial_state(req.question), follow_up=True)
 
     return app
 
@@ -219,10 +240,14 @@ def main() -> None:
     import uvicorn
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    # 승인 없이 쓰기를 막는 장치가 이 서버뿐이라 인증이 없다. 기본은 이 PC에서만 연다
+    # 인증(AUTH_SECRET)이 없으면 이 PC에서만 열 수 있다
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+    try:
+        auth.check_exposure(args.host, auth.secret())
+    except ValueError as e:
+        parser.error(str(e))
     telemetry.setup("agent-api")
     uvicorn.run(create_app(), host=args.host, port=args.port)
 

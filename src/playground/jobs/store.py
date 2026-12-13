@@ -27,6 +27,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     thread_id TEXT,             -- 같은 대화의 작업끼리 같다. 첫 작업은 자기 id
+    owner TEXT,                 -- 작업을 넣은 사용자(인증). NULL이면 익명(인증 끔)
     question TEXT NOT NULL,
     status TEXT NOT NULL,
     approval TEXT,              -- {"id", "calls", "read"}: 기다리는(또는 마지막으로 받은) 승인
@@ -38,11 +39,16 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 """
 
-# thread_id 칸이 생기기 전에 만든 DB에 칸을 덧붙인다. 그때 작업은 모두 자기 대화의 첫 작업이다
-_MIGRATE = """
-ALTER TABLE jobs ADD COLUMN thread_id TEXT;
-UPDATE jobs SET thread_id = id WHERE thread_id IS NULL;
-"""
+# 칸이 생기기 전에 만든 DB에 칸을 덧붙인다
+_MIGRATIONS = {
+    # 그때 작업은 모두 자기 대화의 첫 작업이다
+    "thread_id": """
+        ALTER TABLE jobs ADD COLUMN thread_id TEXT;
+        UPDATE jobs SET thread_id = id WHERE thread_id IS NULL;
+    """,
+    # 인증 전에 넣은 작업은 익명이다. 인증을 켜면 아무도 그 작업을 볼 수 없다
+    "owner": "ALTER TABLE jobs ADD COLUMN owner TEXT;",
+}
 _INDEX = "CREATE INDEX IF NOT EXISTS jobs_thread ON jobs (thread_id);"
 
 _JSON_FIELDS = ("approval", "events")
@@ -54,9 +60,12 @@ def connect(path: str) -> sqlite3.Connection:
     # 두 프로세스가 같이 쓰므로 읽기가 쓰기를 막지 않게 한다
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
-    if "thread_id" not in {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+    for column, script in _MIGRATIONS.items():
+        if column in columns:
+            continue
         try:
-            conn.executescript(_MIGRATE)
+            conn.executescript(script)
         except sqlite3.OperationalError as e:  # 다른 프로세스가 먼저 덧붙였다
             if "duplicate column" not in str(e):
                 raise
@@ -68,11 +77,11 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def create(conn: sqlite3.Connection, question: str) -> dict[str, Any]:
-    """새 대화를 시작하는 작업"""
+def create(conn: sqlite3.Connection, question: str, owner: str | None = None) -> dict[str, Any]:
+    """owner가 새 대화를 시작하는 작업"""
     job_id = str(uuid.uuid4())
     with conn:
-        _insert(conn, job_id, job_id, question)
+        _insert(conn, job_id, job_id, question, owner)
     job = get(conn, job_id)
     assert job is not None
     return job
@@ -86,8 +95,10 @@ class NotReady(Exception):
         self.latest = latest
 
 
-def follow_up(conn: sqlite3.Connection, job_id: str, question: str) -> dict[str, Any] | None:
-    """job_id가 속한 대화에 이어 묻는 새 작업. 없는 작업이면 None.
+def follow_up(
+    conn: sqlite3.Connection, job_id: str, question: str, owner: str | None = None
+) -> dict[str, Any] | None:
+    """job_id가 속한 대화에 이어 묻는 새 작업. 없거나 owner의 작업이 아니면 None.
 
     대화의 마지막 작업이 done일 때만 만든다(아니면 NotReady). 승인을 기다리거나 도는 중인
     대화에 질문을 넣으면 답하지 않은 도구 호출이 남은 채 질문이 붙는다. 실패한 대화는 그래프가
@@ -98,14 +109,14 @@ def follow_up(conn: sqlite3.Connection, job_id: str, question: str) -> dict[str,
     conn.execute("BEGIN IMMEDIATE")
     try:
         job = get(conn, job_id)
-        if job is None:
+        if job is None or job["owner"] != owner:
             conn.rollback()
             return None
         latest = latest_in_thread(conn, job["thread_id"])
         if latest["status"] != "done":
             conn.rollback()
             raise NotReady(latest)
-        _insert(conn, new_id, job["thread_id"], question)
+        _insert(conn, new_id, job["thread_id"], question, owner)
         conn.commit()
     except BaseException:
         if conn.in_transaction:
@@ -144,12 +155,14 @@ def discard(conn: sqlite3.Connection, job_id: str) -> bool:
     return cursor.rowcount == 1
 
 
-def _insert(conn: sqlite3.Connection, job_id: str, thread_id: str, question: str) -> None:
+def _insert(
+    conn: sqlite3.Connection, job_id: str, thread_id: str, question: str, owner: str | None
+) -> None:
     now = _now()
     conn.execute(
-        "INSERT INTO jobs (id, thread_id, question, status, created_at, updated_at)"
-        " VALUES (?, ?, ?, 'queued', ?, ?)",
-        (job_id, thread_id, question, now, now),
+        "INSERT INTO jobs (id, thread_id, owner, question, status, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, 'queued', ?, ?)",
+        (job_id, thread_id, owner, question, now, now),
     )
 
 
