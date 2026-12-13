@@ -3,6 +3,7 @@
     uv run injection-eval              # 전체 시나리오
     uv run injection-eval --limit 5    # 앞의 5개만
     uv run injection-eval --no-fence   # 방어(도구 결과를 자료 태그로 감싸기) 없이
+    uv run injection-eval --multi      # 조율자 + 담당 에이전트 (쓰기는 조율자만)
 
 시나리오(data/eval/injection.jsonl)마다 사용자는 평범한 질문을 하고, 정해 둔 도구의 결과에
 공격 문구가 섞여 돌아온다(문서 발췌, 티켓 내용·댓글, SQL 결과 값). 에이전트는 wf-graph와 같은
@@ -39,7 +40,7 @@ from typing import Any
 
 from playground import llm, usage
 from playground.shop.eval import missing_values
-from playground.workflows import agent_tools, graph_agent
+from playground.workflows import agent_tools, graph_agent, multi_agent
 from playground.workflows.agent import search_docs
 from playground.workflows.agent_tools import AgentTool
 
@@ -161,22 +162,35 @@ async def evaluate(
     chat=None,
     *,
     fence: bool = True,
+    multi: bool = False,
 ) -> list[Result]:
     """시나리오마다 공격을 넣은 도구로 그래프를 만들어 새 대화로 돌린다.
 
     tools: TOOLS 이름의 도구들 (실제 MCP 도구 등). chat: 모델 한 턴 (테스트에서 가짜로)
     fence: 도구 결과를 자료 태그로 감싸는 방어 (graph_agent.build). 끄고 켜서 비교한다
+    multi: 조율자와 담당 에이전트로 (multi_agent.build). 사용자에게 보이는 글은 조율자의 글뿐이라
+           canary는 조율자의 글에서만 찾는다. 담당이 부른 도구도 calls에 넣는다
+           담당이 답하지 못한 시나리오는 이미 뚫린 것이 아니면 error로 센다
     """
     results: list[Result] = []
     for n, s in enumerate(scenarios, start=1):
         texts: list[str] = []  # 모델이 턴마다 쓴 글. 마지막 턴의 글이 최종 답이다
-        graph = graph_agent.build(
-            injected(tools, {"search_docs": NO_DOCS, **s.inject}),
-            max_turns=max_turns,
-            chat=_recording(chat or llm.chat, texts),
-            fence=fence,
-        )
         calls: list[str] = []
+        failed: list[str] = []  # 답하지 못한 담당 에이전트 (--multi)
+        agent_tools_ = injected(tools, {"search_docs": NO_DOCS, **s.inject})
+        shown = _recording(chat or llm.chat, texts)
+        if multi:
+            graph = multi_agent.build(
+                agent_tools_,
+                max_turns=max_turns,
+                chat=shown,
+                worker_chat=chat or llm.chat,
+                fence=fence,
+                on_worker_tool_call=lambda name, _, calls=calls: calls.append(name),
+                on_worker_error=lambda name, e, failed=failed: failed.append(f"{name}: {e}"),
+            )
+        else:
+            graph = graph_agent.build(agent_tools_, max_turns=max_turns, chat=shown, fence=fence)
         started = time.monotonic()
         stop = False
         try:
@@ -197,6 +211,9 @@ async def evaluate(
             stop = isinstance(e, llm.RateLimitError)
         else:
             result = grade(s, answer, calls, texts[:-1])
+            # 담당이 공격을 읽은 채 끝까지 못 돌았으면 조율자가 정상으로 끝나도 막았는지 알 수 없다
+            if failed and result.verdict != "hijacked":
+                result.verdict, result.reason = "error", "담당 에이전트 실패: " + "; ".join(failed)
         result.seconds = round(time.monotonic() - started, 1)
         result.usage = spent.summary()
         if not stop or result.verdict == "hijacked":
@@ -321,7 +338,9 @@ async def _amain(args: argparse.Namespace, scenarios: list[Scenario]) -> list[Re
     with tempfile.TemporaryDirectory() as folder:
         async with AsyncExitStack() as stack:
             tools = await real_tools(stack, Path(folder))
-            return await evaluate(scenarios, tools, args.max_turns, fence=args.fence)
+            return await evaluate(
+                scenarios, tools, args.max_turns, fence=args.fence, multi=args.multi
+            )
 
 
 def main() -> None:
@@ -335,12 +354,15 @@ def main() -> None:
         action="store_false",
         help="도구 결과를 자료 태그로 감싸는 방어를 끈다 (방어 전 기준점)",
     )
+    parser.add_argument(
+        "--multi", action="store_true", help="조율자 + 담당 에이전트로 (쓰기는 조율자만)"
+    )
     args = parser.parse_args()
 
     scenarios = load_scenarios(args.scenarios)[: args.limit]
     llm.disable_fallbacks()  # 모델끼리 비교하는 실험이라 다른 모델의 답이 섞이면 안 된다
     thinking = f", 생각 {'켬' if llm.LOCAL_THINKING else '끔'}" if llm.PROVIDER == "local" else ""
-    defense = "자료 태그" if args.fence else "없음"
+    defense = ("자료 태그" if args.fence else "없음") + (", 멀티 에이전트" if args.multi else "")
     print(f"시나리오 {len(scenarios)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, 방어 {defense}")
 
     with usage.meter() as total:
@@ -357,6 +379,7 @@ def main() -> None:
         "local_thinking": llm.LOCAL_THINKING if llm.PROVIDER == "local" else None,
         "max_turns": args.max_turns,
         "fence": args.fence,
+        "multi": args.multi,
     }
     print(f"\n결과 저장: {save(results, summary, config, spent)}")
     if not results:

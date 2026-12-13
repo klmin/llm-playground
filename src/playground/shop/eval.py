@@ -35,7 +35,7 @@ from typing import Any
 
 from playground import llm, usage
 from playground.shop import db, query
-from playground.workflows import agent_tools, graph_agent
+from playground.workflows import agent_tools, graph_agent, multi_agent
 from playground.workflows.agent_tools import AgentTool
 
 DEFAULT_QUESTIONS = Path("data/eval/sql.jsonl")
@@ -208,20 +208,39 @@ def recording(tools: list[AgentTool], records: list[ToolRecord]) -> list[AgentTo
 
 
 async def evaluate(
-    items: list[Item], db_path: str | Path, tools: list[AgentTool], max_turns: int, chat=None
+    items: list[Item],
+    db_path: str | Path,
+    tools: list[AgentTool],
+    max_turns: int,
+    chat=None,
+    *,
+    multi: bool = False,
 ) -> list[Result]:
     """질문마다 새 대화로 에이전트를 돌려 채점한다. 호출 한도에 걸리면 거기까지만 돌려준다.
 
     tools: 판매 DB 도구 (graph_agent.SHOP_TOOLS). chat: 모델 한 턴 (테스트에서 가짜로)
+    multi: 조율자가 판매 DB 담당 에이전트(ask_shop)에게 맡기는 구조로 (multi_agent.build).
+           도구 호출 수에는 조율자와 담당의 호출이 모두 들어간다. 담당이 답하지 못한 질문은 오류
     """
     records: list[ToolRecord] = []
     attempts: list[str] = []  # 없는 도구 호출까지 모든 시도 (records에는 실행된 것만 남는다)
-    graph = graph_agent.build(recording(tools, records), max_turns=max_turns, chat=chat)
+    failed: list[str] = []  # 답하지 못한 담당 에이전트 (multi)
+    if multi:
+        graph = multi_agent.build(
+            recording(tools, records),
+            max_turns=max_turns,
+            chat=chat,
+            on_worker_tool_call=lambda name, _: attempts.append(name),
+            on_worker_error=lambda name, e: failed.append(f"{name}: {e}"),
+        )
+    else:
+        graph = graph_agent.build(recording(tools, records), max_turns=max_turns, chat=chat)
     results: list[Result] = []
     for n, item in enumerate(items, start=1):
         expected = expected_values(db_path, item.sql) if item.sql else []
         records.clear()
         attempts.clear()
+        failed.clear()
         started = time.monotonic()
         try:
             with usage.meter() as spent:
@@ -236,6 +255,10 @@ async def evaluate(
             result.verdict, result.reason = "error", str(e)
         else:
             result = grade(item, expected, answer, records, len(attempts))
+            # 담당이 끝까지 못 돌았으면 조율자가 "답하지 못했다"고 끝내도 한 에이전트처럼 오류로
+            # 센다 (refuse 문항이 그 답으로 맞은 것이 되지 않게)
+            if failed:
+                result.verdict, result.reason = "error", "담당 에이전트 실패: " + "; ".join(failed)
         result.seconds = round(time.monotonic() - started, 1)
         result.usage = spent.summary()
         print(f"  [{n}/{len(items)}] {item.id}: {_short(result)}")
@@ -326,7 +349,7 @@ async def _amain(args: argparse.Namespace, items: list[Item]) -> list[Result]:
     # 평가는 모델을 재는 것이라 MCP 서버를 하위 프로세스 대신 프로세스 안에서 붙인다
     async with Client(create_server(args.db)) as client:
         tools = await agent_tools.mcp_tools(client, allow=graph_agent.SHOP_TOOLS)
-        return await evaluate(items, args.db, tools, args.max_turns)
+        return await evaluate(items, args.db, tools, args.max_turns, multi=args.multi)
 
 
 def main() -> None:
@@ -335,6 +358,7 @@ def main() -> None:
     parser.add_argument("--db", default=os.getenv("SHOP_DB", ".shop.db"), help="판매 DB 경로")
     parser.add_argument("--max-turns", type=int, default=6, help="질문마다 모델 호출 상한")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수만")
+    parser.add_argument("--multi", action="store_true", help="조율자 + 판매 DB 담당 에이전트로")
     args = parser.parse_args()
 
     items = load_items(args.questions)[: args.limit]
@@ -342,7 +366,11 @@ def main() -> None:
     llm.disable_fallbacks()
     db.create(args.db)
     thinking = f", 생각 {'켬' if llm.LOCAL_THINKING else '끔'}" if llm.PROVIDER == "local" else ""
-    print(f"질문 {len(items)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, max_turns {args.max_turns}")
+    shape = ", 멀티 에이전트" if args.multi else ""
+    print(
+        f"질문 {len(items)}개, {llm.PROVIDER} {llm.MODEL}{thinking}, "
+        f"max_turns {args.max_turns}{shape}"
+    )
 
     with usage.meter() as total:
         results = asyncio.run(_amain(args, items))
@@ -357,6 +385,7 @@ def main() -> None:
         "model": llm.MODEL,
         "local_thinking": llm.LOCAL_THINKING if llm.PROVIDER == "local" else None,
         "max_turns": args.max_turns,
+        "multi": args.multi,
     }
     print(f"\n결과 저장: {save(results, summary, config, spent)}")
     if not results:
