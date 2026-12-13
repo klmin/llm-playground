@@ -18,6 +18,8 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.51b0",
     "opentelemetry-sdk>=1.30",
     "pyjwt>=2.8",
+    "pypdf>=5",
+    "python-docx>=1.1",
     "python-dotenv>=1.0",
     "uvicorn>=0.30",
 ]

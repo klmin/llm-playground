@@ -3,12 +3,15 @@
 import asyncio
 import json
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from playground.rag import index_events, index_worker, store
 from playground.rag.index_events import FileEvent
 from test_store import FakeEmbedding
+
+TRAVEL_PDF = Path(__file__).parent / "fixtures" / "travel.pdf"
 
 
 class CountingEmbedding(FakeEmbedding):
@@ -184,8 +187,32 @@ def test_이동은_옛_경로를_빼고_새_경로를_넣는다(docs, run):
 
 
 def test_색인하지_않는_파일_종류는_건너뛴다(docs, run):
-    (docs / "a.pdf").write_bytes(b"%PDF")
-    assert run(("upsert", "a.pdf", 1)) == ["ignored"]
+    (docs / "a.png").write_bytes(b"\x89PNG")
+    assert run(("upsert", "a.png", 1)) == ["ignored"]
+
+
+def test_PDF는_쪽_번호와_함께_색인하고_같은_내용이면_건너뛴다(docs, run):
+    import shutil
+
+    shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
+    assert run(("upsert", "travel.pdf", 1), ("upsert", "travel.pdf", 2)) == [
+        "indexed",
+        "unchanged",
+    ]
+    got = store.collection().get(where={"source": "travel.pdf"}, include=["metadatas"])
+    assert sorted(m["page"] for m in got["metadatas"]) == [1, 2]
+
+
+def test_읽지_못하게_바뀐_파일은_옛_내용을_빼고_고치면_다시_색인한다(docs, run):
+    import shutil
+
+    shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
+    run(("upsert", "travel.pdf", 1))
+    (docs / "travel.pdf").write_bytes(b"%PDF-1.7 broken")
+    assert run(("upsert", "travel.pdf", 2)) == ["unreadable"]
+    assert texts("travel.pdf") == []  # 옛 내용으로 답하지 않는다
+    shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
+    assert run(("upsert", "travel.pdf", 1), ("upsert", "travel.pdf", 3)) == ["stale", "indexed"]
 
 
 def test_폴더_밖을_가리키는_링크는_색인하지_않는다(docs, run, tmp_path):

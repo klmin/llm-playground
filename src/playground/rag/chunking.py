@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 # 청크를 자를 때 이 순서로 자연스러운 경계를 찾는다
@@ -9,10 +10,19 @@ _SEPARATORS = ("\n\n", "\n", ". ", " ")
 
 
 @dataclass(frozen=True)
+class Page:
+    """문서에서 읽은 글 한 덩어리. PDF는 쪽마다 하나, 쪽이 없는 형식은 문서 전체가 하나"""
+
+    text: str
+    number: int | None = None  # 1부터 세는 쪽 번호 (쪽이 없는 형식이면 None)
+
+
+@dataclass(frozen=True)
 class Chunk:
     text: str
     source: str
     index: int
+    page: int | None = None  # 이 청크가 나온 쪽 (인용을 "문서 p.3"처럼 보여 준다)
 
     @property
     def id(self) -> str:
@@ -51,7 +61,16 @@ def split_text(text: str, size: int = 400, overlap: int = 80) -> list[str]:
 
 
 def chunk_document(text: str, source: str, size: int = 400, overlap: int = 80) -> list[Chunk]:
-    return [Chunk(t, source, i) for i, t in enumerate(split_text(text, size, overlap))]
+    return chunk_pages([Page(text)], source, size, overlap)
+
+
+def chunk_pages(
+    pages: Iterable[Page], source: str, size: int = 400, overlap: int = 80
+) -> list[Chunk]:
+    """쪽마다 쪼개 청크가 쪽을 넘지 않게 한다. 청크 번호는 문서 전체에서 이어 센다
+    (이웃 청크를 이어 붙일 때 쪽이 바뀌어도 순서가 맞게)"""
+    pieces = [(t, page.number) for page in pages for t in split_text(page.text, size, overlap)]
+    return [Chunk(t, source, i, n) for i, (t, n) in enumerate(pieces)]
 
 
 def _find_break(text: str, lo: int, hi: int) -> int | None:

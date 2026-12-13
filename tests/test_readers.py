@@ -1,0 +1,106 @@
+"""파일 형식별 읽기: PDF 쪽 번호, DOCX 제목·표, 읽을 수 없는 파일 (모델·네트워크 없음)."""
+
+from pathlib import Path
+
+import pytest
+from docx import Document
+from pypdf import PdfReader, PdfWriter
+
+from playground.rag import readers
+from playground.rag.chunking import Page, chunk_pages
+from playground.rag.readers import Unreadable, read
+
+TRAVEL_PDF = Path(__file__).parent / "fixtures" / "travel.pdf"
+
+
+def test_PDF는_쪽마다_읽고_쪽_번호를_남긴다():
+    pages = read(TRAVEL_PDF)
+    assert [p.number for p in pages] == [1, 2]
+    assert "국내 출장 숙박비" in pages[0].text and "해외" not in pages[0].text
+    assert "해외 출장 숙박비" in pages[1].text
+
+
+def test_PDF_글자의_겹친_공백과_줄_끝_공백을_정리한다():
+    # 글꼴이 바뀌는 자리(한글 사이의 숫자 등)에서 공백이 겹쳐 나온다
+    raw = "  1  박에\t10\u00a0 만 원 \n\n  다음 줄  "
+    assert readers._tidy(raw) == "1 박에 10 만 원\n\n다음 줄"
+
+
+def test_청크는_쪽을_넘지_않고_번호는_문서_전체에서_이어_센다():
+    pages = [Page("가" * 30, 1), Page("나" * 30, 2)]
+    chunks = chunk_pages(pages, "a.pdf", size=20, overlap=0)
+    assert [(c.index, c.page) for c in chunks] == [(0, 1), (1, 1), (2, 2), (3, 2)]
+    assert all(set(c.text) == {"가"} for c in chunks if c.page == 1)
+
+
+def test_DOCX는_제목을_마크다운으로_표를_행으로_본문_순서대로_읽는다(tmp_path):
+    doc = Document()
+    doc.add_heading("출장비 규정", level=1)
+    doc.add_paragraph("숙박비는 아래 표를 따른다.")
+    table = doc.add_table(rows=2, cols=2)
+    for row, values in zip(table.rows, [("구분", "한도"), ("국내", "10만 원")], strict=True):
+        for cell, value in zip(row.cells, values, strict=True):
+            cell.text = value
+    doc.add_heading("정산", level=2)
+    doc.add_paragraph("   ")  # 빈 문단은 뺀다
+    doc.save(tmp_path / "a.docx")
+
+    [page] = read(tmp_path / "a.docx")
+    assert page.number is None
+    assert page.text == (
+        "# 출장비 규정\n\n숙박비는 아래 표를 따른다.\n\n구분 | 한도\n\n국내 | 10만 원\n\n## 정산"
+    )
+
+
+def test_DOCX_병합한_셀은_한_번만_쓴다(tmp_path):
+    doc = Document()
+    table = doc.add_table(rows=1, cols=3)
+    table.cell(0, 0).merge(table.cell(0, 1)).text = "합친 칸"
+    table.cell(0, 2).text = "끝"
+    doc.save(tmp_path / "a.docx")
+    assert read(tmp_path / "a.docx")[0].text == "합친 칸 | 끝"
+
+
+def test_글자_층이_없는_PDF는_읽지_못한다(tmp_path):
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)  # 스캔한 쪽처럼 글자가 없다
+    writer.write(tmp_path / "scan.pdf")
+    with pytest.raises(Unreadable, match="OCR"):
+        read(tmp_path / "scan.pdf")
+
+
+def test_암호가_걸린_PDF는_읽지_못하고_빈_암호면_읽는다(tmp_path):
+    for name, password in [("locked.pdf", "secret"), ("open.pdf", "")]:
+        writer = PdfWriter(clone_from=PdfReader(TRAVEL_PDF))
+        writer.encrypt(user_password=password, owner_password="owner")
+        writer.write(tmp_path / name)
+    with pytest.raises(Unreadable, match="암호"):
+        read(tmp_path / "locked.pdf")
+    assert len(read(tmp_path / "open.pdf")) == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("broken.pdf", b"%PDF-1.7 garbage"),
+        ("broken.docx", b"PK not a zip"),
+        ("bad.md", b"\xff\xfe"),
+    ],
+)
+def test_깨진_파일은_형식을_가리지_않고_Unreadable(tmp_path, name, data):
+    (tmp_path / name).write_bytes(data)
+    with pytest.raises(Unreadable):
+        read(tmp_path / name)
+
+
+def test_없는_파일은_그대로_FileNotFoundError(tmp_path):
+    # 증분 색인은 이것을 지운 파일로 다룬다 (읽지 못한 파일과 구분)
+    with pytest.raises(FileNotFoundError):
+        read(tmp_path / "gone.pdf")
+
+
+def test_모르는_형식은_ValueError_확장자는_대소문자를_가리지_않는다(tmp_path):
+    with pytest.raises(ValueError):
+        read(tmp_path / "a.png")
+    assert readers.supported("A.PDF") and readers.supported("b.Docx")
+    assert not readers.supported("c.hwp")

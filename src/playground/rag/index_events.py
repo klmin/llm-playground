@@ -26,13 +26,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from playground.rag import store
-from playground.rag.chunking import chunk_document
-from playground.rag.ingest import EXTENSIONS
+from playground.rag.chunking import Page, chunk_pages
+from playground.rag.readers import Unreadable, read, supported
 
 Kind = Literal["upsert", "delete"]
 # indexed: 새로 임베딩함, unchanged: 내용이 같아 건너뜀, deleted: 색인에서 뺌,
-# stale: 이미 같거나 새 version을 반영함, ignored: 색인하지 않는 파일 종류
-Outcome = Literal["indexed", "unchanged", "deleted", "stale", "ignored"]
+# stale: 이미 같거나 새 version을 반영함, ignored: 색인하지 않는 파일 종류,
+# unreadable: 깨지거나 암호가 걸려 읽지 못함 (옛 내용으로 답하지 않게 색인에서 뺀다)
+Outcome = Literal["indexed", "unchanged", "deleted", "stale", "ignored", "unreadable"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS indexed (
@@ -90,7 +91,7 @@ def apply(
     """이벤트 하나를 색인과 장부에 반영하고, 무엇을 했는지 돌려준다."""
     root = folder.resolve()
     key = root.as_posix()
-    if PurePosixPath(event.source).suffix not in EXTENSIONS:
+    if not supported(event.source):
         return "ignored"
     last = conn.execute(
         "SELECT version, fingerprint FROM indexed WHERE folder = ? AND source = ?",
@@ -99,36 +100,44 @@ def apply(
     if last and last["version"] >= event.version:
         return "stale"
 
-    text = _read(root, event.source) if event.type == "upsert" else None
-    if text is None:
+    outcome: Outcome = "deleted"
+    try:
+        pages = _read(root, event.source) if event.type == "upsert" else None
+    except Unreadable:
+        pages, outcome = None, "unreadable"
+    if pages is None:
+        # 장부에는 지운 파일처럼 남는다. 고친 파일은 더 큰 version으로 다시 온다
         store.remove_source(event.source, key)
         _record(conn, key, event, None)
-        return "deleted"
+        return outcome
 
-    fingerprint = _fingerprint(text, size, overlap)
+    fingerprint = _fingerprint(pages, size, overlap)
     if store.source_fingerprint(event.source, key) == fingerprint:
         _record(conn, key, event, fingerprint)
         return "unchanged"
-    chunks = chunk_document(text, event.source, size, overlap)
+    chunks = chunk_pages(pages, event.source, size, overlap)
     extra = {"size": size, "overlap": overlap, "fingerprint": fingerprint}
     store.replace_source(event.source, chunks, folder=key, extra=extra)
     _record(conn, key, event, fingerprint)
     return "indexed"
 
 
-def _read(root: Path, source: str) -> str | None:
-    """폴더 안의 파일 내용. 없으면 None. 링크로 폴더 밖을 가리키면 ValueError"""
+def _read(root: Path, source: str) -> list[Page] | None:
+    """폴더 안의 파일 내용. 없으면 None. 링크로 폴더 밖을 가리키면 ValueError,
+    읽을 수 없는 파일이면 Unreadable"""
     path = (root / source).resolve()
     if not path.is_relative_to(root):
         raise ValueError(f"폴더 밖을 가리키는 파일입니다: {source}")
     try:
-        return path.read_text(encoding="utf-8")
+        return read(root / source)  # 형식은 링크가 가리킨 이름이 아니라 이벤트의 이름으로 정한다
     except (FileNotFoundError, IsADirectoryError):
         return None
 
 
-def _fingerprint(text: str, size: int, overlap: int) -> str:
-    # 청크 설정이 바뀌면 내용이 같아도 다시 쪼개야 하므로 함께 넣는다
+def _fingerprint(pages: list[Page], size: int, overlap: int) -> str:
+    # 청크 설정이 바뀌면 내용이 같아도 다시 쪼개야 하므로 함께 넣는다.
+    # 쪽이 하나인 문서(.md 등)는 예전과 같은 값이 나와 다시 임베딩하지 않는다
+    text = "\f".join(p.text if p.number is None else f"{p.number}\n{p.text}" for p in pages)
     return hashlib.sha256(f"{size}:{overlap}\n{text}".encode()).hexdigest()
 
 
