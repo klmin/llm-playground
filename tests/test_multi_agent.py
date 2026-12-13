@@ -144,8 +144,16 @@ def test_쓰기는_조율자가_하고_승인할_때_어느_담당에게_무엇�
 def test_담당이_답하지_못하면_조율자에게_실패로_돌려준다():
     boss = FakeModel(calls(("ask_docs", {"task": "연차"})), final("찾지 못했습니다."))
     worker = FakeModel(calls(("search_docs", {"query": "연차"})))  # 상한(1회)까지 도구만 부른다
-    graph = multi_agent.build(TOOLS, chat=boss, worker_chat=worker, worker_turns=1)
+    errors = []
+    graph = multi_agent.build(
+        TOOLS,
+        chat=boss,
+        worker_chat=worker,
+        worker_turns=1,
+        on_worker_error=lambda name, e: errors.append((name, type(e))),
+    )
     assert run(graph) == "찾지 못했습니다."
+    assert errors == [("ask_docs", llm.LLMError)]  # 평가가 끝까지 못 돈 시도를 알 수 있다
     (result,) = boss.seen[1][-1]["content"]
     assert result["is_error"] is True
     assert "ask_docs 담당이 답하지 못했습니다" in result["content"]

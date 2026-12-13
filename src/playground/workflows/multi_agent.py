@@ -91,6 +91,7 @@ WORKERS = (
 )
 
 ToolCallback = Callable[[str, dict[str, Any]], None]
+ErrorCallback = Callable[[str, llm.LLMError], None]
 
 
 def build(
@@ -102,6 +103,7 @@ def build(
     worker_chat: graph_agent.Chat | None = None,
     fence: bool = True,
     on_worker_tool_call: ToolCallback | None = None,
+    on_worker_error: ErrorCallback | None = None,
     **supervisor: Any,
 ) -> Any:
     """supervisor 그래프를 만든다. tools는 graph_agent.build에 넘기던 것과 같은 도구 목록이다.
@@ -113,6 +115,8 @@ def build(
     chat: supervisor의 모델 한 턴. worker_chat: 담당 에이전트의 모델 한 턴 (기본 chat).
           사용자에게 보이는 글은 supervisor의 글뿐이라 평가는 둘을 나눠 받는다
     on_worker_tool_call: 담당 에이전트가 도구를 부를 때마다 (이름, 인자). 평가가 호출 수를 센다
+    on_worker_error: 담당 에이전트가 답하지 못할 때마다 (담당 이름, 오류). 조율자는 실패 결과만
+                     보고 정상으로 끝날 수 있어, 평가가 끝까지 못 돈 시도를 알 수 있게 한다
     supervisor: 나머지는 supervisor의 graph_agent.build로 (checkpointer, stream_tokens, history 등)
     """
     by_name = {t.spec.name: t for t in tools}
@@ -133,7 +137,7 @@ def build(
             chat=worker_chat or chat,
             fence=fence,
         )
-        delegates.append(_delegate(worker, graph, on_worker_tool_call))
+        delegates.append(_delegate(worker, graph, on_worker_tool_call, on_worker_error))
     rest = [t for t in tools if t.spec.name not in claimed]
     return graph_agent.build(
         delegates + rest,
@@ -159,7 +163,12 @@ TASK_SCHEMA = {
 }
 
 
-def _delegate(worker: Worker, graph: Any, on_tool_call: ToolCallback | None) -> AgentTool:
+def _delegate(
+    worker: Worker,
+    graph: Any,
+    on_tool_call: ToolCallback | None,
+    on_error: ErrorCallback | None,
+) -> AgentTool:
     """담당 에이전트를 supervisor가 부를 도구로. 부를 때마다 새 대화로 돈다."""
 
     async def run(args: dict[str, Any]) -> tuple[str, bool]:
@@ -172,6 +181,8 @@ def _delegate(worker: Worker, graph: Any, on_tool_call: ToolCallback | None) -> 
         except llm.RateLimitError:
             raise  # 한도는 담당을 바꿔도 같다. 평가처럼 한도에서 멈추는 쪽이 알게 올린다
         except llm.LLMError as e:  # 상한, 거절, 잘림: supervisor가 보고 다르게 맡기거나 알린다
+            if on_error:
+                on_error(worker.name, e)
             return f"{worker.name} 담당이 답하지 못했습니다: {e}", True
         return answer or "(담당 에이전트가 빈 답을 냈습니다)", False
 
