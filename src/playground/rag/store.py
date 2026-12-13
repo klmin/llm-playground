@@ -94,14 +94,22 @@ def remove_missing(folder: str, keep: set[str]) -> list[str]:
     metadatas = col.get(where={"folder": folder}, include=["metadatas"])["metadatas"] or []
     gone = sorted({str(m["source"]) for m in metadatas} - keep)
     for source in gone:
-        col.delete(where=_in_folder(folder, source))
+        remove_source(source, folder)
     return gone
+
+
+def remove_source(source: str, folder: str = "") -> None:
+    """한 문서의 청크를 모두 지운다. 없으면 아무 일도 하지 않는다."""
+    collection().delete(where=_in_folder(folder, source))
+
+
+def has_source(source: str, folder: str = "") -> bool:
+    """한 문서의 청크가 색인에 있는가"""
+    return bool(collection().get(where=_in_folder(folder, source), limit=1, include=[])["ids"])
 
 
 def _in_folder(folder: str, source: str) -> dict:
     return {"$and": [{"folder": folder}, {"source": source}]}
-
-
 
 
 def indexed_count() -> int:

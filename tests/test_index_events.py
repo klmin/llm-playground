@@ -1,0 +1,203 @@
+"""파일 이벤트 증분 색인: 버전·중복·삭제·내용이 같으면 건너뛰기 (임시 Chroma, 가짜 임베딩)."""
+
+import asyncio
+import json
+from contextlib import closing
+
+import pytest
+
+from playground.rag import index_events, index_worker, store
+from playground.rag.index_events import FileEvent
+from test_store import FakeEmbedding
+
+
+class CountingEmbedding(FakeEmbedding):
+    """임베딩한 글 수를 센다 (다시 임베딩했는지 보려고)"""
+
+    texts = 0
+
+    def __call__(self, input):
+        CountingEmbedding.texts += len(input)
+        return super().__call__(input)
+
+
+@pytest.fixture(autouse=True)
+def temp_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
+    monkeypatch.setattr(store, "_embedding_function", CountingEmbedding)
+    CountingEmbedding.texts = 0
+    store.collection.cache_clear()
+    yield
+    store.collection.cache_clear()
+
+
+@pytest.fixture
+def docs(tmp_path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def run(docs, tmp_path):
+    """이벤트를 차례로 반영하고 결과들을 돌려준다"""
+    db = str(tmp_path / "index.db")
+
+    def apply(*events: tuple[str, str, int], **settings) -> list[str]:
+        with closing(index_events.connect(db)) as conn:
+            return [
+                index_events.apply(FileEvent(kind, source, version), docs, conn, **settings)
+                for kind, source, version in events
+            ]
+
+    return apply
+
+
+def texts(source: str) -> list[str]:
+    got = store.collection().get(where={"source": source}, include=["documents"])
+    return got["documents"]
+
+
+def test_올린_파일만_색인하고_고치면_바뀐_내용으로_바꾼다(docs, run):
+    (docs / "a.md").write_text("연차는 15일", encoding="utf-8")
+    (docs / "b.md").write_text("건드리지 않은 문서", encoding="utf-8")
+    assert run(("upsert", "a.md", 1)) == ["indexed"]
+    assert texts("a.md") == ["연차는 15일"] and texts("b.md") == []
+
+    (docs / "a.md").write_text("연차는 20일", encoding="utf-8")
+    assert run(("upsert", "a.md", 2)) == ["indexed"]
+    assert texts("a.md") == ["연차는 20일"]
+
+
+def test_지우면_검색에서_바로_사라진다(docs, run):
+    (docs / "a.md").write_text("야간 당직 수당", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    assert [h.path for h in store.search("당직", mode="keyword")] == ["a.md"]
+
+    (docs / "a.md").unlink()
+    assert run(("delete", "a.md", 2)) == ["deleted"]
+    assert store.search("당직", mode="keyword") == []
+
+
+def test_같은_이벤트가_다시_와도_결과가_같다(docs, run):
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    assert run(("upsert", "a.md", 1), ("upsert", "a.md", 1)) == ["indexed", "stale"]
+    assert texts("a.md") == ["내용"]
+    assert CountingEmbedding.texts == 1
+
+
+def test_늦게_온_옛_delete가_다시_만든_파일을_지우지_않는다(docs, run):
+    # 지웠다가 같은 이름으로 다시 올렸는데, 옛 delete가 재전달로 뒤늦게 온 경우
+    (docs / "a.md").write_text("다시 올린 내용", encoding="utf-8")
+    assert run(("upsert", "a.md", 6), ("delete", "a.md", 5)) == ["indexed", "stale"]
+    assert texts("a.md") == ["다시 올린 내용"]
+
+
+def test_지운_뒤에_늦게_온_옛_upsert가_되살리지_않는다(docs, run):
+    (docs / "a.md").write_text("지울 내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    assert run(("delete", "a.md", 3), ("upsert", "a.md", 2)) == ["deleted", "stale"]
+    assert texts("a.md") == []
+
+
+def test_upsert인데_파일이_없으면_색인에서_뺀다(docs, run):
+    (docs / "a.md").write_text("곧 지울 내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (docs / "a.md").unlink()  # delete 이벤트가 오기 전에 upsert가 한 번 더 온 경우
+    assert run(("upsert", "a.md", 2), ("delete", "a.md", 3)) == ["deleted", "deleted"]
+    assert texts("a.md") == []
+
+
+def test_내용이_같으면_다시_임베딩하지_않는다(docs, run):
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    assert run(("upsert", "a.md", 1), ("upsert", "a.md", 2)) == ["indexed", "unchanged"]
+    assert CountingEmbedding.texts == 1
+
+
+def test_청크_설정이_바뀌면_내용이_같아도_다시_색인한다(docs, run):
+    (docs / "a.md").write_text("가나다라마바사 " * 10, encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    assert run(("upsert", "a.md", 2), size=30, overlap=5) == ["indexed"]
+    assert len(texts("a.md")) > 1
+
+
+def test_장부에_있어도_청크가_없으면_다시_색인한다(docs, run):
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    store.remove_source("a.md", docs.resolve().as_posix())  # 색인을 지우고 새로 만든 경우
+    assert run(("upsert", "a.md", 2)) == ["indexed"]
+    assert texts("a.md") == ["내용"]
+
+
+def test_이동은_옛_경로를_빼고_새_경로를_넣는다(docs, run):
+    (docs / "new.md").write_text("옮긴 문서", encoding="utf-8")
+    run(("upsert", "old.md", 1))  # 그때는 old.md였다고 치고 장부만 남긴다
+    sent = index_worker.events("move", ["old.md", "new.md"], 2)
+    assert [e.to_message() for e in sent] == [
+        {"type": "delete", "source": "old.md", "version": 2},
+        {"type": "upsert", "source": "new.md", "version": 2},
+    ]
+    assert run(*((e.type, e.source, e.version) for e in sent)) == ["deleted", "indexed"]
+    assert texts("new.md") == ["옮긴 문서"]
+
+
+def test_색인하지_않는_파일_종류는_건너뛴다(docs, run):
+    (docs / "a.pdf").write_bytes(b"%PDF")
+    assert run(("upsert", "a.pdf", 1)) == ["ignored"]
+
+
+def test_폴더_밖을_가리키는_링크는_색인하지_않는다(docs, run, tmp_path):
+    (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
+    (docs / "link.md").symlink_to(tmp_path / "secret.md")
+    with pytest.raises(ValueError, match="폴더 밖"):
+        run(("upsert", "link.md", 1))
+    assert texts("link.md") == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        [],
+        {"type": "rename", "source": "a.md", "version": 1},
+        {"type": "upsert", "source": "../secret.md", "version": 1},
+        {"type": "upsert", "source": "/etc/passwd", "version": 1},
+        {"type": "upsert", "source": "a\\..\\..\\b.md", "version": 1},
+        {"type": "upsert", "source": "", "version": 1},
+        {"type": "upsert", "source": "a.md", "version": -1},
+        {"type": "upsert", "source": "a.md", "version": True},
+        {"type": "upsert", "source": "a.md", "version": "1"},
+        {"type": "upsert", "source": "a.md"},
+    ],
+)
+def test_잘못된_이벤트는_ValueError(message):
+    with pytest.raises(ValueError):
+        FileEvent.parse(message)
+
+
+def test_이벤트를_JSON으로_주고받아도_같다():
+    event = FileEvent("upsert", "policies/leave.md", 7)
+    assert FileEvent.parse(json.loads(json.dumps(event.to_message()))) == event
+
+
+def test_작업자는_메시지를_반영하고_결과를_남긴다(docs, tmp_path):
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    db = str(tmp_path / "index.db")
+    message = {"type": "upsert", "source": "a.md", "version": 1}
+    assert index_worker.handle(message, docs, db) == "indexed"
+    assert index_worker.handle(message, docs, db) == "stale"
+
+
+def test_작업자는_Kafka_메시지를_순서대로_반영한다(docs, tmp_path, monkeypatch):
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    monkeypatch.setenv("INDEX_DB", str(tmp_path / "index.db"))
+    seen = {}
+
+    async def consume(handle, **kwargs):
+        seen.update(kwargs)
+        await handle({"type": "upsert", "source": "a.md", "version": 1})
+        await handle({"type": "delete", "source": "a.md", "version": 2})
+
+    monkeypatch.setattr(index_worker.bus, "consume", consume)
+    asyncio.run(index_worker.amain(docs, 400, 80))
+    assert seen == {"name": "file-events", "group": "rag-indexers"}
+    assert texts("a.md") == []

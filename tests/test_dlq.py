@@ -58,7 +58,7 @@ class Kafka:
 
             async def __aiter__(self):
                 for i, value in enumerate(kafka.values):
-                    yield Record(bus.topic(), value, i, headers=[("traceparent", b"x")])
+                    yield Record(kafka.topics[0], value, i, headers=[("traceparent", b"x")])
 
         self.Producer, self.Consumer = Producer, Consumer
 
@@ -288,3 +288,33 @@ def test_정리에_실패해_남은_작업은_force로만_되돌리고_잘못된
     assert get(db_path, stuck)["status"] == "queued"
     with closing(store.connect(db_path)) as conn:
         assert dlq.reset_job(conn, {"type": [], "job_id": stuck}) is None
+
+
+def test_다른_토픽과_그룹을_읽고_DLQ도_그_토픽을_따른다(kafka, monkeypatch):
+    groups = []
+    k = kafka([b"not json"])
+    consumer = k.Consumer
+
+    def make(*topics, **config):
+        groups.append(config["group_id"])
+        return consumer(*topics, **config)
+
+    monkeypatch.setattr(aiokafka, "AIOKafkaConsumer", make)
+
+    async def handle(message):
+        pass
+
+    consume(handle, name="file-events", group="indexers")
+    assert k.topics == ("file-events",) and groups == ["indexers"]
+    assert [s[0] for s in k.sent] == ["file-events.dlq"]
+
+
+def test_producer는_고른_필드를_key로_보낸다(kafka):
+    k = kafka([])
+
+    async def send():
+        async with bus.producer("file-events", key="source") as publish:
+            await publish({"type": "upsert", "source": "a.md", "version": 1})
+
+    asyncio.run(send())
+    assert [(s[0], s[2]) for s in k.sent] == [("file-events", b"a.md")]

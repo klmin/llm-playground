@@ -1,6 +1,9 @@
-"""Kafka로 작업 메시지를 주고받는다. 테스트는 이 모듈 대신 메모리 큐를 넘긴다.
+"""Kafka로 메시지를 주고받는다. 작업(jobs)과 파일 이벤트 증분 색인(rag/index_worker.py)이 함께 쓴다.
+테스트는 이 모듈 대신 메모리 큐를 넘긴다.
 
-메시지 (JSON, key = job_id)
+토픽은 기본이 작업 토픽이고, producer(name, key)·consume(name=, group=)으로 다른 토픽을 쓴다.
+
+작업 메시지 (JSON, key = job_id)
     {"type": "start",  "job_id"}
     {"type": "resume", "job_id", "approval_id", "decisions": [bool, ...]}
 
@@ -56,7 +59,8 @@ def bootstrap() -> str:
 
 
 @asynccontextmanager
-async def producer() -> AsyncIterator[Publish]:
+async def producer(name: str | None = None, key: str = "job_id") -> AsyncIterator[Publish]:
+    """name 토픽(기본은 작업 토픽)으로 보낸다. 메시지의 key 필드를 Kafka key로 쓴다."""
     from aiokafka import AIOKafkaProducer
 
     kafka = AIOKafkaProducer(
@@ -65,10 +69,10 @@ async def producer() -> AsyncIterator[Publish]:
         enable_idempotence=True,  # 재시도해도 같은 메시지가 두 번 쌓이지 않게
     )
     await kafka.start()
-    name = topic()
+    name = name or topic()
 
     async def publish(message: dict[str, Any]) -> None:
-        attributes = _attributes(name, "send", message.get("job_id"))
+        attributes = _attributes(name, "send", message.get(key))
         attributes["jobs.message.type"] = message.get("type")
         with telemetry.span(f"send {name}", attributes, kind=SpanKind.PRODUCER):
             # 트레이스 정보(traceparent)를 헤더에 실어 작업자가 같은 트레이스로 잇게 한다
@@ -77,7 +81,7 @@ async def producer() -> AsyncIterator[Publish]:
             await kafka.send_and_wait(
                 name,
                 json.dumps(message, ensure_ascii=False).encode(),
-                key=message["job_id"].encode(),
+                key=str(message[key]).encode(),
                 headers=[(k, v.encode()) for k, v in carrier.items()],
             )
 
@@ -90,20 +94,23 @@ async def producer() -> AsyncIterator[Publish]:
 async def consume(
     handle: Handle,
     *,
+    name: str | None = None,
+    group: str = GROUP,
     on_dead: OnDead | None = None,
     attempts: int = MAX_ATTEMPTS,
     backoff: float = BACKOFF_SECONDS,
 ) -> None:
     """메시지를 하나씩 처리하고, 끝난 뒤 커밋한다. 멈출 때까지 돈다.
 
-    handle이 예외를 내면 attempts번까지 다시 하고, 그래도 안 되면 DLQ로 옮긴다.
+    handle이 예외를 내면 attempts번까지 다시 하고, 그래도 안 되면 DLQ(<토픽>.dlq)로 옮긴다.
+    name, group: 읽을 토픽과 컨슈머 그룹. 기본은 작업 토픽과 작업자 그룹
     """
     from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 
     consumer = AIOKafkaConsumer(
-        topic(),
+        name or topic(),
         bootstrap_servers=bootstrap(),
-        group_id=GROUP,
+        group_id=group,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
     )
@@ -170,7 +177,7 @@ async def _dead_letter(dead, record, reason: str, error_type: str | None, attemp
         ("dlq.partition", str(record.partition).encode()),
         ("dlq.offset", str(record.offset).encode()),
     ]
-    name = dlq_topic()
+    name = f"{record.topic}.dlq"
     attributes = _attributes(name, "send", _key(record))
     attributes["jobs.dlq.reason"] = reason
     with telemetry.span(f"send {name}", attributes, kind=SpanKind.PRODUCER):

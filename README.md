@@ -6,6 +6,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | 명령 | 하는 일 | 코드 |
 |---|---|---|
 | `rag-ingest` | 문서를 청크로 쪼개 벡터 DB(Chroma)에 저장 | `src/playground/rag/ingest.py` |
+| `rag-index-worker` | 파일 변경 이벤트(Kafka)를 받아 그 파일만 다시 색인 (증분 색인) | `src/playground/rag/index_worker.py` |
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
@@ -298,6 +299,32 @@ curl.exe localhost:8001/threads/<thread_id>                 # 대화의 작업�
   - 다시 온 start가 "이 작업이 이미 시작한 체크포인트"인지 "앞 작업이 끝낸 체크포인트"인지는 체크포인트 메타데이터의 `job_id`(그래프 설정 `metadata`로 넘긴다)로 가린다. 앞 것이면 이어 가고, 뒤 것이면 질문을 덧붙인다. 그래야 재전달된 메시지가 질문을 두 번 붙이지 않는다
   - 기존 `.jobs.db`는 처음 열 때 `thread_id` 칸을 덧붙인다(그때 작업은 모두 자기 대화의 첫 작업)
 - 상태를 바꾸기 전에 그래프 스트림을 끝까지 읽는다. 멈춤 이벤트를 받자마자 빠져나오면 체크포인트가 다 저장되기 전에 끊겨 승인 뒤 이어 가지 못한다(테스트에서 잡았다)
+
+#### 증분 색인 (`rag-index-worker`)
+
+`rag-ingest`는 폴더 전체를 다시 읽는다. 드라이브에서는 올림·고침·지움·이동이 생길 때마다 그 파일만 반영해야 한다. 파일 변경 이벤트를 Kafka로 받아 한 파일씩 색인한다.
+
+```
+파일 서비스 ─(upsert / delete, key=source)→ Kafka topic file-events ─→ rag-index-worker ─→ Chroma
+                                                                            │
+                                                     파일별 마지막 버전 (SQLite .index.db)
+```
+
+```powershell
+docker compose up -d kafka
+uv run rag-index-worker                      # data/docs를 맡는다 (--size, --overlap)
+uv run rag-index-event upsert leave.md       # 올림·고침. version은 보낸 시각(ns), --version으로 지정
+uv run rag-index-event delete leave.md
+uv run rag-index-event move old.md new.md    # 옛 경로 delete + 새 경로 upsert
+```
+
+- **이벤트는 신호, 내용은 파일에서:** 이벤트에는 경로와 버전만 싣고 내용은 지금 폴더에서 읽는다. upsert인데 파일이 없으면 그사이 지워진 것이니 색인에서 뺀다. 작업자 하나가 폴더 하나를 맡고 이벤트에는 상대 경로만 받는다(`../`, 절대 경로, 폴더 밖을 가리키는 링크는 거부하고 DLQ로)
+- **순서:** key가 파일 경로라 같은 파일의 이벤트는 같은 파티션에서 순서대로 처리된다. 이동은 key가 다른 두 이벤트라, 잠깐 두 경로가 함께 있거나 둘 다 없을 수 있다
+- **버전과 중복:** 파일마다 마지막으로 반영한 버전을 장부(`.index.db`)에 남기고, 그보다 크지 않은 이벤트는 건너뛴다(`stale`). 같은 이벤트가 다시 와도 결과가 같고, 재전달로 늦게 온 옛 delete가 다시 올린 파일을 지우지 못한다. 지운 파일도 장부에 남겨(tombstone) 늦게 온 옛 upsert가 되살리지 못한다
+- **비용:** 내용과 청크 설정의 해시(fingerprint)가 장부와 같고 청크가 색인에 있으면 다시 임베딩하지 않는다(`unchanged`)
+- **반영 순서:** 색인을 바꾼 뒤에 장부를 쓴다. 그사이 죽으면 같은 이벤트가 다시 와 한 번 더 반영할 뿐이다. 색인 교체는 `rag-ingest`와 같이 새 청크를 먼저 저장하고 예전 청크를 지운다
+- 메시지 처리·다시 하기·DLQ(`file-events.dlq`)·트레이스 헤더는 작업(jobs)과 같은 `bus`를 쓴다. 반영이 멱등이라 DLQ의 이벤트는 고친 뒤 그대로 다시 넣어도 된다(`jobs-dlq`는 작업 토픽 전용이라 아직 쓰지 못한다)
+- `rag-ingest`는 장부를 쓰지 않는다. 둘을 섞어 쓰다 `rag-ingest`로 청크 설정을 바꿨다면 `.index.db`를 지워 다음 이벤트에서 다시 색인하게 한다
 
 #### DLQ (처리에 계속 실패하는 메시지)
 
