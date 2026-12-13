@@ -1,6 +1,7 @@
 """색인 교체·정리 동작 (임시 폴더의 Chroma와 가짜 임베딩으로, 네트워크 없음)."""
 
 import json
+from pathlib import Path
 
 import pytest
 from chromadb import Documents, EmbeddingFunction, Embeddings
@@ -294,3 +295,34 @@ def test_가리킨_문서를_볼_수_없으면_같은_제목의_다른_폴더_�
     hits = store.search("따른다", k=2, mode="keyword", scope=scope)
     assert names(hits) == ["leave.md"]  # 같은 제목의 다른 폴더 규정을 근거로 넣지 않는다
     assert all(h.path for h in hits)  # 색인 폴더 기준 경로가 함께 온다
+
+
+def test_PDF와_DOCX도_색인하고_PDF는_쪽까지_인용한다(tmp_path, capsys):
+    import shutil
+
+    from docx import Document
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    shutil.copy(Path(__file__).parent / "fixtures" / "travel.pdf", docs / "travel.pdf")
+    doc = Document()
+    doc.add_heading("경조사 규정", level=1)
+    doc.add_paragraph("결혼 축하금은 50만 원이다.")
+    doc.save(docs / "event.docx")
+    ingest(docs)
+
+    [hit] = store.search("해외 출장 숙박비", k=1, mode="keyword")
+    assert hit.page == 2 and hit.cited.endswith("travel.pdf p.2")
+    [hit] = store.search("결혼 축하금", k=1, mode="keyword")
+    assert hit.page is None and hit.cited == hit.source and hit.text.startswith("# 경조사 규정")
+
+
+def test_읽지_못하는_파일은_건너뛰고_예전에_색인한_내용도_지운다(tmp_path, capsys):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "ok.md").write_text("남는 문서", encoding="utf-8")
+    (docs / "a.docx").write_bytes(b"PK not a zip")
+    store.replace_source("a.docx", chunks("a.docx", 2), folder=docs.resolve().as_posix())
+    ingest(docs)
+    assert ids("a.docx") == [] and ids("ok.md")
+    assert "a.docx: 건너뜀" in capsys.readouterr().out

@@ -32,7 +32,7 @@ SYSTEM = f"""너는 주어진 문서 발췌만 근거로 답하는 도우미다.
 def build_prompt(question: str, hits: list[Hit]) -> str:
     """검색된 발췌를 번호를 붙여 문서 태그로 감싸고, 질문을 맨 뒤에 둔다."""
     docs = "\n".join(
-        f'<document index="{i}" source="{escape(h.source)}">\n{h.text}\n</document>'
+        f'<document index="{i}" source="{escape(h.cited)}">\n{h.text}\n</document>'
         for i, h in enumerate(hits, start=1)
     )
     return f"<documents>\n{docs}\n</documents>\n\n질문: {question}"
@@ -94,7 +94,7 @@ def format_sources(hits: list[Hit]) -> str:
     """답 속 인용 번호 [n]이 어느 문서인지 보여 주는 목록. 번호는 build_prompt와 같다."""
     if not hits:
         return ""
-    lines = [f"[{i}] {h.source} ({_closeness(h)})" for i, h in enumerate(hits, start=1)]
+    lines = [f"[{i}] {h.cited} ({_closeness(h)})" for i, h in enumerate(hits, start=1)]
     return "--- 참고한 발췌 ---\n" + "\n".join(lines)
 
 

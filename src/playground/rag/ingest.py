@@ -1,4 +1,4 @@
-"""폴더의 문서를 읽어 청크로 쪼개고 벡터 저장소에 넣는다.
+"""폴더의 문서를 읽어 청크로 쪼개고 벡터 저장소에 넣는다 (.md .txt .pdf .docx, rag/readers.py).
 
     uv run rag-ingest              # data/docs
     uv run rag-ingest my/notes     # 다른 폴더
@@ -10,21 +10,26 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from playground.rag.chunking import chunk_document
+from playground.rag.chunking import chunk_pages
+from playground.rag.readers import Unreadable, read, supported
 from playground.rag.store import remove_missing, replace_source
-
-EXTENSIONS = {".md", ".txt"}
 
 
 def ingest(folder: Path, size: int = 400, overlap: int = 80) -> int:
-    files = sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix in EXTENSIONS)
+    files = sorted(p for p in folder.rglob("*") if p.is_file() and supported(p))
     root = folder.resolve().as_posix()
     total = 0
     sources: set[str] = set()
     settings = {"size": size, "overlap": overlap}
     for path in files:
         source = path.relative_to(folder).as_posix()
-        chunks = chunk_document(path.read_text(encoding="utf-8"), source, size, overlap)
+        try:
+            pages = read(path)
+        except Unreadable as e:
+            # sources에 넣지 않으므로 예전에 색인한 내용도 아래에서 지운다 (옛 내용으로 답하지 않게)
+            print(f"  {source}: 건너뜀 ({e})")
+            continue
+        chunks = chunk_pages(pages, source, size, overlap)
         replace_source(source, chunks, folder=root, extra=settings)
         sources.add(source)
         print(f"  {source}: 청크 {len(chunks)}개")

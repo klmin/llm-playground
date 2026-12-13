@@ -16,6 +16,14 @@ def test_출처의_따옴표는_이스케이프한다():
     assert 'source="a&quot;b.md"' in prompt
 
 
+def test_PDF_발췌는_쪽까지_출처로_보여_준다():
+    from playground.rag.ask import format_sources
+
+    hit = Hit("숙박비 200달러", "docs/travel.pdf", 0.1, page=2)
+    assert 'source="docs/travel.pdf p.2"' in build_prompt("q", [hit])
+    assert "[1] docs/travel.pdf p.2 (" in format_sources([hit])
+
+
 def test_색인이_있는데_검색_결과가_없으면_못_찾았다고_답한다(monkeypatch):
     from playground.rag import ask as ask_mod
 

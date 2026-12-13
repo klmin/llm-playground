@@ -34,7 +34,7 @@ def search_docs(query: str, k: int = 4) -> str:
     hits = search(query, k, scope=acl.scope_for(acl.current_user()))
     if not hits:
         return "검색 결과 없음"
-    return "\n\n".join(f"[source: {h.source}]\n{h.text}" for h in hits)
+    return "\n\n".join(f"[source: {h.cited}]\n{h.text}" for h in hits)
 
 
 def run(question: str, max_iterations: int = 6) -> str:

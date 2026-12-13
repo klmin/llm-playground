@@ -5,7 +5,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 
 | 명령 | 하는 일 | 코드 |
 |---|---|---|
-| `rag-ingest` | 문서를 청크로 쪼개 벡터 DB(Chroma)에 저장 | `src/playground/rag/ingest.py` |
+| `rag-ingest` | 문서(.md .txt .pdf .docx)를 청크로 쪼개 벡터 DB(Chroma)에 저장 | `src/playground/rag/ingest.py` |
 | `rag-index-worker` | 파일 변경 이벤트(Kafka)를 받아 그 파일만 다시 색인 (증분 색인) | `src/playground/rag/index_worker.py` |
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
@@ -75,7 +75,21 @@ uv run agent-api                                   # 같은 에이전트를 http
 docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 「Kafka 비동기 작업」)
 ```
 
-`data/docs`에 `.md`나 `.txt`를 넣고 `rag-ingest`를 다시 돌리면 내 문서로 바뀐다. 임베딩 모델을 바꿨다면 `.chroma` 폴더를 지우고 다시 색인한다.
+`data/docs`에 `.md`, `.txt`, `.pdf`, `.docx`를 넣고 `rag-ingest`를 다시 돌리면 내 문서로 바뀐다. 임베딩 모델을 바꿨다면 `.chroma` 폴더를 지우고 다시 색인한다.
+
+### 파일 형식 (`rag/readers.py`)
+
+형식마다 파일을 `Page`(글, 쪽 번호) 목록으로 읽는 함수 하나를 둔다. `rag-ingest`와 증분 색인이 같은 함수로 읽는다.
+
+| 형식 | 읽는 법 | 청크에 남는 것 |
+|---|---|---|
+| `.md` `.txt` | 그대로 (UTF-8) | |
+| `.pdf` | 쪽마다 글자 층을 뽑는다 (`pypdf`). 글꼴이 바뀌는 자리의 겹친 공백을 정리한다 | 쪽 번호. 답의 출처가 `docs/규정.pdf p.3`으로 나온다 |
+| `.docx` | 본문 순서대로 문단과 표를 읽는다 (`python-docx`). 제목 스타일은 `# 제목`으로 바꿔 참조 따라가기가 문서 이름을 알아본다. 표는 한 행을 `칸 \| 칸` 한 줄로 | |
+
+- 청크는 쪽을 넘지 않게 쪽마다 쪼개고, 청크 번호는 문서 전체에서 이어 센다
+- **읽을 수 없는 파일**(깨짐, 보기 암호, 글자 층이 없는 스캔 PDF)은 그 파일만 건너뛰고 이유를 출력한다. 예전에 색인한 내용은 지운다(옛 내용으로 답하지 않게). 증분 색인에서는 `unreadable`로 끝나고 장부에는 지운 파일처럼 남아, 고친 파일이 더 큰 버전으로 오면 다시 색인한다. 파일은 사용자가 올린 것이라 어떤 모양이든 올 수 있으므로, 파서가 내는 예외는 형식을 가리지 않고 "읽을 수 없음"으로 바꾼다
+- 아직 못 하는 것: 스캔 PDF의 OCR, PDF의 제목 구조(참조 따라가기는 `.md`·`.docx`만), HWP, 아주 큰 파일·압축 폭탄 같은 입력 크기 제한
 
 ## 흐름
 
@@ -352,6 +366,7 @@ uv run rag-index-event move old.md new.md    # 옛 경로 delete + 새 경로 up
 - **반영 순서:** 색인을 바꾼 뒤에 장부를 쓴다. 그사이 죽으면 같은 이벤트가 다시 와 한 번 더 반영할 뿐이다. 색인 교체는 `rag-ingest`와 같이 새 청크를 먼저 저장하고 예전 청크를 지운다
 - 메시지 처리·다시 하기·DLQ(`file-events.dlq`)·트레이스 헤더는 작업(jobs)과 같은 `bus`를 쓴다. 반영이 멱등이라 DLQ의 이벤트는 고친 뒤 그대로 다시 넣어도 된다(`jobs-dlq`는 작업 토픽 전용이라 아직 쓰지 못한다)
 - `rag-ingest`는 장부와 fingerprint를 쓰지 않는다. 그 청크는 다음 이벤트에서 한 번 다시 색인된다
+- PDF·DOCX도 같은 형식 함수(「파일 형식」)로 읽는다. 읽지 못하게 바뀐 파일은 `unreadable`로 색인에서 뺀다
 
 #### DLQ (처리에 계속 실패하는 메시지)
 
