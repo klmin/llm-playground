@@ -68,14 +68,9 @@ def load_items(path: Path, policy: acl.Acl) -> list[Item]:
     return items
 
 
-def matches(hit_source: str, source: str) -> bool:
-    """검색 결과의 출처(색인 폴더를 붙인 경로)가 색인 폴더 기준 경로 source의 문서인지."""
-    return hit_source == source or hit_source.endswith("/" + source)
-
-
 def grade(item: Item, scoped: list[Hit], unscoped: list[Hit]) -> Result:
     def found(source: str, hits: list[Hit]) -> bool:
-        return any(matches(h.source, source) for h in hits)
+        return any(h.path == source for h in hits)  # ACL처럼 색인 폴더 기준 경로 전체로
 
     return Result(
         id=item.id,

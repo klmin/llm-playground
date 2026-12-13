@@ -42,6 +42,7 @@ class Hit:
     # 키워드면 BM25 점수, 하이브리드면 RRF 점수, 리랭킹했으면 cross-encoder 점수. 클수록 가깝다
     score: float | None = None
     folder: str = ""  # 색인한 폴더. 참조가 같은 제목의 문서 중 어느 것을 가리키는지 고를 때 쓴다
+    path: str = ""  # 색인 폴더 기준 상대 경로 (ACL이 문서를 가리키는 이름)
 
 
 def _embedding_function():
@@ -101,12 +102,6 @@ def _in_folder(folder: str, source: str) -> dict:
     return {"$and": [{"folder": folder}, {"source": source}]}
 
 
-def _all(*conditions: dict | None) -> dict | None:
-    """where 조건들을 모두 만족하게 묶는다 (None은 뺀다)."""
-    present = [c for c in conditions if c]
-    if len(present) <= 1:
-        return present[0] if present else None
-    return {"$and": present}
 
 
 def indexed_count() -> int:
@@ -152,7 +147,7 @@ def search(
         where = scope.where() if scope else None
         hits = _search_or_rerank(query, k, mode, rerank, where)
         if follow_refs and hits:
-            hits = _follow_references(collection(), query, hits, k, where)
+            hits = _follow_references(collection(), query, hits, k, scope)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
 
@@ -178,11 +173,12 @@ def _search_or_rerank(
 
 
 def _follow_references(
-    col, query: str, hits: list[Hit], k: int, where: dict | None = None
+    col, query: str, hits: list[Hit], k: int, scope: Scope | None = None
 ) -> list[Hit]:
     # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다.
-    # 볼 수 없는 문서는 제목부터 모른다: 볼 수 있는 문서가 가리켜도 따라가지 않는다
-    first = col.get(where=_all({"index": 0}, where), include=["documents", "metadatas"])
+    # 볼 수 없는 문서도 넣어 참조가 원래 가리키는 문서를 정한 뒤에 권한을 본다. 먼저 빼면 같은
+    # 제목의 다른 폴더 문서로 대상이 바뀌어 엉뚱한 규정을 근거로 넣는다
+    first = col.get(where={"index": 0}, include=["documents", "metadatas"])
     # 폴더가 다르면 제목이 같은 문서가 여럿일 수 있어 제목마다 목록으로 모은다
     places: dict[str, list[dict]] = defaultdict(list)
     for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
@@ -193,12 +189,15 @@ def _follow_references(
 
     def locate(h: Hit, title: str) -> str | None:
         candidates = [(str(m.get("folder") or ""), _display_path(m)) for m in places[title]]
-        return references.pick_target(candidates, h.folder)
+        target = references.pick_target(candidates, h.folder)
+        if target is None or (scope and not scope.allows(str(by_path[target]["source"]))):
+            return None  # 가리킨 문서를 볼 수 없으면 따라가지 않는다
+        return target
 
     def find(path: str) -> Hit | None:
         meta = by_path[path]
         target = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
-        result = col.query(query_texts=[query], n_results=1, where=_all(target, where))
+        result = col.query(query_texts=[query], n_results=1, where=target)
         if not result["ids"][0]:
             return None
         return _hit(
@@ -276,6 +275,7 @@ def _hit(
         id=id_,
         score=score,
         folder=str(meta.get("folder") or ""),
+        path=str(meta["source"]),
     )
 
 

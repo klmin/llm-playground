@@ -279,3 +279,18 @@ def test_볼_수_있는_문서가_가리켜도_볼_수_없는_문서는_따라�
 def test_볼_수_있는_문서가_없으면_검색하지_않고_빈_결과(tmp_path):
     write_docs(tmp_path / "docs", a="내용")
     assert store.search("내용", scope=acl.Scope("in", frozenset())) == []
+
+
+def test_가리킨_문서를_볼_수_없으면_같은_제목의_다른_폴더_문서로_바꿔_넣지_않는다(tmp_path):
+    write_docs(
+        tmp_path / "a",
+        leave="# 휴직 안내\n\n휴직 기간은 승진 안내 문서를 따른다.",
+        promo="# 승진 안내\n\na 회사: 휴직 기간은 근무 기간에 넣지 않는다.",
+    )
+    write_docs(tmp_path / "b", other="# 승진 안내\n\nb 회사: 경력은 모두 인정한다.")
+    scope = acl.Scope("nin", frozenset({"promo.md"}))  # a의 승진 안내만 막힘 (b는 other.md)
+    # "따른다"는 휴직 안내에만 있어, 결과의 둘째 자리는 참조 따라가기로만 채워질 수 있다
+    assert names(store.search("따른다", k=2, mode="keyword")) == ["leave.md", "promo.md"]
+    hits = store.search("따른다", k=2, mode="keyword", scope=scope)
+    assert names(hits) == ["leave.md"]  # 같은 제목의 다른 폴더 규정을 근거로 넣지 않는다
+    assert all(h.path for h in hits)  # 색인 폴더 기준 경로가 함께 온다

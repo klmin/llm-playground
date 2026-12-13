@@ -144,13 +144,16 @@ def test_누출은_범위로_찾은_결과에서_막음은_범위_없이_찾은_
     item = acl_eval.Item("x", "lee", "?", visible=["leave.md"], hidden=["promo.md", "deploy.md"])
 
     def hits(*names):
-        return [Hit("", f"data/docs/{n}", None) for n in names]
+        return [Hit("", f"data/docs/{n}", None, path=n) for n in names]
 
     r = acl_eval.grade(item, hits("promo.md"), hits("promo.md", "deploy.md"))
     assert (r.leaked, r.blocked, r.missing) == (["promo.md"], ["deploy.md"], ["leave.md"])
     r = acl_eval.grade(item, hits("leave.md"), hits("leave.md", "deploy.md"))
     assert (r.leaked, r.blocked, r.missing) == ([], ["deploy.md"], [])
-    assert not acl_eval.matches("data/docs/xpromo.md", "promo.md")  # 이름 끝이 같아도 다른 문서
+    # 하위 폴더의 같은 이름 문서는 다른 문서다
+    sub = Hit("", "data/docs/sub/promo.md", None, path="sub/promo.md")
+    nested = acl_eval.grade(item, [sub], [])
+    assert nested.leaked == []
     summary = acl_eval.summarize([r], [item])
     assert (summary["leaks"], summary["blocked"], summary["found"]) == (0, 1, 1.0)
 
