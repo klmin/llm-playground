@@ -75,10 +75,19 @@ def _cached_answer(question: str, hits: list[Hit], cache: AnswerCache) -> tuple[
         return found.answer, [by_id[i] for i in found.hit_ids]
     with usage.meter() as spent:  # 바깥 meter(평가 등)에도 그대로 쌓인다
         text = ask(build_prompt(question, hits), system=SYSTEM)
-    # 찾지 못했다는 답은 저장하지 않는다. 다음에 물을 때는 모델이 찾을 수도 있다
-    if NOT_FOUND_PHRASE not in text:
+    if _reusable(text, spent):
         cache.put(key, question, text, [h.id for h in hits], spent.summary())
     return text, hits
+
+
+def _reusable(text: str, spent: usage.Meter) -> bool:
+    """저장해도 되는 답인가.
+
+    - 찾지 못했다는 답은 저장하지 않는다. 다음에 물을 때는 모델이 찾을 수도 있다
+    - key의 모델(기본 모델)이 직접 답했을 때만. 폴백 모델(같은 회사·로컬)이 답했으면 key와
+      실제 모델이 달라, 폴백 설정을 바꾸거나 기본 모델이 돌아와도 그 답이 남는다
+    """
+    return NOT_FOUND_PHRASE not in text and set(spent.by_model) == {(llm.PROVIDER, llm.MODEL)}
 
 
 def format_sources(hits: list[Hit]) -> str:

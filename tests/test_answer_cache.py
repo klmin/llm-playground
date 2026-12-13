@@ -2,7 +2,7 @@
 
 import pytest
 
-from playground import usage
+from playground import llm, usage
 from playground.rag import ask as rag_ask
 from playground.rag import cache as answer_cache
 from playground.rag.cache import AnswerCache
@@ -21,7 +21,7 @@ def calls(monkeypatch):
 
     def fake_ask(prompt, system):
         made.append(prompt)
-        usage.record("claude", "claude-opus-5-5", {"input": 100, "output": 10})
+        usage.record(llm.PROVIDER, llm.MODEL, {"input": 100, "output": 10})
         return f"답 {len(made)} [1]"
 
     monkeypatch.setattr(rag_ask, "ask", fake_ask)
@@ -102,12 +102,26 @@ def test_모델이_찾지_못했다고_답하면_저장하지_않는다(calls, s
 
     def fake_ask(prompt, system):
         calls.append(prompt)
+        usage.record(llm.PROVIDER, llm.MODEL, {"input": 100, "output": 10})
         return next(replies)
 
     monkeypatch.setattr(rag_ask, "ask", fake_ask)
     assert rag_ask.answer("연차?", cache=cache)[0] == "문서에서 찾지 못했습니다."
     assert rag_ask.answer("연차?", cache=cache)[0] == "15일입니다 [1]"  # 다시 물었다
     assert rag_ask.answer("연차?", cache=cache)[0] == "15일입니다 [1]"  # 찾은 답은 쓴다
+    assert len(calls) == 2
+
+
+def test_폴백_모델이_답하면_저장하지_않는다(calls, searching, cache, monkeypatch):
+    # 기본 모델이 막혀 로컬 모델이 답한 경우. key는 기본 모델이라 남기면 폴백을 바꿔도 쓰인다
+    def fallback_ask(prompt, system):
+        calls.append(prompt)
+        usage.record("local", "gemma4:12b", {"input": 100, "output": 10})
+        return "로컬 답 [1]"
+
+    monkeypatch.setattr(rag_ask, "ask", fallback_ask)
+    rag_ask.answer("연차?", cache=cache)
+    rag_ask.answer("연차?", cache=cache)
     assert len(calls) == 2
 
 

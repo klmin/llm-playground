@@ -17,6 +17,7 @@
   가까워(Chroma 기본 임베딩) 틀린 답을 다시 쓰고, 근거가 같아야 해서 표현만 바꾼 질문은 거의
   맞지 않았다(docs/progress.md)
 - 오래된 답은 TTL(기본 하루)이 지나면 쓰지 않고, 새 답을 저장할 때 지운다
+- 저장하지 않는 답: 찾지 못했다는 답, 폴백 모델이 대신 답한 것 (ask._reusable)
 """
 
 from __future__ import annotations
