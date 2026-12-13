@@ -45,6 +45,7 @@ from langgraph.types import Command, interrupt
 from opentelemetry.trace import SpanKind
 
 from playground import guardrails, llm, telemetry, tracing, usage
+from playground.rag import acl
 from playground.workflows import agent_tools
 from playground.workflows.agent import search_docs
 from playground.workflows.agent_tools import AgentTool
@@ -545,10 +546,15 @@ def main() -> None:
     parser.add_argument(
         "--multi", action="store_true", help="조율자와 담당 에이전트(문서·티켓·판매 DB)로 나눠서"
     )
+    parser.add_argument("--user", help="이 사용자가 볼 수 있는 문서에서만 찾는다 (ACL_PATH)")
     args = parser.parse_args()
 
     telemetry.setup("wf-graph")
-    with tracing.trace("wf-graph", input=args.question) as trace, usage.meter() as spent:
+    with (
+        tracing.trace("wf-graph", input=args.question) as trace,
+        usage.meter() as spent,
+        acl.acting_as(args.user),  # 문서 검색(search_docs)을 이 사용자의 권한으로
+    ):
         text = asyncio.run(amain(args))
         trace.update(output=text)
     print()  # 답은 스트리밍으로 이미 찍었다

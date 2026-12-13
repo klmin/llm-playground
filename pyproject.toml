@@ -29,6 +29,7 @@ local-embed = ["sentence-transformers>=3", "torch"]  # torch는 아래 CPU 빌�
 rag-ingest = "playground.rag.ingest:main"
 rag-ask = "playground.rag.ask:main"
 rag-eval = "playground.rag.eval:main"
+rag-acl-eval = "playground.rag.acl_eval:main"
 wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
 wf-graph = "playground.workflows.graph_agent:main"

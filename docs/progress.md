@@ -32,6 +32,7 @@
 | [#33](https://github.com/klmin/llm-playground/pull/33) | 프롬프트 인젝션 평가 시나리오 15개와 `injection-eval` |
 | [#34](https://github.com/klmin/llm-playground/pull/34) | 인젝션 방어: 도구 결과 자료 태그(`--no-fence`로 비교), 쓰기 승인에 읽은 도구 결과 표시 |
 | [#35](https://github.com/klmin/llm-playground/pull/35) | 모델 호출 토큰·비용 집계(`usage.py`), 평가 결과에 토큰·비용 열, Claude 프롬프트 캐싱 |
+| [#36](https://github.com/klmin/llm-playground/pull/36) | 멀티 에이전트(`--multi`): 조율자와 문서·티켓·판매 DB 담당, 쓰기·승인은 조율자만 |
 
 PR마다 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 초기 PR들의 리뷰에서 배운 것:
 
@@ -318,6 +319,10 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
      uv run shop-eval; uv run shop-eval --multi
      uv run injection-eval; uv run injection-eval --multi
      ```
+12. **문서 권한(ACL):** 드라이브에 RAG를 붙이면 사용자가 볼 수 없는 문서가 검색·답에 섞이지 않아야 한다
+   - 준비(완료, README 「문서 권한 (ACL)」): 권한은 색인 밖(`ACL_PATH`)에 두고 검색마다 사용자 범위로 Chroma 조건을 건다. 벡터·키워드·리랭킹·참조 따라가기 모두 범위 안에서만 찾는다. `rag-ask`·`wf-agent`·`wf-graph --user`, 에이전트 도구는 요청 맥락의 사용자로 찾는다
+   - 잰 것: `rag-acl-eval`(검색만) 누출 0, 막음 6/7, 찾음 83% (Chroma 기본 임베딩) / 누출 0, 막음 5/7, 찾음 83% (CI의 다국어 MiniLM). CI에서 누출 0을 지킨다
+   - 남은 것: 답 단계에서 막힌 문서가 있을 때 모델이 "찾지 못했다"고 하는지, 아는 대로 지어내는지(로컬 모델로 `rag-ask --user lee`). `agent-api`·`jobs`에 인증을 붙여 사용자를 넘기기
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

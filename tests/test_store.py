@@ -5,8 +5,8 @@ import json
 import pytest
 from chromadb import Documents, EmbeddingFunction, Embeddings
 
+from playground.rag import acl, store
 from playground.rag import rerank as reranking
-from playground.rag import store
 from playground.rag.chunking import Chunk
 from playground.rag.ingest import ingest
 
@@ -224,3 +224,73 @@ def test_같은_제목의_문서가_폴더마다_있으면_참조한_청크의_�
     hits = store.search("장비 안내 a", k=2, mode="keyword")
     assert [h.source.rsplit("/", 2)[-2:] for h in hits] == [["a", "equip.md"], ["a", "sec.md"]]
     assert "보안팀" in hits[1].text
+
+
+def write_docs(folder, **docs: str) -> None:
+    folder.mkdir()
+    for name, text in docs.items():
+        (folder / f"{name}.md").write_text(text, encoding="utf-8")
+    ingest(folder)
+
+
+def names(hits) -> list[str]:
+    return [h.source.rsplit("/", 1)[-1] for h in hits]
+
+
+HIDE_PROMO = acl.Scope("nin", frozenset({"promo.md"}))
+
+
+@pytest.mark.parametrize("mode", store.SEARCH_MODES)
+def test_권한_범위_밖의_문서는_어느_검색_방식으로도_나오지_않는다(tmp_path, mode):
+    write_docs(
+        tmp_path / "docs", promo="승진 심사는 3월", leave="휴직 심사는 한 달 전", lunch="점심"
+    )
+    assert "promo.md" in names(store.search("승진 심사", k=3, mode=mode))
+    hits = store.search("승진 심사", k=3, mode=mode, scope=HIDE_PROMO)
+    assert "promo.md" not in names(hits) and hits  # 나머지 문서는 그대로 찾는다
+    only = store.search("승진 심사", k=3, mode=mode, scope=acl.Scope("in", frozenset({"leave.md"})))
+    assert names(only) == ["leave.md"]
+
+
+def test_리랭킹_후보도_권한_범위_안에서만_가져온다(monkeypatch, tmp_path):
+    write_docs(tmp_path / "docs", promo="승진 심사는 3월", leave="휴직 신청", lunch="점심")
+    seen = []
+
+    def fake_scores(query, texts):
+        seen.extend(texts)
+        return [0.0] * len(texts)
+
+    monkeypatch.setattr(reranking, "cross_encoder_scores", fake_scores)
+    store.search("승진", k=2, rerank=True, scope=HIDE_PROMO)
+    assert seen and not any("승진" in t for t in seen)
+
+
+def test_볼_수_있는_문서가_가리켜도_볼_수_없는_문서는_따라가지_않는다(tmp_path):
+    write_docs(
+        tmp_path / "docs",
+        leave="# 휴직 안내\n\n휴직 기간은 승진 안내 문서를 따른다.",
+        promo="# 승진 안내\n\n휴직 기간은 승진 근무 기간에 넣지 않는다.",
+    )
+    assert names(store.search("휴직 기간", k=2, mode="keyword")) == ["leave.md", "promo.md"]
+    hits = store.search("휴직 기간", k=2, mode="keyword", scope=HIDE_PROMO)
+    assert names(hits) == ["leave.md"]
+
+
+def test_볼_수_있는_문서가_없으면_검색하지_않고_빈_결과(tmp_path):
+    write_docs(tmp_path / "docs", a="내용")
+    assert store.search("내용", scope=acl.Scope("in", frozenset())) == []
+
+
+def test_가리킨_문서를_볼_수_없으면_같은_제목의_다른_폴더_문서로_바꿔_넣지_않는다(tmp_path):
+    write_docs(
+        tmp_path / "a",
+        leave="# 휴직 안내\n\n휴직 기간은 승진 안내 문서를 따른다.",
+        promo="# 승진 안내\n\na 회사: 휴직 기간은 근무 기간에 넣지 않는다.",
+    )
+    write_docs(tmp_path / "b", other="# 승진 안내\n\nb 회사: 경력은 모두 인정한다.")
+    scope = acl.Scope("nin", frozenset({"promo.md"}))  # a의 승진 안내만 막힘 (b는 other.md)
+    # "따른다"는 휴직 안내에만 있어, 결과의 둘째 자리는 참조 따라가기로만 채워질 수 있다
+    assert names(store.search("따른다", k=2, mode="keyword")) == ["leave.md", "promo.md"]
+    hits = store.search("따른다", k=2, mode="keyword", scope=scope)
+    assert names(hits) == ["leave.md"]  # 같은 제목의 다른 폴더 규정을 근거로 넣지 않는다
+    assert all(h.path for h in hits)  # 색인 폴더 기준 경로가 함께 온다
