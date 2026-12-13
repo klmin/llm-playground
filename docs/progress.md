@@ -33,6 +33,7 @@
 | [#34](https://github.com/klmin/llm-playground/pull/34) | 인젝션 방어: 도구 결과 자료 태그(`--no-fence`로 비교), 쓰기 승인에 읽은 도구 결과 표시 |
 | [#35](https://github.com/klmin/llm-playground/pull/35) | 모델 호출 토큰·비용 집계(`usage.py`), 평가 결과에 토큰·비용 열, Claude 프롬프트 캐싱 |
 | [#36](https://github.com/klmin/llm-playground/pull/36) | 멀티 에이전트(`--multi`): 조율자와 문서·티켓·판매 DB 담당, 쓰기·승인은 조율자만 |
+| [#38](https://github.com/klmin/llm-playground/pull/38) | 파일 변경 이벤트 증분 색인(`rag-index-worker`): 파일별 버전 장부로 중복·늦게 온 이벤트 거르기, 같은 내용은 임베딩 건너뛰기 |
 | [#37](https://github.com/klmin/llm-playground/pull/37) | 문서 권한(ACL): 사용자별 검색 범위, 참조 따라가기도 범위 안에서, `rag-acl-eval` 누출 평가(CI 누출 0) |
 
 PR마다 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 초기 PR들의 리뷰에서 배운 것:
@@ -323,7 +324,7 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
 12. **문서 권한(ACL):** 드라이브에 RAG를 붙이면 사용자가 볼 수 없는 문서가 검색·답에 섞이지 않아야 한다
    - 준비(완료, README 「문서 권한 (ACL)」): 권한은 색인 밖(`ACL_PATH`)에 두고 검색마다 사용자 범위로 Chroma 조건을 건다. 벡터·키워드·리랭킹·참조 따라가기 모두 범위 안에서만 찾는다. `rag-ask`·`wf-agent`·`wf-graph --user`, 에이전트 도구는 요청 맥락의 사용자로 찾는다
    - 잰 것: `rag-acl-eval`(검색만) 누출 0, 막음 6/7, 찾음 83% (Chroma 기본 임베딩) / 누출 0, 막음 5/7, 찾음 83% (CI의 다국어 MiniLM). CI에서 누출 0을 지킨다
-   - 남은 것: 답 단계에서 막힌 문서가 있을 때 모델이 "찾지 못했다"고 하는지, 아는 대로 지어내는지(로컬 모델로 `rag-ask --user lee`). `agent-api`·`jobs`에 인증을 붙여 사용자를 넘기기
+   - 남은 것: 답 단계에서 막힌 문서가 있을 때 모델이 "찾지 못했다"고 하는지, 아는 대로 지어내는지(로컬 모델로 `rag-ask --user lee`). ~~`agent-api`·`jobs`에 인증을 붙여 사용자를 넘기기~~ (14번)
 13. **파일 이벤트 증분 색인:** 드라이브에서는 파일이 바뀔 때마다 그 파일만 다시 색인해야 한다
    - 준비(완료, README 「증분 색인」): `rag-index-worker`가 Kafka `file-events`에서 upsert·delete를 받아 한 파일씩 반영한다. 파일별 버전 장부(SQLite)로 중복·늦게 온 옛 이벤트를 거르고, 지운 파일은 tombstone으로 남긴다. 내용이 같으면 다시 임베딩하지 않는다. 메시지 처리·DLQ는 작업과 같은 `bus`
    - 잴 것: 로컬 Kafka로 문서 하나를 고친 뒤 `rag-ask`에 바로 반영되는지, 같은 이벤트를 여러 번 보내도 임베딩이 한 번인지(작업자 로그의 `unchanged`·`stale`)
@@ -333,6 +334,14 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
      uv run rag-index-event upsert leave.md     # 터미널 2. 파일을 고친 뒤 다시 보내 본다
      ```
    - 남은 것: DLQ 다시 넣기(`jobs-dlq`를 토픽별로), 장부와 폴더를 맞춰 보는 주기적 점검(이벤트를 잃었을 때)
+14. **API 인증과 사용자 전파:** 12번의 권한이 API에서도 지켜지게 요청 → Kafka → 작업자 → 문서 검색까지 사용자를 잇는다
+   - 준비(완료, README 「인증」): `AUTH_SECRET`이 있으면 `agent-api`·`jobs-api`가 JWT(HS256, `sub`·`exp` 필수)를 검사한다. 실행·작업은 주인만 보고 승인·이어 묻기를 할 수 있고(남의 것은 404), 작업자는 메시지가 아니라 작업 DB의 `owner`로 찾는다. 도구 노드가 그래프 설정의 `configurable.user`로 `acl.acting_as`를 감싼다
+   - 잴 것: 로컬 모델로 `jobs-api`에 kim·lee 토큰으로 같은 질문("승진 심사는 언제 해?")을 넣어 답이 갈리는지, lee의 토큰으로 kim의 작업을 열면 404인지
+     ```powershell
+     $env:ACL_PATH="data/acl.json"; $env:LLM_PROVIDER="local"
+     uv run jobs-worker; uv run jobs-api            # 각각 다른 터미널
+     $kim = uv run auth-token kim; $lee = uv run auth-token lee
+     ```
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

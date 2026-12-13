@@ -34,12 +34,12 @@ import re
 import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.config import get_stream_writer
+from langgraph.config import get_config, get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from opentelemetry.trace import SpanKind
@@ -276,6 +276,10 @@ def build(
         return {"denied": denied}
 
     async def run_tools(state: State) -> dict[str, Any]:
+        with acting_from_config():
+            return await _run_tools(state)
+
+    async def _run_tools(state: State) -> dict[str, Any]:
         results, reads = [], list(state.get("reads") or [])
         for i, call in enumerate(state["pending"]):
             if i in state["denied"]:
@@ -313,6 +317,18 @@ def build(
     # LangGraph의 자체 상한(recursion_limit, 기본 25단계)에 먼저 걸리지 않게 max_turns에 맞춘다.
     # begin·compact + model·approve·tools가 max_turns번씩 + 상한을 알리는 마지막 model 노드
     return compiled.with_config(recursion_limit=3 * max_turns + 4)
+
+
+def acting_from_config() -> AbstractContextManager[None]:
+    """실행 설정의 사용자(configurable.user)로 도구를 돌린다. 없으면 바깥 맥락 그대로.
+
+    API·작업자는 인증한 사용자를 설정으로 넘긴다. 응답 스트림(async generator) 안에서
+    ContextVar를 바꾸면 끊긴 스트림을 다른 맥락에서 닫을 때 되돌리지 못해, 노드 안에서 바꾼다
+    """
+    configurable = get_config().get("configurable") or {}
+    if "user" not in configurable:
+        return nullcontext()
+    return acl.acting_as(configurable["user"])
 
 
 async def _call_recording(
@@ -381,7 +397,9 @@ async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterat
     {"type": "answer", "text"}             최종 답
 
     inputs: 처음이면 initial_state(...), 승인 뒤 이어 갈 때는 Command(resume=[bool, ...])
-    config: {"configurable": {"thread_id": ...}}. 같은 스레드여야 멈춘 곳에서 이어 간다
+    config: {"configurable": {"thread_id": ..., "user": ...}}
+            같은 스레드여야 멈춘 곳에서 이어 간다. user가 있으면 도구(문서 검색)를
+            그 사용자의 권한으로 돌린다(acting_from_config)
     """
     # updates: 노드가 끝날 때마다 그 노드가 바꾼 값. 도구 호출을 바로 알릴 수 있다
     # custom: 노드가 도는 중에 get_stream_writer()로 쓴 값 (글 조각)

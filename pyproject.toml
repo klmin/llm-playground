@@ -17,6 +17,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.30",
     "opentelemetry-instrumentation-fastapi>=0.51b0",
     "opentelemetry-sdk>=1.30",
+    "pyjwt>=2.8",
     "python-dotenv>=1.0",
     "uvicorn>=0.30",
 ]
@@ -39,6 +40,7 @@ agent-api = "playground.workflows.api:main"
 jobs-api = "playground.jobs.api:main"
 jobs-worker = "playground.jobs.worker:main"
 jobs-dlq = "playground.jobs.dlq:main"
+auth-token = "playground.auth:main"
 tickets-mcp = "playground.tickets.server:main"
 shop-mcp = "playground.shop.server:main"
 shop-eval = "playground.shop.eval:main"

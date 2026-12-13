@@ -114,8 +114,15 @@ def _inputs(conn: Any, job_id: str, message: dict[str, Any]) -> Any:
 
 
 def _config(job: dict[str, Any]) -> dict[str, Any]:
-    """그래프 설정. metadata는 이 실행이 쓰는 체크포인트마다 남는다(누가 썼는지 가릴 때 쓴다)"""
-    return {"configurable": {"thread_id": job["thread_id"]}, "metadata": {"job_id": job["id"]}}
+    """그래프 설정. metadata는 이 실행이 쓰는 체크포인트마다 남는다(누가 썼는지 가릴 때 쓴다).
+
+    user: 도구(문서 검색)를 돌릴 사용자. 메시지가 아니라 API가 인증해 저장한 작업에서 읽어,
+    Kafka 메시지를 꾸며도 다른 사용자의 권한으로 찾지 못하게 한다
+    """
+    return {
+        "configurable": {"thread_id": job["thread_id"], "user": job["owner"]},
+        "metadata": {"job_id": job["id"]},
+    }
 
 
 async def _awaits(graph: Any, config: dict[str, Any], message: dict[str, Any]) -> bool:
