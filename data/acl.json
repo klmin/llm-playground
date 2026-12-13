@@ -1,0 +1,13 @@
+{
+  "default": ["*"],
+  "groups": {
+    "hr": ["kim"],
+    "dev": ["park", "choi"]
+  },
+  "docs": {
+    "performance-review-sample.md": ["group:hr"],
+    "promotion-sample.md": ["group:hr"],
+    "incident-oncall-sample.md": ["group:dev"],
+    "deployment-sample.md": ["group:dev", "kim"]
+  }
+}

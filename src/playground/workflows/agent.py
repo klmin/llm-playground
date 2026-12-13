@@ -12,6 +12,7 @@ import argparse
 
 from playground import tracing
 from playground.llm import run_agent
+from playground.rag import acl
 from playground.rag.store import search
 
 SYSTEM = """너는 사용자의 문서 저장소를 검색해 답하는 도우미다.
@@ -29,7 +30,8 @@ def search_docs(query: str, k: int = 4) -> str:
         k: 가져올 발췌 개수 (1~10).
     """
     k = max(1, min(k, 10))
-    hits = search(query, k)
+    # 사용자는 도구 인자가 아니라 요청의 맥락(acl.acting_as)에서 온다. 모델이 바꿀 수 없다
+    hits = search(query, k, scope=acl.scope_for(acl.current_user()))
     if not hits:
         return "검색 결과 없음"
     return "\n\n".join(f"[source: {h.source}]\n{h.text}" for h in hits)
@@ -48,8 +50,9 @@ def run(question: str, max_iterations: int = 6) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("question")
+    parser.add_argument("--user", help="이 사용자가 볼 수 있는 문서에서만 찾는다 (ACL_PATH)")
     args = parser.parse_args()
-    with tracing.trace("wf-agent", input=args.question) as trace:
+    with tracing.trace("wf-agent", input=args.question) as trace, acl.acting_as(args.user):
         text = run(args.question)
         trace.update(output=text)
     print(text)

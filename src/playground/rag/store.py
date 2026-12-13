@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from playground import tracing
 from playground.rag import references
 from playground.rag import rerank as reranking
+from playground.rag.acl import Scope
 from playground.rag.chunking import Chunk
 from playground.rag.keyword import BM25, rrf
 
@@ -100,6 +101,14 @@ def _in_folder(folder: str, source: str) -> dict:
     return {"$and": [{"folder": folder}, {"source": source}]}
 
 
+def _all(*conditions: dict | None) -> dict | None:
+    """where 조건들을 모두 만족하게 묶는다 (None은 뺀다)."""
+    present = [c for c in conditions if c]
+    if len(present) <= 1:
+        return present[0] if present else None
+    return {"$and": present}
+
+
 def indexed_count() -> int:
     """색인된 청크 수. 0이면 아직 rag-ingest를 하지 않은 것."""
     return collection().count()
@@ -121,32 +130,43 @@ def search(
     mode: str = DEFAULT_MODE,
     rerank: bool = False,
     follow_refs: bool = True,
+    scope: Scope | None = None,
 ) -> list[Hit]:
     """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES).
 
     rerank=True면 mode로 후보를 CANDIDATES개 가져와 cross-encoder로 다시 순위를 매긴다.
     follow_refs(기본 켬)면 결과 청크가 "○○ 문서를 따른다"처럼 가리키는 문서에서도 한 청크씩 찾아
     그 청크 바로 뒤에 넣는다(rag/references.py). 결과는 여전히 k개다.
+    scope: 볼 수 있는 문서 범위(rag/acl.py). 벡터·키워드 후보, 리랭킹 후보, 참조 따라가기 모두
+           이 안에서만 찾는다. None이면 제한 없음
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
     settings = {"k": k, "mode": mode, "rerank": rerank, "follow_refs": follow_refs}
+    if scope is not None:
+        settings["scoped"] = True  # 누가 검색했는지는 남기지 않는다
     with tracing.observe("search", as_type="retriever", input=query, metadata=settings) as obs:
-        hits = _search_or_rerank(query, k, mode, rerank)
+        if scope is not None and scope.empty:
+            obs.update(output=[])
+            return []
+        where = scope.where() if scope else None
+        hits = _search_or_rerank(query, k, mode, rerank, where)
         if follow_refs and hits:
-            hits = _follow_references(collection(), query, hits, k)
+            hits = _follow_references(collection(), query, hits, k, where)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
 
 
-def _search_or_rerank(query: str, k: int, mode: str, rerank: bool) -> list[Hit]:
+def _search_or_rerank(
+    query: str, k: int, mode: str, rerank: bool, where: dict | None = None
+) -> list[Hit]:
     col = collection()
     count = col.count()
     if count == 0 or k <= 0:
         return []
     if not rerank:
-        return _search(col, query, k, mode, count)
-    candidates = _search(col, query, max(k, CANDIDATES), mode, count)
+        return _search(col, query, k, mode, count, where)
+    candidates = _search(col, query, max(k, CANDIDATES), mode, count, where)
     with tracing.observe(
         "rerank",
         input={"candidates": len(candidates)},
@@ -157,9 +177,12 @@ def _search_or_rerank(query: str, k: int, mode: str, rerank: bool) -> list[Hit]:
         return hits
 
 
-def _follow_references(col, query: str, hits: list[Hit], k: int) -> list[Hit]:
-    # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다
-    first = col.get(where={"index": 0}, include=["documents", "metadatas"])
+def _follow_references(
+    col, query: str, hits: list[Hit], k: int, where: dict | None = None
+) -> list[Hit]:
+    # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다.
+    # 볼 수 없는 문서는 제목부터 모른다: 볼 수 있는 문서가 가리켜도 따라가지 않는다
+    first = col.get(where=_all({"index": 0}, where), include=["documents", "metadatas"])
     # 폴더가 다르면 제목이 같은 문서가 여럿일 수 있어 제목마다 목록으로 모은다
     places: dict[str, list[dict]] = defaultdict(list)
     for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
@@ -174,8 +197,8 @@ def _follow_references(col, query: str, hits: list[Hit], k: int) -> list[Hit]:
 
     def find(path: str) -> Hit | None:
         meta = by_path[path]
-        where = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
-        result = col.query(query_texts=[query], n_results=1, where=where)
+        target = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
+        result = col.query(query_texts=[query], n_results=1, where=_all(target, where))
         if not result["ids"][0]:
             return None
         return _hit(
@@ -199,23 +222,25 @@ def _trace_view(h: Hit) -> dict:
     }
 
 
-def _search(col, query: str, k: int, mode: str, count: int) -> list[Hit]:
+def _search(
+    col, query: str, k: int, mode: str, count: int, where: dict | None = None
+) -> list[Hit]:
     if mode == "vector":
-        return _vector_search(col, query, min(k, count))
+        return _vector_search(col, query, min(k, count), where)
     if mode == "keyword":
-        return _keyword_search(col, query, k)
+        return _keyword_search(col, query, k, where)
 
     n = min(max(k, CANDIDATES), count)
-    vector = _vector_search(col, query, n)
-    keyword = _keyword_search(col, query, n)
+    vector = _vector_search(col, query, n, where)
+    keyword = _keyword_search(col, query, n, where)
     # 같은 청크면 벡터 쪽 Hit를 쓴다 (거리를 보여 줄 수 있게)
     by_id = {h.id: h for h in keyword} | {h.id: h for h in vector}
     fused = rrf([[h.id for h in vector], [h.id for h in keyword]])
     return [replace(by_id[i], score=score) for i, score in fused[:k]]
 
 
-def _vector_search(col, query: str, n: int) -> list[Hit]:
-    result = col.query(query_texts=[query], n_results=n)
+def _vector_search(col, query: str, n: int, where: dict | None = None) -> list[Hit]:
+    result = col.query(query_texts=[query], n_results=n, where=where)
     return [
         _hit(id_, doc, meta, distance=dist)
         for id_, doc, meta, dist in zip(
@@ -228,9 +253,10 @@ def _vector_search(col, query: str, n: int) -> list[Hit]:
     ]
 
 
-def _keyword_search(col, query: str, n: int) -> list[Hit]:
-    # 검색할 때마다 전체 청크로 BM25를 만든다. 연습용 문서 수에서는 충분히 빠르다
-    data = col.get(include=["documents", "metadatas"])
+def _keyword_search(col, query: str, n: int, where: dict | None = None) -> list[Hit]:
+    # 검색할 때마다 (볼 수 있는) 전체 청크로 BM25를 만든다. 연습용 문서 수에서는 충분히 빠르다.
+    # 범위 안에서 만들어야 볼 수 없는 문서가 IDF 같은 통계로도 결과에 끼어들지 않는다
+    data = col.get(where=where, include=["documents", "metadatas"])
     docs = data["documents"] or []
     bm25 = BM25(docs)
     return [

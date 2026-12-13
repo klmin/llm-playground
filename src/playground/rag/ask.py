@@ -2,6 +2,7 @@
 
     uv run rag-ask "연차는 며칠이야?"
     uv run rag-ask "연차는 며칠이야?" --rerank   # 후보 20개를 cross-encoder로 다시 정렬
+    uv run rag-ask "승진 조건은?" --user kim     # kim이 볼 수 있는 문서에서만 (ACL_PATH)
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from html import escape
 
 from playground import tracing
 from playground.llm import ask
+from playground.rag import acl
 from playground.rag.store import DEFAULT_MODE, SEARCH_MODES, Hit, indexed_count, search
 
 NOT_FOUND = "문서에서 찾지 못했습니다. (질문과 관련된 발췌가 검색되지 않았습니다)"
@@ -36,8 +38,10 @@ def answer(
     mode: str = DEFAULT_MODE,
     rerank: bool = False,
     follow_refs: bool = True,
+    user: str | None = None,
 ) -> tuple[str, list[Hit]]:
-    hits = search(question, k, mode, rerank=rerank, follow_refs=follow_refs)
+    scope = acl.scope_for(user)
+    hits = search(question, k, mode, rerank=rerank, follow_refs=follow_refs, scope=scope)
     if not hits:
         # 키워드 검색은 색인이 있어도 겹치는 단어가 없으면 결과가 비므로 빈 색인과 구분한다
         if indexed_count() == 0:
@@ -72,11 +76,17 @@ def main() -> None:
         action="store_false",
         help="결과가 가리키는 문서(○○ 문서를 따른다)를 따라가지 않기",
     )
+    parser.add_argument("--user", help="이 사용자가 볼 수 있는 문서에서만 찾는다 (ACL_PATH)")
     args = parser.parse_args()
 
     with tracing.trace("rag-ask", input=args.question) as trace:
         text, hits = answer(
-            args.question, args.k, args.search, rerank=args.rerank, follow_refs=args.follow_refs
+            args.question,
+            args.k,
+            args.search,
+            rerank=args.rerank,
+            follow_refs=args.follow_refs,
+            user=args.user,
         )
         trace.update(output=text)
     print(text)

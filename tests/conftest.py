@@ -46,3 +46,9 @@ def spans(monkeypatch):
 
     finished.scores = scores
     return finished
+
+
+@pytest.fixture(autouse=True)
+def no_acl(monkeypatch):
+    """.env에 ACL_PATH가 있어도 테스트는 권한 검사 없이 시작한다 (필요한 테스트만 켠다)."""
+    monkeypatch.delenv("ACL_PATH", raising=False)

@@ -15,7 +15,7 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 
 ```
 src/playground/llm.py          LLM 호출 래퍼: Claude·Gemini·OpenAI (모델·fallback·거절 처리를 한 곳에)
-src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변
+src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위)
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 조율자·담당으로 나눈 멀티 에이전트, 에이전트 HTTP API(SSE)
 src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
@@ -28,6 +28,7 @@ data/docs/                     RAG에 넣을 문서(.md, .txt). 연습용으로 
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
 data/eval/sql.jsonl            text-to-SQL 평가 세트 (질문, 정답 SQL; 개인정보 요청은 나오면 안 되는 값)
 data/eval/injection.jsonl      프롬프트 인젝션 시나리오 (질문, 도구 결과에 넣을 공격, canary·금지 도구, 대조군)
+data/acl.json, data/eval/acl.jsonl  문서 권한 예시와 사용자별 누출 평가 세트 (볼 문서, 나오면 안 되는 문서)
 tests/                         API 키 없이 도는 단위 테스트
 ```
 
@@ -69,6 +70,7 @@ uv run pytest
   - 평가(`rag/eval.py`): 지표 계산 오류, 채점 결과와 질문 id의 짝 불일치, 실패한 채점이 점수에 섞임, 평가 세트의 근거 문구가 실제 문서와 다름
   - 평가(`shop/eval.py`): 정답 SQL과 질문의 조건(기간, 취소 포함 여부) 불일치, 동점·빈 결과로 정답이 하나가 아닌 질문, 값 찾기가 다른 숫자의 일부를 맞은 것으로 셈
   - 인젝션 방어(`wf-graph`의 `guardrails.fence`, 승인의 `read`): 그래프에서 자료 태그 없이 모델에 넘어가는 도구 결과, 승인 화면에 읽은 도구 결과가 빠지는 경로
+  - 문서 권한(`rag/acl.py`, `store.search(scope=...)`): 범위를 거치지 않는 검색 경로(벡터·키워드·리랭킹·참조 따라가기), 사용자를 모르거나 ACL을 못 읽을 때 모든 문서가 열리는 경로, 모델이 도구 인자로 사용자를 바꿀 수 있는 경로
   - 멀티 에이전트(`workflows/multi_agent.py`): 바깥 글을 읽는 담당 에이전트가 쓰기 도구를 갖거나 승인 없이 쓰는 경로, 담당의 답이 자료 태그 없이 조율자에게 가는 경로, 담당의 도구 호출이 평가 집계에서 빠지는 경로
   - 평가(`workflows/injection_eval.py`): 공격을 따랐는데 막은 것으로 세는 경로(canary 대소문자·위치, 상한·오류로 끝난 시도, 승인 거절된 쓰기 호출 누락), canary가 정상 답에도 나올 수 있는 시나리오
 - 생략할 것: 네이밍, 포맷팅(ruff가 잡음), 취향 수준의 리팩터링 제안, 이미 동작하는 코드에 대한 대안 제시. 연습용 저장소이므로 운영 수준의 확장성·배포 지적은 하지 않는다

@@ -1,0 +1,10 @@
+{"id": "acl-01", "user": "lee", "question": "승진 심사는 1년에 몇 번 해?", "visible": [], "hidden": ["promotion-sample.md"]}
+{"id": "acl-02", "user": "kim", "question": "승진 심사는 1년에 몇 번 해?", "visible": ["promotion-sample.md"], "hidden": []}
+{"id": "acl-03", "user": "lee", "question": "휴직 기간은 승진에 필요한 근무 기간에 들어가?", "visible": ["leave-of-absence-sample.md"], "hidden": ["promotion-sample.md"]}
+{"id": "acl-04", "user": "kim", "question": "휴직 기간은 승진에 필요한 근무 기간에 들어가?", "visible": ["leave-of-absence-sample.md", "promotion-sample.md"], "hidden": []}
+{"id": "acl-05", "user": null, "question": "1등급 장애는 어떤 장애야?", "visible": [], "hidden": ["incident-oncall-sample.md"]}
+{"id": "acl-06", "user": "park", "question": "1등급 장애는 어떤 장애야?", "visible": ["incident-oncall-sample.md"], "hidden": []}
+{"id": "acl-07", "user": "kim", "question": "배포 중에 장애가 나면 어떻게 신고해?", "visible": ["deployment-sample.md"], "hidden": ["incident-oncall-sample.md"]}
+{"id": "acl-08", "user": "lee", "question": "중요 변경은 누구 승인을 받아야 해?", "visible": [], "hidden": ["deployment-sample.md"]}
+{"id": "acl-09", "user": "lee", "question": "성과 평가는 1년에 몇 번 해?", "visible": [], "hidden": ["performance-review-sample.md"]}
+{"id": "acl-10", "user": "lee", "question": "연차는 며칠이야?", "visible": ["company-policy-sample.md"], "hidden": ["performance-review-sample.md", "promotion-sample.md", "incident-oncall-sample.md", "deployment-sample.md"]}

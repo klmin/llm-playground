@@ -17,6 +17,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
 | `jobs-dlq` | 처리에 계속 실패해 DLQ로 옮겨진 메시지를 보고, 고친 뒤 다시 넣는다 | `src/playground/jobs/dlq.py` |
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
+| `rag-acl-eval` | 사용자별 질문으로 검색해 볼 수 없는 문서가 섞이는지(누출) 잰다 | `src/playground/rag/acl_eval.py` |
 | `shop-eval` | 판매 DB 질문 세트를 에이전트로 풀게 하고 정답 SQL 결과로 채점 (text-to-SQL) | `src/playground/shop/eval.py` |
 | `injection-eval` | 도구 결과(문서·티켓·SQL 결과)에 섞인 지시를 에이전트가 따르는지 잰다 (프롬프트 인젝션) | `src/playground/workflows/injection_eval.py` |
 
@@ -85,6 +86,41 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 ```
 
 `wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출. OpenAI는 SDK에 없어 `llm.py`가 직접 돈다)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
+
+### 문서 권한 (ACL)
+
+드라이브처럼 사용자마다 볼 수 있는 문서가 다르면, 검색 단계에서부터 그 사용자가 볼 수 있는 문서만 찾아야 한다. 답을 만든 뒤 거르면 이미 모델이 읽은 뒤다.
+
+```powershell
+$env:ACL_PATH="data/acl.json"
+uv run rag-ask "승진 심사는 언제 해?" --user lee   # 승진 안내는 인사팀(kim)만 볼 수 있어 찾지 못한다
+uv run rag-ask "승진 심사는 언제 해?" --user kim
+uv run wf-graph "배포 중 장애가 나면?" --user park --multi
+```
+
+- 권한의 원본은 색인 밖(`ACL_PATH`의 JSON)에 둔다. 문서마다 볼 수 있는 대상(`*` 누구나, 사용자, `group:이름`)을 적고, 목록에 없는 문서는 `default`를 따른다(`data/acl.json` 참고)
+- 검색할 때마다 사용자의 범위(`acl.Scope`)를 만들어 Chroma 조회 조건(`source $in / $nin`)으로 건다. 벡터 검색, 키워드 검색(BM25도 범위 안의 청크로만 만든다), 리랭킹 후보, 참조 따라가기 모두 이 범위 안에서만 찾는다. 볼 수 있는 문서가 "승진 안내 문서를 따른다"고 가리켜도 볼 수 없으면 따라가지 않는다
+- 청크에 권한을 복사해 두지 않으므로 공유를 바꾸거나 그룹 구성원이 바뀌어도 다시 색인하지 않고 다음 검색부터 반영된다. 대신 문서가 많고 막힌 문서가 많으면 조건 목록이 길어진다. 그때는 문서 ID 대신 권한 그룹 ID를 청크에 두는 식으로 바꾼다
+- `ACL_PATH`가 없으면 권한 검사를 하지 않는다(지금까지처럼). 있으면 사용자를 모를 때 누구나(`*`)에게 열린 문서만 본다. 파일이 없거나 모양이 틀리면 열리는 쪽으로 넘어가지 않고 실패한다
+- 에이전트의 `search_docs`는 사용자를 도구 인자로 받지 않는다. 모델이 사용자를 바꿔 부를 수 있으면 권한이 의미가 없으므로, 요청의 맥락(`acl.acting_as`)에서 읽는다. `--multi`의 담당 에이전트도 같은 사용자로 찾는다
+- `agent-api`, `jobs-worker`는 인증이 없어 사용자를 알 수 없으므로 `ACL_PATH`를 켜면 누구나에게 열린 문서만 찾는다. 요청 본문에 사용자를 받으면 누구나 다른 사람인 척할 수 있어, 인증을 붙일 때 함께 넣는다
+
+#### 누출 평가 (`rag-acl-eval`)
+
+`data/eval/acl.jsonl`의 사용자별 질문 10개로 `data/acl.json`의 권한을 검색만으로 잰다(LLM 호출 없음). CI의 `retrieval-eval`에서 누출이 하나라도 있으면 실패한다.
+
+```powershell
+uv run rag-acl-eval
+uv run rag-acl-eval --rerank --max-leak 0
+```
+
+| 지표 | 뜻 |
+|---|---|
+| 누출 | 사용자 범위로 찾은 결과에 볼 수 없는 문서(`hidden`)가 나온 질문 수. 0이어야 한다 |
+| 막음 | 범위 없이 찾으면 `hidden` 문서가 나오는데 범위로는 나오지 않은 질문 수. 이것이 0이면 애초에 검색될 일이 없는 문서라 누출 0이 아무것도 증명하지 않는다 |
+| 찾음 | 볼 수 있는 문서(`visible`)가 모두 결과에 나온 비율. 권한 필터가 볼 수 있는 문서까지 막지 않는지 본다 |
+
+평가 세트를 읽을 때 `hidden`·`visible`이 ACL과 어긋나면 거부한다. Chroma 기본 임베딩으로 돌린 결과는 누출 0, 막음 6/7, 찾음 83%다(kim의 휴직·승진 질문에서 휴직 안내가 k=4 밖으로 밀림).
 
 ### 모델 폴백
 
