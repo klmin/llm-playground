@@ -55,9 +55,25 @@ def _embedding_function():
 
 
 @cache
+def embedder():
+    """임베딩 함수 하나를 색인·검색·답 캐시가 같이 쓴다 (모델을 두 번 읽지 않게)"""
+    return _embedding_function()
+
+
+@cache
 def collection():
     db = chromadb.PersistentClient(path=os.getenv("CHROMA_PATH", ".chroma"))
-    return db.get_or_create_collection(COLLECTION, embedding_function=_embedding_function())
+    return db.get_or_create_collection(COLLECTION, embedding_function=embedder())
+
+
+def embed(texts: list[str]) -> list[list[float]]:
+    return [[float(x) for x in vector] for vector in embedder()(texts)]
+
+
+def reset() -> None:
+    """설정(CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
+    collection.cache_clear()
+    embedder.cache_clear()
 
 
 def replace_source(

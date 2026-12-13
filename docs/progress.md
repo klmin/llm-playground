@@ -34,6 +34,7 @@
 | [#35](https://github.com/klmin/llm-playground/pull/35) | 모델 호출 토큰·비용 집계(`usage.py`), 평가 결과에 토큰·비용 열, Claude 프롬프트 캐싱 |
 | [#36](https://github.com/klmin/llm-playground/pull/36) | 멀티 에이전트(`--multi`): 조율자와 문서·티켓·판매 DB 담당, 쓰기·승인은 조율자만 |
 | [#38](https://github.com/klmin/llm-playground/pull/38) | 파일 변경 이벤트 증분 색인(`rag-index-worker`): 파일별 버전 장부로 중복·늦게 온 이벤트 거르기, 같은 내용은 임베딩 건너뛰기 |
+| [#39](https://github.com/klmin/llm-playground/pull/39) | API 인증(JWT): 요청 → Kafka → 작업자 → 문서 검색까지 사용자 전달, 남의 실행·작업은 404 |
 | [#37](https://github.com/klmin/llm-playground/pull/37) | 문서 권한(ACL): 사용자별 검색 범위, 참조 따라가기도 범위 안에서, `rag-acl-eval` 누출 평가(CI 누출 0) |
 
 PR마다 Codex 리뷰를 받아 지적을 고친 뒤 머지했다. 초기 PR들의 리뷰에서 배운 것:
@@ -342,6 +343,11 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
      uv run jobs-worker; uv run jobs-api            # 각각 다른 터미널
      $kim = uv run auth-token kim; $lee = uv run auth-token lee
      ```
+15. **답 캐시:** 같은 질문에 모델을 다시 부르지 않아 비용·지연을 줄이되, 권한과 신선도를 지킨다
+   - 준비(완료, README 「답 캐시」): key를 질문이 아니라 근거(모델·시스템 프롬프트·발췌 내용의 해시)로 둬서 권한·문서 변경이 저절로 반영된다. 기본은 같은 질문만 다시 쓴다
+   - 잰 것(`rag-cache-eval`, 질문 쌍 24개): 비슷한 질문 재사용은 켤 이유가 없었다. 한 단어로 뜻이 갈리는 질문(국내/해외 숙박비)이 기본 임베딩으로 0.976까지 가깝고, 근거가 같은 점심/저녁 운영 시간 쌍은 0.955라 기준 0.95에서도 틀린 답을 다시 쓴다. 표현만 바꾼 쌍은 근거가 같은 경우가 0/12라 아끼는 것도 없다
+   - 잴 것: 로컬 모델로 같은 질문을 두 번 물어 두 번째의 지연과 아낀 토큰(`rag-ask` 끝 줄)
+   - 남은 것: 근거 조건을 "같음" 대신 "저장한 근거가 지금도 보이고 바뀌지 않음"으로 풀어 표현만 바꾼 질문도 맞히기(그때는 뜻이 갈리는 질문을 막을 다른 장치가 필요하다. 예: 질문의 숫자·고유명사가 같아야 함, 작은 모델로 같은 질문인지 판정)
 
 ## 채용 시장 메모 (2026-12, 한국 AI 개발자 공고)
 

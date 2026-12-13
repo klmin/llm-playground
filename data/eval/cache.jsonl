@@ -1,0 +1,24 @@
+{"id": "same-01", "same": true, "first": "연차는 며칠이야?", "second": "연차가 몇 일 생겨?"}
+{"id": "same-02", "same": true, "first": "병가는 1년에 며칠까지 쓸 수 있어?", "second": "유급 병가는 1년에 최대 며칠이야?"}
+{"id": "same-03", "same": true, "first": "재택근무는 일주일에 몇 번 할 수 있어?", "second": "재택근무 주 몇 회까지 가능해?"}
+{"id": "same-04", "same": true, "first": "법인카드 한 달 한도가 얼마야?", "second": "법인카드 월 한도는 얼마야?"}
+{"id": "same-05", "same": true, "first": "회의실은 최대 몇 시간 예약할 수 있어?", "second": "회의실 한 번 예약하면 몇 시간까지 써?"}
+{"id": "same-06", "same": true, "first": "사내 식당 점심은 몇 시에 열어?", "second": "점심시간에 식당은 언제 열어?"}
+{"id": "same-07", "same": true, "first": "국내 출장 숙박비는 얼마까지 나와?", "second": "국내 출장 가면 숙박비 얼마까지 지원해?"}
+{"id": "same-08", "same": true, "first": "재택근무는 언제까지 신청해야 해?", "second": "재택근무 신청 마감이 언제야?"}
+{"id": "same-09", "same": true, "first": "비밀번호는 몇 자 이상이어야 해?", "second": "사내 계정 비밀번호 최소 길이가 몇 자야?"}
+{"id": "same-10", "same": true, "first": "노트북을 잃어버리면 어떻게 해?", "second": "노트북 분실하면 어떻게 해야 돼?"}
+{"id": "same-11", "same": true, "first": "도시락은 언제까지 신청해?", "second": "도시락 신청 마감 시간이 언제야?"}
+{"id": "same-12", "same": true, "first": "출장 경비는 언제까지 정산해?", "second": "출장 다녀와서 경비 정산 기한이 언제야?"}
+{"id": "diff-01", "same": false, "first": "연차는 며칠이야?", "second": "쓰지 않은 연차는 언제까지 이월돼?"}
+{"id": "diff-02", "same": false, "first": "병가는 1년에 며칠까지 쓸 수 있어?", "second": "병가를 며칠 이상 쓰면 진단서를 내야 해?"}
+{"id": "diff-03", "same": false, "first": "재택근무는 일주일에 몇 번 할 수 있어?", "second": "수습 기간에도 재택근무를 할 수 있어?"}
+{"id": "diff-04", "same": false, "first": "법인카드 한 달 한도가 얼마야?", "second": "법인카드 한도를 잠시 올리려면 어떻게 해?"}
+{"id": "diff-05", "same": false, "first": "회의실은 최대 몇 시간 예약할 수 있어?", "second": "회의실은 얼마나 앞서 예약할 수 있어?"}
+{"id": "diff-06", "same": false, "first": "사내 식당 점심은 몇 시에 열어?", "second": "사내 식당 저녁은 몇 시에 열어?"}
+{"id": "diff-07", "same": false, "first": "국내 출장 숙박비는 얼마까지 나와?", "second": "해외 출장 숙박비는 얼마까지 나와?"}
+{"id": "diff-08", "same": false, "first": "재택근무는 언제까지 신청해야 해?", "second": "재택근무 사후 신청은 한 달에 몇 번 돼?"}
+{"id": "diff-09", "same": false, "first": "비밀번호는 몇 자 이상이어야 해?", "second": "비밀번호는 며칠마다 바꿔야 해?"}
+{"id": "diff-10", "same": false, "first": "노트북을 잃어버리면 어떻게 해?", "second": "피싱 메일을 받으면 어떻게 해?"}
+{"id": "diff-11", "same": false, "first": "도시락은 언제까지 신청해?", "second": "도시락은 한 주에 몇 번 신청할 수 있어?"}
+{"id": "diff-12", "same": false, "first": "출장 경비는 언제까지 정산해?", "second": "출장은 언제까지 신청해야 해?"}

@@ -41,9 +41,9 @@ def temp_store(tmp_path, monkeypatch):
     monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
     FakeEmbedding.fail = False
-    store.collection.cache_clear()
+    store.reset()
     yield
-    store.collection.cache_clear()
+    store.reset()
 
 
 def ids(source: str) -> list[str]:
