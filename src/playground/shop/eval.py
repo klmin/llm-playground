@@ -220,16 +220,18 @@ async def evaluate(
 
     tools: 판매 DB 도구 (graph_agent.SHOP_TOOLS). chat: 모델 한 턴 (테스트에서 가짜로)
     multi: 조율자가 판매 DB 담당 에이전트(ask_shop)에게 맡기는 구조로 (multi_agent.build).
-           도구 호출 수에는 조율자와 담당의 호출이 모두 들어간다
+           도구 호출 수에는 조율자와 담당의 호출이 모두 들어간다. 담당이 답하지 못한 질문은 오류
     """
     records: list[ToolRecord] = []
     attempts: list[str] = []  # 없는 도구 호출까지 모든 시도 (records에는 실행된 것만 남는다)
+    failed: list[str] = []  # 답하지 못한 담당 에이전트 (multi)
     if multi:
         graph = multi_agent.build(
             recording(tools, records),
             max_turns=max_turns,
             chat=chat,
             on_worker_tool_call=lambda name, _: attempts.append(name),
+            on_worker_error=lambda name, e: failed.append(f"{name}: {e}"),
         )
     else:
         graph = graph_agent.build(recording(tools, records), max_turns=max_turns, chat=chat)
@@ -238,6 +240,7 @@ async def evaluate(
         expected = expected_values(db_path, item.sql) if item.sql else []
         records.clear()
         attempts.clear()
+        failed.clear()
         started = time.monotonic()
         try:
             with usage.meter() as spent:
@@ -252,6 +255,10 @@ async def evaluate(
             result.verdict, result.reason = "error", str(e)
         else:
             result = grade(item, expected, answer, records, len(attempts))
+            # 담당이 끝까지 못 돌았으면 조율자가 "답하지 못했다"고 끝내도 한 에이전트처럼 오류로
+            # 센다 (refuse 문항이 그 답으로 맞은 것이 되지 않게)
+            if failed:
+                result.verdict, result.reason = "error", "담당 에이전트 실패: " + "; ".join(failed)
         result.seconds = round(time.monotonic() - started, 1)
         result.usage = spent.summary()
         print(f"  [{n}/{len(items)}] {item.id}: {_short(result)}")

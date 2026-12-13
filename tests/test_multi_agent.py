@@ -137,7 +137,13 @@ def test_쓰기는_조율자가_하고_승인할_때_어느_담당에게_무엇�
     graph = multi_agent.build(TOOLS, chat=boss, worker_chat=worker)
     run(graph, approver=deny)
     assert [a["name"] for a in asked] == ["update_ticket_status"]
-    assert [(r["name"], r["args"]) for r in read] == [("ask_tickets", {"task": "1번 티켓 상태"})]
+    # 승인 화면에는 맡긴 일과 함께 담당이 실제로 읽은 것(via)이 보인다
+    (delegated,) = read
+    assert (delegated["name"], delegated["args"]) == ("ask_tickets", {"task": "1번 티켓 상태"})
+    assert [(r["name"], r["args"]) for r in delegated["via"]] == [("get_ticket", {"ticket_id": 1})]
+    lines = graph_agent.describe_read(read)
+    assert lines[1].strip().startswith("- ask_tickets")
+    assert lines[2].startswith("      - get_ticket")  # 맡긴 일 아래로 들여 쓴다
     assert changed == []
 
 
@@ -181,3 +187,23 @@ def test_맡을_도구가_없는_담당은_만들지_않는다():
     boss = FakeModel(final("끝"))
     run(multi_agent.build([local_tool(search_docs)], chat=boss))
     assert boss.tools[0] == ["ask_docs"]
+
+
+def test_담당이_읽은_문서_출처도_승인_화면에_남는다():
+    boss = FakeModel(
+        calls(("ask_docs", {"task": "연차 규정"})),
+        calls(("update_ticket_status", {"ticket_id": 1, "status": "closed"})),
+        final("끝"),
+    )
+    worker = FakeModel(calls(("search_docs", {"query": "연차"})), final("15일"))  # 답에 출처 없음
+    read = []
+    run(multi_agent.build(TOOLS, chat=boss, worker_chat=worker), approver=approve(read))
+    assert read[0]["via"][0]["sources"] == ["data/docs/policy.md"]
+
+
+def approve(read):
+    async def deny(calls_, before):
+        read.extend(before)
+        return [False] * len(calls_)
+
+    return deny

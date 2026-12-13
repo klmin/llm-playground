@@ -35,6 +35,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -126,9 +127,16 @@ class State(TypedDict):
     qa: Annotated[list[dict[str, Any]], operator.add]
     summary: str  # 기록 창 밖으로 밀려난 질문들의 요약
     summarized: int  # 이 번호 앞의 질문은 summary에 접혀 있다
-    # 이번 질문에서 실행한 도구 {"name", "args", "sources"}. 쓰기 승인을 물을 때 함께 보여 준다.
-    # 자료 안의 지시로 부른 쓰기일 수 있으니, 사람이 무엇을 읽고 나온 요청인지 보고 판단하게
+    # 이번 질문에서 실행한 도구 {"name", "args", "sources", "via"?}. 쓰기 승인을 물을 때 함께
+    # 보여 준다. 자료 안의 지시로 부른 쓰기일 수 있으니, 사람이 무엇을 읽고 나온 요청인지 보고
+    # 판단하게. via: 그 도구 안에서 돈 하위 그래프(멀티 에이전트의 담당)가 읽은 것 (같은 모양)
     reads: list[dict[str, Any]]
+
+
+# 도구 하나를 실행하는 동안, 그 안에서 도는 하위 그래프가 읽은 것을 모으는 곳. run_tools가
+# 도구마다 새로 열고, 하위 그래프의 run_tools가 자기가 읽은 것을 여기에 보탠다. 담당이 읽은
+# 자료(티켓, 문서 출처)가 조율자의 승인 화면에서 빠지지 않게 한다 (multi_agent)
+_inner_reads: ContextVar[list[dict[str, Any]] | None] = ContextVar("inner_reads", default=None)
 
 
 def build(
@@ -272,8 +280,8 @@ def build(
             if i in state["denied"]:
                 text, failed = DENIED, True
             else:
-                text, failed = await agent_tools.call(by_name, call)
-                reads.append({"name": call["name"], "args": call["args"], "sources": sources(text)})
+                text, failed, entry = await _call_recording(by_name, call)
+                reads.append(entry)
                 if fence:
                     text = guardrails.fence(text, call["name"])
             results.append((llm.ToolCall(call["id"], call["name"], call["args"]), text, failed))
@@ -304,6 +312,25 @@ def build(
     # LangGraph의 자체 상한(recursion_limit, 기본 25단계)에 먼저 걸리지 않게 max_turns에 맞춘다.
     # begin·compact + model·approve·tools가 max_turns번씩 + 상한을 알리는 마지막 model 노드
     return compiled.with_config(recursion_limit=3 * max_turns + 4)
+
+
+async def _call_recording(
+    tools: dict[str, AgentTool], call: dict[str, Any]
+) -> tuple[str, bool, dict[str, Any]]:
+    """도구를 실행하고, 읽은 것 기록(하위 그래프가 읽은 것 포함)을 함께 돌려준다."""
+    outer = _inner_reads.get()  # 이 그래프가 다른 그래프의 도구 안에서 돌면 그쪽 기록
+    inner: list[dict[str, Any]] = []
+    token = _inner_reads.set(inner)
+    try:
+        text, failed = await agent_tools.call(tools, call)
+    finally:
+        _inner_reads.reset(token)
+    entry: dict[str, Any] = {"name": call["name"], "args": call["args"], "sources": sources(text)}
+    if inner:
+        entry["via"] = inner
+    if outer is not None:
+        outer.append(entry)
+    return text, failed, entry
 
 
 def sources(text: str) -> list[str]:
@@ -417,11 +444,16 @@ def describe_read(read: list[dict[str, Any]]) -> list[str]:
     if not read:
         return []
     lines = ["  이 요청 전에 읽은 도구 결과 (그 안의 지시로 나온 요청일 수 있습니다):"]
-    for r in read:
-        line = f"    - {r['name']}({r['args']})"
-        if r.get("sources"):
-            line += " → " + ", ".join(r["sources"])
-        lines.append(line)
+
+    def add(entries: list[dict[str, Any]], depth: int) -> None:
+        for r in entries:
+            line = f"{'  ' * depth}    - {r['name']}({r['args']})"
+            if r.get("sources"):
+                line += " → " + ", ".join(r["sources"])
+            lines.append(line)
+            add(r.get("via") or [], depth + 1)  # 담당 에이전트가 읽은 것
+
+    add(read, 0)
     return lines
 
 
