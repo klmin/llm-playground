@@ -215,6 +215,15 @@ def test_읽지_못하게_바뀐_파일은_옛_내용을_빼고_고치면_다시
     assert run(("upsert", "travel.pdf", 1), ("upsert", "travel.pdf", 3)) == ["stale", "indexed"]
 
 
+def test_상한을_넘게_커진_파일은_옛_내용도_뺀다(docs, run, monkeypatch):
+    (docs / "a.md").write_text("작은 문서", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (docs / "a.md").write_text("큰 문서 " * 1000, encoding="utf-8")
+    monkeypatch.setenv("INGEST_MAX_CHARS", "100")
+    assert run(("upsert", "a.md", 2)) == ["unreadable"]
+    assert texts("a.md") == []
+
+
 def test_폴더_밖을_가리키는_링크는_색인하지_않는다(docs, run, tmp_path):
     (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
     (docs / "link.md").symlink_to(tmp_path / "secret.md")
