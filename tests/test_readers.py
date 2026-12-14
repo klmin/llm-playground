@@ -1,14 +1,15 @@
 """파일 형식별 읽기: PDF 쪽 번호, DOCX 제목·표, 읽을 수 없는 파일 (모델·네트워크 없음)."""
 
+import zipfile
 from pathlib import Path
 
 import pytest
 from docx import Document
-from pypdf import PdfReader, PdfWriter
+from pypdf import PageObject, PdfReader, PdfWriter
 
 from playground.rag import readers
 from playground.rag.chunking import Page, chunk_pages
-from playground.rag.readers import Unreadable, read
+from playground.rag.readers import MB, Limits, Unreadable, read
 
 TRAVEL_PDF = Path(__file__).parent / "fixtures" / "travel.pdf"
 
@@ -113,3 +114,67 @@ def test_모르는_형식은_ValueError_확장자는_대소문자를_가리지_�
         read(tmp_path / "a.png")
     assert readers.supported("A.PDF") and readers.supported("b.Docx")
     assert not readers.supported("c.hwp")
+
+
+# 상한 (Limits): 올린 파일 하나가 메모리·시간·임베딩 비용을 다 쓰지 못하게
+
+
+def test_상한을_넘는_파일은_열지_않고_건너뛴다(tmp_path):
+    (tmp_path / "big.md").write_text("가" * 100, encoding="utf-8")  # 300바이트
+    with pytest.raises(Unreadable, match="파일이 너무 큽니다"):
+        read(tmp_path / "big.md", Limits(max_bytes=299))
+    assert read(tmp_path / "big.md", Limits(max_bytes=300))
+
+
+def test_쪽이_너무_많은_PDF는_글을_뽑기_전에_건너뛴다(monkeypatch):
+    extracted = []
+    monkeypatch.setattr(PageObject, "extract_text", lambda self, **kw: extracted.append(1) or "")
+    with pytest.raises(Unreadable, match="쪽이 너무 많습니다 \\(2쪽, 상한 1쪽\\)"):
+        read(TRAVEL_PDF, Limits(max_pages=1))
+    assert extracted == []
+
+
+def test_뽑은_글이_너무_길면_남은_쪽은_뽑지_않는다(monkeypatch):
+    calls = []
+    real = PageObject.extract_text
+
+    def counting(self, *args, **kwargs):
+        calls.append(1)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(PageObject, "extract_text", counting)
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(TRAVEL_PDF, Limits(max_chars=10))
+    assert len(calls) == 1  # 1쪽에서 넘어 2쪽은 뽑지 않았다
+
+
+def test_글자_수_상한은_모든_형식에_걸린다(tmp_path):
+    (tmp_path / "a.md").write_text("가나다라마", encoding="utf-8")
+    with pytest.raises(Unreadable, match="5자, 상한 4자"):
+        read(tmp_path / "a.md", Limits(max_chars=4))
+
+
+def test_풀면_너무_커지는_DOCX는_열지_않는다(tmp_path):
+    path = tmp_path / "bomb.docx"
+    Document().save(path)
+    with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/media/zeros.bin", b"\0" * (2 * MB))  # 압축하면 몇 KB
+    assert path.stat().st_size < MB
+    with pytest.raises(Unreadable, match="압축 폭탄"):
+        read(path, Limits(max_unzipped=MB))
+    assert read(path, Limits(max_unzipped=3 * MB)) == [Page("")]
+
+
+def test_상한은_환경_변수로_바꾸고_주지_않으면_기본값(tmp_path, monkeypatch):
+    for name in ("INGEST_MAX_MB", "INGEST_MAX_PAGES", "INGEST_MAX_UNZIPPED_MB", "INGEST_MAX_CHARS"):
+        monkeypatch.delenv(name, raising=False)
+    assert Limits.from_env() == Limits()
+    monkeypatch.setenv("INGEST_MAX_MB", "0.5")
+    monkeypatch.setenv("INGEST_MAX_PAGES", "3")
+    monkeypatch.setenv("INGEST_MAX_UNZIPPED_MB", "")  # 빈 값은 기본값
+    assert Limits.from_env() == Limits(max_bytes=MB // 2, max_pages=3)
+
+    monkeypatch.setenv("INGEST_MAX_CHARS", "2")  # read에 limits를 주지 않으면 환경 변수를 따른다
+    (tmp_path / "a.md").write_text("가나다", encoding="utf-8")
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(tmp_path / "a.md")

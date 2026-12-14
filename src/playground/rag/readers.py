@@ -9,19 +9,61 @@
 건너뛰고 이유를 남긴다. 파일은 사용자가 올린 것이라 어떤 모양이든 올 수 있으므로, 파서가 내는
 예외는 형식을 가리지 않고 Unreadable로 바꾼다.
 
-새 형식은 Path → list[Page] 함수를 만들어 READERS에 넣으면 ingest와 증분 색인이 함께 읽는다.
+올린 파일 하나가 작업자의 메모리·시간·임베딩 비용을 다 쓰지 못하게 상한(Limits)을 둔다.
+넘으면 Unreadable로 그 파일만 건너뛴다. 환경 변수로 바꾼다
+    INGEST_MAX_MB=50  INGEST_MAX_PAGES=1000  INGEST_MAX_UNZIPPED_MB=200  INGEST_MAX_CHARS=2000000
+- 파일 크기: 읽기 전에 본다 (모든 형식)
+- 쪽 수: PDF를 열고 글을 뽑기 전에 본다. 수천 쪽 PDF는 쪽마다 파싱하느라 오래 걸린다
+- 풀었을 때 크기: DOCX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
+  zip 목록의 크기 합을 본다. zipfile은 목록에 적힌 크기보다 많이 풀지 않으므로 목록을 믿어도 된다
+- 뽑은 글자 수: 쪽 수가 적어도 글이 아주 많으면 청크·임베딩 비용이 커진다.
+  PDF는 쪽마다 세다가 넘으면 멈춘다
+- 이미 파서가 막는 것: pypdf는 스트림마다 풀었을 때 75MB 상한이 있고, python-docx는 XML 엔티티를
+  펼치지 않는다(billion laughs). 처리 시간 상한은 없다 (프로세스를 나눠야 한다)
+
+새 형식은 (Path, Limits) → list[Page] 함수를 만들어 READERS에 넣으면 ingest와 증분 색인이
+함께 읽는다.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
+import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from playground.rag.chunking import Page
 
-Reader = Callable[[Path], list[Page]]
+MB = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Limits:
+    """파일 하나에 허락하는 크기. 넘으면 Unreadable"""
+
+    max_bytes: int = 50 * MB
+    max_pages: int = 1_000  # PDF
+    max_unzipped: int = 200 * MB  # DOCX(zip)를 풀었을 때
+    max_chars: int = 2_000_000  # 뽑은 글 (청크 400자로 약 5천 개)
+
+    @classmethod
+    def from_env(cls) -> Limits:
+        def number(name: str, default: int, unit: int = 1) -> int:
+            raw = os.getenv(name)
+            return int(float(raw) * unit) if raw else default
+
+        return cls(
+            max_bytes=number("INGEST_MAX_MB", cls.max_bytes, MB),
+            max_pages=number("INGEST_MAX_PAGES", cls.max_pages),
+            max_unzipped=number("INGEST_MAX_UNZIPPED_MB", cls.max_unzipped, MB),
+            max_chars=number("INGEST_MAX_CHARS", cls.max_chars),
+        )
+
+
+Reader = Callable[[Path, Limits], list[Page]]
 
 # 깨진 PDF마다 경고를 여러 줄 남긴다. 건너뛴 이유는 Unreadable로 한 번 알리므로 오류만 둔다
 logging.getLogger("pypdf").setLevel(logging.ERROR)
@@ -31,13 +73,18 @@ class Unreadable(Exception):
     """색인할 글을 뽑을 수 없는 파일. 메시지는 사람이 읽을 이유"""
 
 
-def read(path: Path) -> list[Page]:
-    """path를 형식에 맞게 읽는다. 모르는 형식이면 ValueError, 읽을 수 없으면 Unreadable"""
+def read(path: Path, limits: Limits | None = None) -> list[Page]:
+    """path를 형식에 맞게 읽는다. 모르는 형식이면 ValueError, 읽을 수 없거나 상한을 넘으면
+    Unreadable. limits를 주지 않으면 환경 변수(Limits.from_env)"""
     reader = READERS.get(path.suffix.lower())
     if reader is None:
         raise ValueError(f"색인하지 않는 형식입니다: {path.name}")
+    limits = limits or Limits.from_env()
     try:
-        return reader(path)
+        _check("파일이 너무 큽니다", path.stat().st_size, limits.max_bytes, _mb)
+        pages = reader(path, limits)
+        _check_chars(sum(len(p.text) for p in pages), limits)
+        return pages
     except (Unreadable, FileNotFoundError, IsADirectoryError):
         raise  # 파일이 없을 때는 부르는 쪽이 지운 파일로 다룬다
     except Exception as e:  # 깨진 파일은 파서마다 다른 예외를 낸다
@@ -48,27 +95,51 @@ def supported(path: str | Path) -> bool:
     return Path(path).suffix.lower() in READERS
 
 
-def _text(path: Path) -> list[Page]:
+def _check(reason: str, value: int, limit: int, show: Callable[[int], str] = str) -> None:
+    if value > limit:
+        raise Unreadable(f"{reason} ({show(value)}, 상한 {show(limit)})")
+
+
+def _check_chars(count: int, limits: Limits) -> None:
+    _check("뽑은 글이 너무 깁니다", count, limits.max_chars, lambda n: f"{n:,}자")
+
+
+def _mb(size: int) -> str:
+    return f"{size / MB:.1f}MB"
+
+
+def _text(path: Path, limits: Limits) -> list[Page]:
     return [Page(path.read_text(encoding="utf-8"))]
 
 
-def _pdf(path: Path) -> list[Page]:
+def _pdf(path: Path, limits: Limits) -> list[Page]:
     from pypdf import PdfReader
 
     pdf = PdfReader(path)
     # 보기 암호가 빈 문자열인 PDF(인쇄·복사만 막은 것)는 그대로 읽을 수 있다
     if pdf.is_encrypted and not pdf.decrypt(""):
         raise Unreadable("암호가 걸린 PDF입니다")
-    pages = [Page(_tidy(p.extract_text() or ""), n) for n, p in enumerate(pdf.pages, start=1)]
-    pages = [p for p in pages if p.text]
+    _check("쪽이 너무 많습니다", len(pdf.pages), limits.max_pages, lambda n: f"{n:,}쪽")
+    pages: list[Page] = []
+    total = 0
+    for n, page in enumerate(pdf.pages, start=1):
+        text = _tidy(page.extract_text() or "")
+        total += len(text)
+        _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
+        if text:
+            pages.append(Page(text, n))
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
     return pages
 
 
-def _docx(path: Path) -> list[Page]:
+def _docx(path: Path, limits: Limits) -> list[Page]:
     from docx import Document
     from docx.table import Table
+
+    with zipfile.ZipFile(path) as archive:
+        unzipped = sum(info.file_size for info in archive.infolist())
+    _check("풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)", unzipped, limits.max_unzipped, _mb)
 
     blocks: list[str] = []
     for block in Document(str(path)).iter_inner_content():
