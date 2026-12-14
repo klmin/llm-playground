@@ -3,6 +3,7 @@
 이벤트 (JSON, Kafka key = source)
     {"type": "upsert", "source": "policies/leave.md", "version": 7}   # 올림·고침
     {"type": "delete", "source": "policies/leave.md", "version": 8}   # 지움
+    {"type": "sync",   "source": "policies/leave.md", "version": 0}   # 맞춰 보기 (version 무시)
     이동은 옛 경로 delete + 새 경로 upsert 두 이벤트다. key가 달라 둘의 순서는 정해지지 않는다
 
 - 이벤트는 "이 파일을 다시 보라"는 신호다. 내용은 이벤트가 아니라 지금 폴더에서 읽는다.
@@ -14,6 +15,13 @@
 - 내용과 청크 설정이 그대로면 다시 임베딩하지 않는다. 비교는 장부가 아니라 청크에 함께 저장한
   fingerprint로 한다. 장부는 색인보다 늦게 쓰므로 그사이 실패하면 장부가 옛 내용을 가리킬 수 있다
 - 색인을 바꾼 뒤에 장부를 쓴다. 그사이 죽으면 같은 이벤트가 다시 와 한 번 더 반영할 뿐이다
+
+맞춰 보기 (drift, rag-index-reconcile)
+- 이벤트를 잃으면(파일 서비스가 못 보냄, 메시지가 DLQ로 감) 색인은 폴더와 계속 어긋난다.
+  폴더와 색인(장부가 아니라 검색이 실제로 보는 것)을 비교해 어긋난 파일을 찾는다
+- 고칠 때도 같은 토픽에 sync 이벤트를 넣는다. key가 source라 그 파일의 다른 이벤트와 순서가
+  지켜진다(작업자와 동시에 같은 파일을 고치지 않는다). sync는 version을 보지 않고 지금 폴더
+  상태를 반영하며 장부의 version은 그대로 둔다. 파일 서비스의 다음 이벤트가 stale로 걸리지 않게
 """
 
 from __future__ import annotations
@@ -29,7 +37,8 @@ from playground.rag import store
 from playground.rag.chunking import Page, chunk_pages
 from playground.rag.readers import Unreadable, read, supported
 
-Kind = Literal["upsert", "delete"]
+Kind = Literal["upsert", "delete", "sync"]
+KINDS: tuple[Kind, ...] = ("upsert", "delete", "sync")
 # indexed: 새로 임베딩함, unchanged: 내용이 같아 건너뜀, deleted: 색인에서 뺌,
 # stale: 이미 같거나 새 version을 반영함, ignored: 색인하지 않는 파일 종류,
 # unreadable: 깨지거나 암호가 걸려 읽지 못함 (옛 내용으로 답하지 않게 색인에서 뺀다)
@@ -59,7 +68,7 @@ class FileEvent:
         if not isinstance(message, dict):
             raise ValueError("이벤트는 JSON 객체여야 합니다")
         kind, source, version = (message.get(k) for k in ("type", "source", "version"))
-        if kind not in ("upsert", "delete"):
+        if kind not in KINDS:
             raise ValueError(f"모르는 이벤트 종류: {kind!r}")
         if not isinstance(version, int) or isinstance(version, bool) or version < 0:
             raise ValueError(f"version은 0 이상의 정수여야 합니다: {version!r}")
@@ -97,28 +106,30 @@ def apply(
         "SELECT version, fingerprint FROM indexed WHERE folder = ? AND source = ?",
         (key, event.source),
     ).fetchone()
-    if last and last["version"] >= event.version:
+    if event.type != "sync" and last and last["version"] >= event.version:
         return "stale"
+    # sync는 장부의 version을 바꾸지 않는다. 처음 보는 파일이면 -1(어떤 이벤트보다 옛것)
+    version = event.version if event.type != "sync" else (last["version"] if last else -1)
 
     outcome: Outcome = "deleted"
     try:
-        pages = _read(root, event.source) if event.type == "upsert" else None
+        pages = _read(root, event.source) if event.type != "delete" else None
     except Unreadable:
         pages, outcome = None, "unreadable"
     if pages is None:
         # 장부에는 지운 파일처럼 남는다. 고친 파일은 더 큰 version으로 다시 온다
         store.remove_source(event.source, key)
-        _record(conn, key, event, None)
+        _record(conn, key, event.source, version, None)
         return outcome
 
-    fingerprint = _fingerprint(pages, size, overlap)
-    if store.source_fingerprint(event.source, key) == fingerprint:
-        _record(conn, key, event, fingerprint)
+    fp = fingerprint(pages, size, overlap)
+    if store.source_fingerprint(event.source, key) == fp:
+        _record(conn, key, event.source, version, fp)
         return "unchanged"
     chunks = chunk_pages(pages, event.source, size, overlap)
-    extra = {"size": size, "overlap": overlap, "fingerprint": fingerprint}
+    extra = {"size": size, "overlap": overlap, "fingerprint": fp}
     store.replace_source(event.source, chunks, folder=key, extra=extra)
-    _record(conn, key, event, fingerprint)
+    _record(conn, key, event.source, version, fp)
     return "indexed"
 
 
@@ -134,14 +145,16 @@ def _read(root: Path, source: str) -> list[Page] | None:
         return None
 
 
-def _fingerprint(pages: list[Page], size: int, overlap: int) -> str:
+def fingerprint(pages: list[Page], size: int, overlap: int) -> str:
     # 청크 설정이 바뀌면 내용이 같아도 다시 쪼개야 하므로 함께 넣는다.
     # 쪽이 하나인 문서(.md 등)는 예전과 같은 값이 나와 다시 임베딩하지 않는다
     text = "\f".join(p.text if p.number is None else f"{p.number}\n{p.text}" for p in pages)
     return hashlib.sha256(f"{size}:{overlap}\n{text}".encode()).hexdigest()
 
 
-def _record(conn: sqlite3.Connection, folder: str, event: FileEvent, fp: str | None) -> None:
+def _record(
+    conn: sqlite3.Connection, folder: str, source: str, version: int, fp: str | None
+) -> None:
     with conn:
         conn.execute(
             "INSERT INTO indexed (folder, source, version, fingerprint, updated_at)"
@@ -149,5 +162,57 @@ def _record(conn: sqlite3.Connection, folder: str, event: FileEvent, fp: str | N
             " ON CONFLICT (folder, source) DO UPDATE SET"
             " version = excluded.version, fingerprint = excluded.fingerprint,"
             " updated_at = excluded.updated_at",
-            (folder, event.source, event.version, fp, datetime.now(UTC).isoformat()),
+            (folder, source, version, fp, datetime.now(UTC).isoformat()),
         )
+
+
+# 맞춰 보기 (drift)
+
+Reason = Literal["missing", "changed", "gone", "unreadable"]
+REASONS: dict[Reason, str] = {
+    "missing": "폴더에 있는데 색인에 없음",
+    "changed": "색인과 내용·청크 설정이 다름",
+    "gone": "폴더에 없는데 색인에 남음",
+    "unreadable": "읽을 수 없는데 색인에 남음",
+}
+
+
+@dataclass(frozen=True)
+class Drift:
+    source: str
+    reason: Reason
+
+    def __str__(self) -> str:
+        return f"{self.source}: {REASONS[self.reason]}"
+
+
+def drift(folder: Path, size: int = 400, overlap: int = 80) -> list[Drift]:
+    """폴더와 색인이 어긋난 파일들 (source 순). 색인과 장부는 바꾸지 않는다.
+
+    size·overlap은 작업자와 같아야 한다. 다르면 모든 파일이 changed로 나온다.
+    파일을 읽어 fingerprint를 계산한다(파싱은 하지만 임베딩은 하지 않는다).
+    """
+    root = folder.resolve()
+    indexed = store.fingerprints(root.as_posix())
+    files = {
+        p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and supported(p)
+    }
+    found: list[Drift] = []
+    for source in sorted(files | indexed.keys()):
+        try:
+            pages = _read(root, source) if source in files else None
+        except Unreadable:
+            if source in indexed:
+                found.append(Drift(source, "unreadable"))
+            continue
+        except ValueError:
+            continue  # 폴더 밖을 가리키는 링크. 작업자도 색인하지 않는다
+        if pages is None or not any(p.text.strip() for p in pages):
+            # 없거나 빈 파일은 청크가 없는 것이 맞다
+            if source in indexed:
+                found.append(Drift(source, "gone"))
+        elif source not in indexed:
+            found.append(Drift(source, "missing"))
+        elif indexed[source] != fingerprint(pages, size, overlap):
+            found.append(Drift(source, "changed"))
+    return found

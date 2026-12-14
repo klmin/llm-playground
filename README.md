@@ -7,6 +7,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 |---|---|---|
 | `rag-ingest` | 문서(.md .txt .pdf .docx)를 청크로 쪼개 벡터 DB(Chroma)에 저장 | `src/playground/rag/ingest.py` |
 | `rag-index-worker` | 파일 변경 이벤트(Kafka)를 받아 그 파일만 다시 색인 (증분 색인) | `src/playground/rag/index_worker.py` |
+| `rag-index-reconcile` | 폴더와 색인을 맞춰 보고, 잃은 이벤트로 어긋난 파일을 sync 이벤트로 고친다 | `src/playground/rag/index_worker.py` |
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
 | `wf-chain` | 요청을 분류해서 갈래별로 처리 (코드가 흐름을 정함) | `src/playground/workflows/chain.py` |
 | `wf-agent` | 모델이 검색 도구를 필요한 만큼 불러 답 (에이전트) | `src/playground/workflows/agent.py` |
@@ -367,6 +368,8 @@ uv run rag-index-worker                      # data/docs를 맡는다 (--size, -
 uv run rag-index-event upsert leave.md       # 올림·고침. version은 보낸 시각(ns), --version으로 지정
 uv run rag-index-event delete leave.md
 uv run rag-index-event move old.md new.md    # 옛 경로 delete + 새 경로 upsert
+uv run rag-index-reconcile                   # 폴더와 색인이 어긋난 파일 (있으면 exit 1)
+uv run rag-index-reconcile --send            # 어긋난 파일마다 sync 이벤트를 넣는다
 ```
 
 - **이벤트는 신호, 내용은 파일에서:** 이벤트에는 경로와 버전만 싣고 내용은 지금 폴더에서 읽는다. upsert인데 파일이 없으면 그사이 지워진 것이니 색인에서 뺀다. 작업자 하나가 폴더 하나를 맡고 이벤트에는 상대 경로만 받는다(`../`, 절대 경로, 폴더 밖을 가리키는 링크는 거부하고 DLQ로)
@@ -374,8 +377,12 @@ uv run rag-index-event move old.md new.md    # 옛 경로 delete + 새 경로 up
 - **버전과 중복:** 파일마다 마지막으로 반영한 버전을 장부(`.index.db`)에 남기고, 그보다 크지 않은 이벤트는 건너뛴다(`stale`). 같은 이벤트가 다시 와도 결과가 같고, 재전달로 늦게 온 옛 delete가 다시 올린 파일을 지우지 못한다. 지운 파일도 장부에 남겨(tombstone) 늦게 온 옛 upsert가 되살리지 못한다
 - **비용:** 내용과 청크 설정의 해시(fingerprint)를 청크 메타데이터에 함께 저장하고, 색인의 값과 같으면 다시 임베딩하지 않는다(`unchanged`). 장부가 아니라 색인과 비교하므로, 색인을 바꾼 뒤 장부를 쓰기 전에 실패해 장부가 옛 내용을 가리켜도 다음 이벤트가 색인을 바로잡는다
 - **반영 순서:** 색인을 바꾼 뒤에 장부를 쓴다. 그사이 죽으면 같은 이벤트가 다시 와 한 번 더 반영할 뿐이다. 색인 교체는 `rag-ingest`와 같이 새 청크를 먼저 저장하고 예전 청크를 지운다
-- 메시지 처리·다시 하기·DLQ(`file-events.dlq`)·트레이스 헤더는 작업(jobs)과 같은 `bus`를 쓴다. 반영이 멱등이라 DLQ의 이벤트는 고친 뒤 그대로 다시 넣어도 된다(`jobs-dlq`는 작업 토픽 전용이라 아직 쓰지 못한다)
-- `rag-ingest`는 장부와 fingerprint를 쓰지 않는다. 그 청크는 다음 이벤트에서 한 번 다시 색인된다
+- 메시지 처리·다시 하기·DLQ(`file-events.dlq`)·트레이스 헤더는 작업(jobs)과 같은 `bus`를 쓴다. 반영이 멱등이라 DLQ의 이벤트는 고친 뒤 그대로 다시 넣어도 된다(`jobs-dlq`는 작업 토픽 전용이다). 하나씩 고르지 않아도 원인을 고친 뒤 `rag-index-reconcile --send`를 돌리면 DLQ로 간 이벤트의 파일까지 폴더 상태로 맞춰진다
+- `rag-ingest`는 장부를 쓰지 않지만 fingerprint는 같이 남긴다. 내용이 그대로면 다음 이벤트·맞춰 보기가 건너뛴다
+- **맞춰 보기 (`rag-index-reconcile`):** 이벤트를 잃으면(파일 서비스가 못 보냄, DLQ로 감) 색인은 폴더와 계속 어긋난다. 폴더와 색인(장부가 아니라 검색이 실제로 보는 것)을 비교해 어긋난 파일을 찾는다: 폴더에 있는데 색인에 없음(`missing`), 내용·청크 설정이 다름(`changed`, fingerprint 비교), 폴더에 없는데 색인에 남음(`gone`), 읽을 수 없는데 색인에 남음(`unreadable`). 파일을 파싱해 fingerprint를 계산하지만 임베딩은 하지 않는다. 주기적으로(예: 매시간) 돌리고, 어긋난 파일이 있으면 exit 1이라 경보로 쓸 수 있다
+  - 고칠 때(`--send`)는 직접 색인하지 않고 같은 토픽에 `sync` 이벤트를 넣는다. key가 source라 그 파일의 다른 이벤트와 순서가 지켜져, 작업자와 동시에 같은 파일을 고치지 않는다
+  - `sync`는 version을 보지 않고 지금 폴더 상태를 반영하며 장부의 version은 그대로 둔다(처음 보는 파일은 -1). 파일 서비스의 version(드라이브 리비전)과 섞이지 않아, 그다음 이벤트가 `stale`로 걸리지 않는다
+  - `--size`·`--overlap`은 작업자와 같아야 한다. 다르면 모든 파일이 `changed`로 나온다
 - PDF·DOCX도 같은 형식 함수(「파일 형식」)로 읽는다. 읽지 못하게 바뀐 파일은 `unreadable`로 색인에서 뺀다
 
 #### DLQ (처리에 계속 실패하는 메시지)

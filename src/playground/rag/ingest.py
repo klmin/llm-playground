@@ -11,6 +11,7 @@ import argparse
 from pathlib import Path
 
 from playground.rag.chunking import chunk_pages
+from playground.rag.index_events import fingerprint
 from playground.rag.readers import Unreadable, read, supported
 from playground.rag.store import remove_missing, replace_source
 
@@ -20,7 +21,6 @@ def ingest(folder: Path, size: int = 400, overlap: int = 80) -> int:
     root = folder.resolve().as_posix()
     total = 0
     sources: set[str] = set()
-    settings = {"size": size, "overlap": overlap}
     for path in files:
         source = path.relative_to(folder).as_posix()
         try:
@@ -30,7 +30,9 @@ def ingest(folder: Path, size: int = 400, overlap: int = 80) -> int:
             print(f"  {source}: 건너뜀 ({e})")
             continue
         chunks = chunk_pages(pages, source, size, overlap)
-        replace_source(source, chunks, folder=root, extra=settings)
+        # 증분 색인과 같은 fingerprint를 남겨, 내용이 그대로면 다음 이벤트·맞춰 보기가 건너뛴다
+        extra = {"size": size, "overlap": overlap, "fingerprint": fingerprint(pages, size, overlap)}
+        replace_source(source, chunks, folder=root, extra=extra)
         sources.add(source)
         print(f"  {source}: 청크 {len(chunks)}개")
         total += len(chunks)

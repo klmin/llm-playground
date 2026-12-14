@@ -5,6 +5,8 @@
     uv run rag-index-event upsert leave.md       # 올림·고침 (version은 보낸 시각 ns)
     uv run rag-index-event delete leave.md
     uv run rag-index-event move old.md new.md    # delete old + upsert new
+    uv run rag-index-reconcile                   # 폴더와 색인이 어긋난 파일 (잃은 이벤트)
+    uv run rag-index-reconcile --send            # 어긋난 파일마다 sync 이벤트를 넣어 작업자가 고침
 
 작업자 하나는 폴더 하나를 맡는다. 이벤트에는 폴더 기준 상대 경로만 실어, 메시지로 맡은 폴더
 밖의 파일을 색인하게 만들 수 없다. 같은 파일의 이벤트는 key(source)가 같아 같은 파티션에서
@@ -12,6 +14,8 @@
 
 메시지 주고받기는 작업(jobs)과 같은 bus를 쓴다: 처리 뒤 커밋, 실패하면 다시 하고 DLQ
 (<토픽>.dlq)로 옮김, 트레이스 헤더 전파. 반영은 멱등이라 DLQ의 이벤트를 다시 넣어도 된다.
+DLQ의 메시지를 하나씩 고르지 않아도, 원인을 고친 뒤 rag-index-reconcile --send를 돌리면 그 사이
+놓친 파일까지 폴더 상태로 맞춰진다. 주기적으로(예: 매시간) 돌려 잃은 이벤트를 메운다.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -69,16 +74,26 @@ async def amain(folder: Path, size: int, overlap: int) -> None:
     await bus.consume(on_message, name=topic(), group=GROUP)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def _folder_parser(description: str) -> argparse.ArgumentParser:
+    """작업자와 맞춰 보기가 같은 폴더·청크 설정을 받는다 (다르면 모든 파일이 어긋나 보인다)"""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("folder", nargs="?", default="data/docs", type=Path)
     parser.add_argument("--size", type=int, default=400, help="청크 최대 글자 수")
     parser.add_argument("--overlap", type=int, default=80, help="이웃 청크가 겹치는 글자 수")
-    args = parser.parse_args()
+    return parser
+
+
+def _parse(parser: argparse.ArgumentParser, argv: list[str] | None = None) -> argparse.Namespace:
+    args = parser.parse_args(argv)
     if not args.folder.is_dir():
         parser.error(f"폴더가 없습니다: {args.folder}")
     if args.size <= 0 or not 0 <= args.overlap < args.size:
         parser.error("--size는 1 이상, --overlap은 0 이상 size 미만이어야 합니다")
+    return args
+
+
+def main() -> None:
+    args = _parse(_folder_parser(__doc__.splitlines()[0]))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     telemetry.setup("rag-index-worker")
     asyncio.run(amain(args.folder, args.size, args.overlap))
@@ -115,6 +130,30 @@ def emit() -> None:
     asyncio.run(publish(items))
     for event in items:
         print(f"보냄: {event.type} {event.source} v{event.version}")
+
+
+def reconcile(argv: list[str] | None = None) -> int:
+    """폴더와 색인을 맞춰 본다. 어긋난 파일이 남으면(--send 없이) 1을 돌려준다 (주기 점검의 경보)"""
+    parser = _folder_parser("폴더와 색인을 맞춰 보고, 어긋난 파일을 sync 이벤트로 고친다")
+    parser.add_argument("--send", action="store_true", help="어긋난 파일마다 sync 이벤트를 보낸다")
+    args = _parse(parser, argv)
+    found = index_events.drift(args.folder, args.size, args.overlap)
+    for item in found:
+        print(item)
+    if not found:
+        print("어긋난 파일 없음")
+        return 0
+    if not args.send:
+        print(f"{len(found)}개가 어긋남. --send로 sync 이벤트를 보내면 작업자가 폴더 상태로 맞춘다")
+        return 1
+    # version은 보지 않는다(index_events.apply). 파일 서비스의 다음 이벤트를 막지 않게 0
+    asyncio.run(publish([FileEvent("sync", item.source, 0) for item in found]))
+    print(f"sync 이벤트 {len(found)}개를 보냄 ({topic()})")
+    return 0
+
+
+def reconcile_main() -> None:
+    sys.exit(reconcile())
 
 
 if __name__ == "__main__":
