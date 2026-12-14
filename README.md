@@ -96,7 +96,7 @@ docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 �
   | 파일 크기 | 50MB (`INGEST_MAX_MB`) | 읽기 전, 모든 형식 |
   | 쪽 수 | 1000쪽 (`INGEST_MAX_PAGES`) | PDF를 열고 글을 뽑기 전 |
   | 풀었을 때 크기 | 200MB (`INGEST_MAX_UNZIPPED_MB`) | DOCX(zip)를 열기 전. 압축 폭탄을 막는다. zipfile은 목록에 적힌 크기보다 많이 풀지 않아 목록 합으로 본다 |
-  | 뽑은 글자 수 | 200만 자 (`INGEST_MAX_CHARS`) | PDF는 쪽마다 세다가 넘으면 남은 쪽을 뽑지 않는다. 청크 400자로 약 5천 개라 임베딩 비용의 상한이기도 하다 |
+  | 뽑은 글자 수 | 200만 자 (`INGEST_MAX_CHARS`) | 읽으면서 센다(다 읽은 뒤에 세면 메모리는 이미 쓴 뒤다). 텍스트는 상한 + 1자까지만 읽고, PDF는 쪽마다, DOCX는 문단·표 행마다 세다가 넘으면 멈춘다. 청크 400자로 약 5천 개라 임베딩 비용의 상한이기도 하다 |
 
   파서가 이미 막는 것도 있다: pypdf는 스트림마다 풀었을 때 75MB 상한이 있고, python-docx는 XML 엔티티를 펼치지 않는다(billion laughs). 처리 시간 상한은 없다(파싱을 다른 프로세스로 나눠야 한다)
 - 아직 못 하는 것: 스캔 PDF의 OCR, PDF의 제목 구조(참조 따라가기는 `.md`·`.docx`만), HWP, 파싱 시간 상한

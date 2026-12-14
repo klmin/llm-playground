@@ -16,8 +16,9 @@
 - 쪽 수: PDF를 열고 글을 뽑기 전에 본다. 수천 쪽 PDF는 쪽마다 파싱하느라 오래 걸린다
 - 풀었을 때 크기: DOCX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
   zip 목록의 크기 합을 본다. zipfile은 목록에 적힌 크기보다 많이 풀지 않으므로 목록을 믿어도 된다
-- 뽑은 글자 수: 쪽 수가 적어도 글이 아주 많으면 청크·임베딩 비용이 커진다.
-  PDF는 쪽마다 세다가 넘으면 멈춘다
+- 뽑은 글자 수: 쪽 수가 적어도 글이 아주 많으면 청크·임베딩 비용이 커진다. 다 읽은 뒤에
+  세면 메모리는 이미 쓴 뒤라, 읽으면서 센다: 텍스트는 상한 + 1자까지만 읽고, PDF는 쪽마다,
+  DOCX는 문단·표 행마다 세다가 넘으면 멈춘다
 - 이미 파서가 막는 것: pypdf는 스트림마다 풀었을 때 75MB 상한이 있고, python-docx는 XML 엔티티를
   펼치지 않는다(billion laughs). 처리 시간 상한은 없다 (프로세스를 나눠야 한다)
 
@@ -101,7 +102,9 @@ def _check(reason: str, value: int, limit: int, show: Callable[[int], str] = str
 
 
 def _check_chars(count: int, limits: Limits) -> None:
-    _check("뽑은 글이 너무 깁니다", count, limits.max_chars, lambda n: f"{n:,}자")
+    # 넘는 순간 멈추므로 count는 전체 길이가 아니다. 상한만 알린다
+    if count > limits.max_chars:
+        raise Unreadable(f"뽑은 글이 너무 깁니다 (상한 {limits.max_chars:,}자)")
 
 
 def _mb(size: int) -> str:
@@ -109,7 +112,10 @@ def _mb(size: int) -> str:
 
 
 def _text(path: Path, limits: Limits) -> list[Page]:
-    return [Page(path.read_text(encoding="utf-8"))]
+    with path.open(encoding="utf-8") as f:
+        text = f.read(limits.max_chars + 1)  # 넘는지만 알면 되므로 그 이상은 읽지 않는다
+    _check_chars(len(text), limits)
+    return [Page(text)]
 
 
 def _pdf(path: Path, limits: Limits) -> list[Page]:
@@ -142,12 +148,20 @@ def _docx(path: Path, limits: Limits) -> list[Page]:
     _check("풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)", unzipped, limits.max_unzipped, _mb)
 
     blocks: list[str] = []
+    total = 0
+
+    def add(text: str) -> None:
+        nonlocal total
+        total += len(text) + 2  # 블록 사이의 빈 줄까지
+        _check_chars(total - 2, limits)  # 넘으면 남은 문단·표는 읽지 않는다
+        blocks.append(text)
+
     for block in Document(str(path)).iter_inner_content():
         if isinstance(block, Table):
             for row in block.rows:
-                blocks.append(" | ".join(_row_cells(row.cells)))
+                add(" | ".join(_row_cells(row.cells)))
         elif text := block.text.strip():
-            blocks.append(f"{_heading_mark(block.style.name if block.style else '')}{text}")
+            add(f"{_heading_mark(block.style.name if block.style else '')}{text}")
     return [Page("\n\n".join(blocks))]
 
 

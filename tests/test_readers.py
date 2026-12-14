@@ -1,5 +1,6 @@
 """파일 형식별 읽기: PDF 쪽 번호, DOCX 제목·표, 읽을 수 없는 파일 (모델·네트워크 없음)."""
 
+import tracemalloc
 import zipfile
 from pathlib import Path
 
@@ -150,8 +151,33 @@ def test_뽑은_글이_너무_길면_남은_쪽은_뽑지_않는다(monkeypatch)
 
 def test_글자_수_상한은_모든_형식에_걸린다(tmp_path):
     (tmp_path / "a.md").write_text("가나다라마", encoding="utf-8")
-    with pytest.raises(Unreadable, match="5자, 상한 4자"):
+    with pytest.raises(Unreadable, match="상한 4자"):
         read(tmp_path / "a.md", Limits(max_chars=4))
+
+
+def test_텍스트는_글자_수_상한까지만_읽는다(tmp_path):
+    (tmp_path / "big.txt").write_text("가" * 3_000_000, encoding="utf-8")  # 9MB, 300만 자
+    tracemalloc.start()
+    try:
+        with pytest.raises(Unreadable, match="상한 1,000자"):
+            read(tmp_path / "big.txt", Limits(max_chars=1_000))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < MB  # 다 읽었다면 문자열만 수 MB
+
+
+def test_DOCX는_문단을_모으다가_글자_수_상한을_넘으면_멈춘다(tmp_path, monkeypatch):
+    doc = Document()
+    for i in range(100):
+        doc.add_paragraph(f"문단 {i:02d}")  # 5자
+    doc.save(tmp_path / "a.docx")
+    seen = []
+    monkeypatch.setattr(readers, "_heading_mark", lambda style: seen.append(style) or "")
+    with pytest.raises(Unreadable, match="상한 20자"):
+        read(tmp_path / "a.docx", Limits(max_chars=20))
+    assert len(seen) == 4  # 5 + 2 + 5 + 2 + 5 + 2 + 5 = 26자에서 멈춘다
+    assert read(tmp_path / "a.docx", Limits(max_chars=5 * 100 + 2 * 99))  # 딱 맞으면 읽는다
 
 
 def test_풀면_너무_커지는_DOCX는_열지_않는다(tmp_path):
