@@ -41,7 +41,7 @@ Kind = Literal["upsert", "delete", "sync"]
 KINDS: tuple[Kind, ...] = ("upsert", "delete", "sync")
 # indexed: 새로 임베딩함, unchanged: 내용이 같아 건너뜀, deleted: 색인에서 뺌,
 # stale: 이미 같거나 새 version을 반영함, ignored: 색인하지 않는 파일 종류,
-# unreadable: 깨지거나 암호가 걸려 읽지 못함 (옛 내용으로 답하지 않게 색인에서 뺀다)
+# unreadable: 깨짐·암호·상한 초과·폴더 밖 링크로 읽지 못함 (옛 내용으로 답하지 않게 색인에서 뺀다)
 Outcome = Literal["indexed", "unchanged", "deleted", "stale", "ignored", "unreadable"]
 
 SCHEMA = """
@@ -134,11 +134,11 @@ def apply(
 
 
 def _read(root: Path, source: str) -> list[Page] | None:
-    """폴더 안의 파일 내용. 없으면 None. 링크로 폴더 밖을 가리키면 ValueError,
-    읽을 수 없는 파일이면 Unreadable"""
+    """폴더 안의 파일 내용. 없으면 None. 읽을 수 없거나 링크로 폴더 밖을 가리키면 Unreadable.
+    폴더 밖 링크도 깨진 파일처럼 다뤄야 그 경로의 옛 청크가 빠진다(밖의 파일은 읽지 않는다)"""
     path = (root / source).resolve()
     if not path.is_relative_to(root):
-        raise ValueError(f"폴더 밖을 가리키는 파일입니다: {source}")
+        raise Unreadable("폴더 밖을 가리키는 링크입니다")
     try:
         return read(root / source)  # 형식은 링크가 가리킨 이름이 아니라 이벤트의 이름으로 정한다
     except (FileNotFoundError, IsADirectoryError):
@@ -198,15 +198,14 @@ def drift(folder: Path, size: int = 400, overlap: int = 80) -> list[Drift]:
         p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and supported(p)
     }
     found: list[Drift] = []
+    # 색인한 경로는 순회에 없어도 직접 읽어 본다 (rglob은 디렉터리 링크 아래로 내려가지 않는다)
     for source in sorted(files | indexed.keys()):
         try:
-            pages = _read(root, source) if source in files else None
-        except Unreadable:
+            pages = _read(root, source)
+        except Unreadable:  # 깨짐·암호·상한 초과·폴더 밖 링크. 색인에 없으면 그대로가 맞다
             if source in indexed:
                 found.append(Drift(source, "unreadable"))
             continue
-        except ValueError:
-            continue  # 폴더 밖을 가리키는 링크. 작업자도 색인하지 않는다
         if pages is None or not any(p.text.strip() for p in pages):
             # 없거나 빈 파일은 청크가 없는 것이 맞다
             if source in indexed:

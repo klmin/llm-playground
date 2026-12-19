@@ -227,9 +227,18 @@ def test_상한을_넘게_커진_파일은_옛_내용도_뺀다(docs, run, monke
 def test_폴더_밖을_가리키는_링크는_색인하지_않는다(docs, run, tmp_path):
     (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
     (docs / "link.md").symlink_to(tmp_path / "secret.md")
-    with pytest.raises(ValueError, match="폴더 밖"):
-        run(("upsert", "link.md", 1))
+    assert run(("upsert", "link.md", 1)) == ["unreadable"]
     assert texts("link.md") == []
+
+
+def test_폴더_밖을_가리키게_바뀐_파일은_옛_내용을_뺀다(docs, run, tmp_path):
+    (docs / "a.md").write_text("예전 내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
+    (docs / "a.md").unlink()
+    (docs / "a.md").symlink_to(tmp_path / "secret.md")
+    assert run(("upsert", "a.md", 2)) == ["unreadable"]
+    assert texts("a.md") == []
 
 
 @pytest.mark.parametrize(
@@ -366,3 +375,23 @@ def test_맞춰_보기_명령은_보내지_않으면_1로_끝나고_보내면_sy
     assert sent == []
     assert index_worker.reconcile([str(docs), "--send"]) == 0
     assert sent == [FileEvent("sync", "a.md", 0)]
+
+
+def test_폴더_밖을_가리키게_바뀐_색인_파일은_어긋났다고_하고_sync로_뺀다(docs, run, tmp_path):
+    (docs / "a.md").write_text("예전 내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
+    (docs / "outside.md").symlink_to(tmp_path / "secret.md")  # 색인한 적 없는 링크는 조용히 넘긴다
+    (docs / "a.md").unlink()
+    (docs / "a.md").symlink_to(tmp_path / "secret.md")
+    assert drift(docs) == [("a.md", "unreadable")]
+    assert run(("sync", "a.md", 0)) == ["unreadable"]
+    assert texts("a.md") == [] and drift(docs) == []
+
+
+def test_폴더_안_디렉터리_링크_아래로_색인한_파일은_있는_것으로_본다(docs, run):
+    (docs / "real").mkdir()
+    (docs / "real" / "a.md").write_text("링크 아래 문서", encoding="utf-8")
+    (docs / "alias").symlink_to(docs / "real", target_is_directory=True)
+    run(("upsert", "alias/a.md", 1))
+    assert ("alias/a.md", "gone") not in drift(docs)
