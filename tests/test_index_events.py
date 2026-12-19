@@ -227,9 +227,18 @@ def test_상한을_넘게_커진_파일은_옛_내용도_뺀다(docs, run, monke
 def test_폴더_밖을_가리키는_링크는_색인하지_않는다(docs, run, tmp_path):
     (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
     (docs / "link.md").symlink_to(tmp_path / "secret.md")
-    with pytest.raises(ValueError, match="폴더 밖"):
-        run(("upsert", "link.md", 1))
+    assert run(("upsert", "link.md", 1)) == ["unreadable"]
     assert texts("link.md") == []
+
+
+def test_폴더_밖을_가리키게_바뀐_파일은_옛_내용을_뺀다(docs, run, tmp_path):
+    (docs / "a.md").write_text("예전 내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
+    (docs / "a.md").unlink()
+    (docs / "a.md").symlink_to(tmp_path / "secret.md")
+    assert run(("upsert", "a.md", 2)) == ["unreadable"]
+    assert texts("a.md") == []
 
 
 @pytest.mark.parametrize(
@@ -252,8 +261,9 @@ def test_잘못된_이벤트는_ValueError(message):
         FileEvent.parse(message)
 
 
-def test_이벤트를_JSON으로_주고받아도_같다():
-    event = FileEvent("upsert", "policies/leave.md", 7)
+@pytest.mark.parametrize("kind", index_events.KINDS)
+def test_이벤트를_JSON으로_주고받아도_같다(kind):
+    event = FileEvent(kind, "policies/leave.md", 7)
     assert FileEvent.parse(json.loads(json.dumps(event.to_message()))) == event
 
 
@@ -279,3 +289,109 @@ def test_작업자는_Kafka_메시지를_순서대로_반영한다(docs, tmp_pat
     asyncio.run(index_worker.amain(docs, 400, 80))
     assert seen == {"name": "file-events", "group": "rag-indexers"}
     assert texts("a.md") == []
+
+
+# 맞춰 보기: 잃은 이벤트로 어긋난 폴더와 색인을 찾아 sync 이벤트로 고친다
+
+
+def ledger_version(tmp_path, source: str) -> int | None:
+    with closing(index_events.connect(str(tmp_path / "index.db"))) as conn:
+        row = conn.execute("SELECT version FROM indexed WHERE source = ?", (source,)).fetchone()
+    return row["version"] if row else None
+
+
+def drift(docs, **settings) -> list[tuple[str, str]]:
+    return [(d.source, d.reason) for d in index_events.drift(docs, **settings)]
+
+
+def test_잃은_이벤트로_어긋난_파일을_찾고_sync로_고친다(docs, run):
+    for name in ("same", "edited", "deleted", "broken"):
+        (docs / f"{name}.md").write_text(f"{name} 내용", encoding="utf-8")
+    run(*((("upsert", f"{n}.md", 1)) for n in ("same", "edited", "deleted", "broken")))
+    # 아래 변경은 이벤트 없이 일어났다 (파일 서비스가 못 보냈거나 DLQ로 갔다)
+    (docs / "new.md").write_text("새 문서", encoding="utf-8")
+    (docs / "edited.md").write_text("고친 내용", encoding="utf-8")
+    (docs / "deleted.md").unlink()
+    (docs / "broken.md").write_bytes(b"\xff\xfe")
+    (docs / "empty.md").write_text("  \n", encoding="utf-8")  # 빈 파일은 청크가 없는 것이 맞다
+
+    found = drift(docs)
+    assert found == [
+        ("broken.md", "unreadable"),
+        ("deleted.md", "gone"),
+        ("edited.md", "changed"),
+        ("new.md", "missing"),
+    ]
+    assert texts("edited.md") == ["edited 내용"]  # 맞춰 보기는 색인을 바꾸지 않는다
+
+    outcomes = run(*(("sync", source, 0) for source, _ in found))
+    assert outcomes == ["unreadable", "deleted", "indexed", "indexed"]
+    assert drift(docs) == []
+    assert texts("edited.md") == ["고친 내용"]
+
+
+def test_sync는_version을_보지_않고_장부의_version도_바꾸지_않는다(docs, run, tmp_path):
+    (docs / "a.md").write_text("처음", encoding="utf-8")
+    run(("upsert", "a.md", 5))
+    (docs / "a.md").write_text("이벤트 없이 고침", encoding="utf-8")
+    assert run(("sync", "a.md", 0)) == ["indexed"]  # 0 < 5지만 반영한다
+    assert ledger_version(tmp_path, "a.md") == 5
+    # 파일 서비스의 다음 이벤트는 그대로 받고, 옛 이벤트는 그대로 거른다
+    assert run(("upsert", "a.md", 5), ("upsert", "a.md", 6)) == ["stale", "unchanged"]
+
+
+def test_sync로_처음_색인한_파일은_어떤_이벤트보다_옛것으로_남긴다(docs, run, tmp_path):
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    assert run(("sync", "a.md", 0)) == ["indexed"]
+    assert ledger_version(tmp_path, "a.md") == -1
+    assert run(("delete", "a.md", 0)) == ["deleted"]  # version 0인 첫 이벤트도 받는다
+
+
+def test_rag_ingest로_넣은_색인도_내용이_같으면_어긋나지_않는다(docs):
+    from playground.rag.ingest import ingest
+
+    (docs / "a.md").write_text("연차 규정", encoding="utf-8")
+    ingest(docs)
+    assert drift(docs) == []
+    # 작업자와 청크 설정이 다르면 모두 어긋나 보인다
+    assert drift(docs, size=200, overlap=40) == [("a.md", "changed")]
+
+
+def test_맞춰_보기_명령은_보내지_않으면_1로_끝나고_보내면_sync_이벤트를_넣는다(
+    docs, run, monkeypatch, capsys
+):
+    sent = []
+
+    async def publish(items):
+        sent.extend(items)
+
+    monkeypatch.setattr(index_worker, "publish", publish)
+    assert index_worker.reconcile([str(docs)]) == 0
+    assert "어긋난 파일 없음" in capsys.readouterr().out
+
+    (docs / "a.md").write_text("내용", encoding="utf-8")
+    assert index_worker.reconcile([str(docs)]) == 1
+    assert "a.md: 폴더에 있는데 색인에 없음" in capsys.readouterr().out
+    assert sent == []
+    assert index_worker.reconcile([str(docs), "--send"]) == 0
+    assert sent == [FileEvent("sync", "a.md", 0)]
+
+
+def test_폴더_밖을_가리키게_바뀐_색인_파일은_어긋났다고_하고_sync로_뺀다(docs, run, tmp_path):
+    (docs / "a.md").write_text("예전 내용", encoding="utf-8")
+    run(("upsert", "a.md", 1))
+    (tmp_path / "secret.md").write_text("비밀", encoding="utf-8")
+    (docs / "outside.md").symlink_to(tmp_path / "secret.md")  # 색인한 적 없는 링크는 조용히 넘긴다
+    (docs / "a.md").unlink()
+    (docs / "a.md").symlink_to(tmp_path / "secret.md")
+    assert drift(docs) == [("a.md", "unreadable")]
+    assert run(("sync", "a.md", 0)) == ["unreadable"]
+    assert texts("a.md") == [] and drift(docs) == []
+
+
+def test_폴더_안_디렉터리_링크_아래로_색인한_파일은_있는_것으로_본다(docs, run):
+    (docs / "real").mkdir()
+    (docs / "real" / "a.md").write_text("링크 아래 문서", encoding="utf-8")
+    (docs / "alias").symlink_to(docs / "real", target_is_directory=True)
+    run(("upsert", "alias/a.md", 1))
+    assert ("alias/a.md", "gone") not in drift(docs)

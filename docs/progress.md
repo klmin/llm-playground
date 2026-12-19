@@ -335,7 +335,8 @@ hit / MRR (괄호는 paraphrase 10문항 hit), 청크 400/80, hybrid, 근거 있
      uv run rag-index-worker                    # 터미널 1
      uv run rag-index-event upsert leave.md     # 터미널 2. 파일을 고친 뒤 다시 보내 본다
      ```
-   - 남은 것: DLQ 다시 넣기(`jobs-dlq`를 토픽별로), 장부와 폴더를 맞춰 보는 주기적 점검(이벤트를 잃었을 때)
+   - 맞춰 보기(완료, README 「증분 색인」): `rag-index-reconcile`이 폴더와 색인을 비교해 missing·changed·gone·unreadable을 찾고, `--send`면 `sync` 이벤트로 작업자가 고치게 한다. `sync`는 version을 보지 않고 장부의 version도 바꾸지 않는다. DLQ로 간 색인 이벤트도 원인을 고친 뒤 맞춰 보기로 메운다(`jobs-dlq`를 토픽별로 만들 필요가 없어졌다). `rag-ingest`도 fingerprint를 남겨 맞춰 보기와 다음 이벤트가 건너뛴다
+   - 잴 것: 로컬 Kafka로 작업자를 끈 채 파일을 고치고 지운 뒤 `rag-index-reconcile`이 찾는지, `--send` 뒤 작업자를 켜면 어긋남이 0이 되는지
 14. **API 인증과 사용자 전파:** 12번의 권한이 API에서도 지켜지게 요청 → Kafka → 작업자 → 문서 검색까지 사용자를 잇는다
    - 준비(완료, README 「인증」): `AUTH_SECRET`이 있으면 `agent-api`·`jobs-api`가 JWT(HS256, `sub`·`exp` 필수)를 검사한다. 실행·작업은 주인만 보고 승인·이어 묻기를 할 수 있고(남의 것은 404), 작업자는 메시지가 아니라 작업 DB의 `owner`로 찾는다. 도구 노드가 그래프 설정의 `configurable.user`로 `acl.acting_as`를 감싼다
    - 잴 것: 로컬 모델로 `jobs-api`에 kim·lee 토큰으로 같은 질문("승진 심사는 언제 해?")을 넣어 답이 갈리는지, lee의 토큰으로 kim의 작업을 열면 404인지

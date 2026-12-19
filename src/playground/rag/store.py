@@ -139,7 +139,20 @@ def source_fingerprint(source: str, folder: str = "") -> str | None:
     그때 같다고 보면 예전 청크가 계속 검색된다
     """
     got = collection().get(where=_in_folder(folder, source), include=["metadatas"])
-    values = {m.get("fingerprint") for m in got["metadatas"] or []}
+    return _common_fingerprint(got["metadatas"] or [])
+
+
+def fingerprints(folder: str) -> dict[str, str | None]:
+    """folder에서 색인한 문서마다 source_fingerprint. 폴더 전체를 한 번에 읽는다 (맞춰 보기)"""
+    metadatas = collection().get(where={"folder": folder}, include=["metadatas"])["metadatas"]
+    by_source: dict[str, list] = defaultdict(list)
+    for m in metadatas or []:
+        by_source[str(m["source"])].append(m)
+    return {source: _common_fingerprint(ms) for source, ms in by_source.items()}
+
+
+def _common_fingerprint(metadatas: list) -> str | None:
+    values = {m.get("fingerprint") for m in metadatas}
     value = values.pop() if len(values) == 1 else None
     return str(value) if value is not None else None
 
