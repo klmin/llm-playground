@@ -28,6 +28,49 @@ def test_PDF_글자의_겹친_공백과_줄_끝_공백을_정리한다():
     assert readers._tidy(raw) == "1 박에 10 만 원\n\n다음 줄"
 
 
+HANDBOOK_PDF = Path(__file__).parent / "fixtures" / "handbook.pdf"
+
+
+def test_PDF_쪽마다_되풀이되는_머리글_바닥글은_처음_한_번만_남긴다():
+    pages = read(HANDBOOK_PDF)
+    assert [p.number for p in pages] == [1, 2, 3]
+    joined = "".join("".join(p.text.split()) for p in pages)
+    assert joined.count("사내규정집·인사총무팀") == 1 and joined.count("대외비-") == 1
+    assert pages[0].text.startswith("사내규정집") and pages[0].text.endswith("대외비- 1 -")
+    assert pages[1].text.startswith("장비") and pages[2].text.startswith("수습")
+
+
+def running(*texts: str) -> list[str]:
+    return [p.text for p in readers._strip_running([Page(t, n) for n, t in enumerate(texts, 1)])]
+
+
+def test_머리글은_쪽_번호만_달라도_같은_줄로_보고_가장자리에서만_뺀다():
+    pages = running(
+        "보고서 3쪽 중 1\n서론\n본문 가\n- 1 -",
+        "보고서 3쪽 중 2\n본문 나\n보고서 3쪽 중 2\n가운데\n끝\n- 2 -",
+        "보고서 3쪽 중 3\n본문 다\n- 3 -",
+    )
+    # 둘째 쪽 셋째 줄은 위·아래 두 줄 밖(가운데)이라 남는다
+    assert pages == [
+        "보고서 3쪽 중 1\n서론\n본문 가\n- 1 -",
+        "본문 나\n보고서 3쪽 중 2\n가운데\n끝",
+        "본문 다",
+    ]
+
+
+def test_되풀이가_적거나_쪽이_하나면_그대로_둔다():
+    texts = ("머리\n가", "머리\n나", "다른 머리\n다", "또 다른\n라")  # 4쪽 중 2쪽 = 50%
+    assert running(*texts) == list(texts)
+    # 쪽이 하나거나, 한 쪽의 위·아래에만 같은 줄이 있으면 되풀이가 아니다
+    assert running("같은 줄\n본문\n같은 줄") == ["같은 줄\n본문\n같은 줄"]
+    assert running("같은 줄\n가\n같은 줄", "나", "다") == ["같은 줄\n가\n같은 줄", "나", "다"]
+
+
+def test_머리글만_남은_쪽은_빼고_빈_줄은_그대로_둔다():
+    assert running("머리\n\n가\n\n나", "머리", "머리\n다") == ["머리\n\n가\n\n나", "다"]
+    assert running("머리\n가", "머리\n나") == ["머리\n가", "나"]  # 짧은 쪽도 처음 것은 남긴다
+
+
 def test_청크는_쪽을_넘지_않고_번호는_문서_전체에서_이어_센다():
     pages = [Page("가" * 30, 1), Page("나" * 30, 2)]
     chunks = chunk_pages(pages, "a.pdf", size=20, overlap=0)
