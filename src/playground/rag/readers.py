@@ -152,8 +152,12 @@ class Blocks:
 
     def add(self, text: str) -> None:
         self._total += len(text) + 2  # 블록 사이의 빈 줄까지
-        _check_chars(self._total, self._limits)
+        self.check()
         self._blocks.append(text)
+
+    def check(self, pending: int = 0) -> None:
+        """아직 더하지 않고 모으는 중인 글(표 칸 등) pending자까지 합쳐 상한을 본다"""
+        _check_chars(self._total + pending, self._limits)
 
     def page(self) -> Page:
         return Page("\n\n".join(self._blocks))

@@ -11,7 +11,9 @@ HWPX (KS X 6101, OWPML)
 
 - 머리말·꼬리말은 쪽마다 반복되는 글이라 뺀다
 - 문단 모양(개요 수준)은 읽지 않는다. 제목을 "# "로 바꾸는 것은 DOCX만 한다
-- 배포용 문서(본문을 암호화해 ViewText에 둔 것)와 암호 문서는 Unreadable
+- 배포용 문서(본문을 암호화해 ViewText에 둔 것), 암호 문서, 압축이 중간에 끊긴 본문은 Unreadable
+- 레코드를 트리로 모으지 않고 순서대로 한 번 지나며 글을 낸다(_Walker). 빈 레코드 수십만 개짜리
+  본문도 메모리에 쌓이지 않는다
 - 풀었을 때 크기 상한(max_unzipped)은 HWP는 압축을 풀면서, HWPX는 zip 목록으로 본다
 """
 
@@ -37,6 +39,7 @@ COMPRESSED, PASSWORD, DISTRIBUTION = 1, 2, 4
 # PARA_TEXT의 제어 문자. 글자 하나 크기(char)가 아니면 제어 코드 + 매개변수로 8칸(16바이트)을 쓴다
 _CHAR_CONTROLS = {0, 10, 13, *range(24, 32)}
 _SKIPPED_CONTROLS = {b"head", b"foot"}  # 머리말·꼬리말
+_BREAKS = {"lineBreak": "\n", "tab": " "}  # HWPX 글 속의 빈 요소
 
 Out = Callable[[str], None]
 
@@ -65,7 +68,10 @@ def read_hwp(path: Path, limits: Limits) -> list[Page]:
             if flags & COMPRESSED:
                 data = _inflate(data, limits.max_unzipped - unzipped)
             unzipped += len(data)
-            _hwp_blocks(_tree(_records(data)), blocks.add)
+            walker = _Walker(blocks)
+            for record in _records(data):
+                walker.feed(*record)
+            walker.finish()
     return [blocks.page()]
 
 
@@ -79,22 +85,19 @@ def _sections(streams: list[list[str]]) -> list[str]:
 
 
 def _inflate(data: bytes, budget: int) -> bytes:
-    """raw deflate를 풀되 budget을 넘으면 거기서 멈춘다 (압축 폭탄)"""
-    out = zlib.decompressobj(-15).decompress(data, max(budget, 0) + 1)
+    """raw deflate를 풀되 budget을 넘으면 거기서 멈춘다 (압축 폭탄). 끝 표시 없이 끊긴
+    스트림은 앞부분만으로 색인하지 않게(옛 청크를 일부 내용으로 바꾸지 않게) 읽지 못함으로"""
+    inflater = zlib.decompressobj(-15)
+    out = inflater.decompress(data, max(budget, 0) + 1)
     if len(out) > budget:
         raise Unreadable("풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)")
+    if not inflater.eof:
+        raise Unreadable("본문 압축이 중간에 끊겼습니다")
     return out
 
 
-@dataclass
-class _Record:
-    tag: int
-    level: int
-    data: bytes
-    children: list[_Record] = field(default_factory=list)
-
-
-def _records(data: bytes) -> Iterator[_Record]:
+def _records(data: bytes) -> Iterator[tuple[int, int, bytes]]:
+    """(태그, 깊이, 데이터)를 하나씩 낸다. 레코드를 모아 두지 않는다"""
     pos = 0
     while pos + 4 <= len(data):
         (head,) = struct.unpack_from("<I", data, pos)
@@ -105,57 +108,74 @@ def _records(data: bytes) -> Iterator[_Record]:
             pos += 4
         if pos + size > len(data):
             raise ValueError("레코드가 잘렸습니다")
-        yield _Record(tag, level, data[pos : pos + size])
+        yield tag, level, data[pos : pos + size]
         pos += size
 
 
-def _tree(records: Iterator[_Record]) -> list[_Record]:
-    """깊이(level)로 부모·자식을 잇는다. 레코드는 부모 바로 뒤에 깊이 + 1로 온다"""
-    roots: list[_Record] = []
-    stack: list[_Record] = []
-    for record in records:
-        while stack and stack[-1].level >= record.level:
-            stack.pop()
-        (stack[-1].children if stack else roots).append(record)
-        stack.append(record)
-    return roots
+@dataclass
+class _Control:
+    """지금 안에 있는 개체. 깊이가 이 개체 이하인 레코드가 오면 끝난다"""
 
-
-def _hwp_blocks(records: list[_Record], out: Out) -> None:
-    for record in records:
-        if record.tag == PARA_HEADER:
-            texts = (_para_text(c.data) for c in record.children if c.tag == PARA_TEXT)
-            if text := _clean("".join(texts)):
-                out(text)
-            _hwp_blocks([c for c in record.children if c.tag != PARA_TEXT], out)
-        elif record.tag == CTRL_HEADER:
-            control = record.data[:4][::-1]  # 개체 이름은 거꾸로 저장된다 (b" lbt" → b"tbl ")
-            if control == b"tbl ":
-                _hwp_table(record, out)
-            elif control not in _SKIPPED_CONTROLS:
-                _hwp_blocks(record.children, out)
-        else:  # 글상자처럼 개체 안에 다시 문단 목록이 있는 것
-            _hwp_blocks(record.children, out)
-
-
-def _hwp_table(table: _Record, out: Out) -> None:
-    """TABLE 레코드 앞은 캡션, 뒤는 칸이다. 칸(LIST_HEADER)과 그 칸의 문단은 같은 깊이로
-    이어지고, 칸 머리에 행 번호가 있다"""
-    at = next((i for i, r in enumerate(table.children) if r.tag == TABLE), len(table.children))
-    _hwp_blocks(table.children[:at], out)
-    rows: dict[int, list[list[str]]] = {}
+    level: int
+    skip: bool = False  # 머리말·꼬리말: 안의 글을 버린다
+    table: bool = False
+    cells: bool = False  # 표: TABLE 레코드 앞은 캡션, 뒤는 칸
+    rows: dict[int, list[list[str]]] = field(default_factory=dict)
     cell: list[str] | None = None
-    for record in table.children[at + 1 :]:
-        if record.tag == LIST_HEADER:
-            # 문단 수(2) + 예약(2) + 속성(4) 뒤에 열 주소(2), 행 주소(2)
-            (row,) = struct.unpack_from("<H", record.data, 10)
-            cell = []
-            rows.setdefault(row, []).append(cell)
-            _hwp_blocks(record.children, cell.append)
-        elif cell is not None:
-            _hwp_blocks([record], cell.append)
-    for row in sorted(rows):
-        _row([" ".join(c) for c in rows[row]], out)
+    chars: int = 0  # 아직 내보내지 않은 칸 글자 수
+
+
+class _Walker:
+    """레코드를 순서대로 한 번 지나며 글을 낸다. 트리를 만들지 않아 메모리는 개체 깊이와
+    표 하나의 칸 글만큼만 쓴다 (빈 레코드 수십만 개짜리 본문도 쌓이지 않는다).
+
+    레코드는 부모 바로 뒤에 깊이 + 1로 온다. 표의 칸(LIST_HEADER)과 그 칸의 문단은 표 개체보다
+    한 단계 깊은 같은 깊이로 이어지고, 칸 머리에 행 번호가 있다"""
+
+    def __init__(self, blocks: Blocks) -> None:
+        self.blocks = blocks
+        self.stack: list[_Control] = []
+
+    def feed(self, tag: int, level: int, data: bytes) -> None:
+        while self.stack and self.stack[-1].level >= level:
+            self._close(self.stack.pop())
+        if any(c.skip for c in self.stack):
+            return
+        inner = self.stack[-1] if self.stack else None
+        if tag == PARA_TEXT:
+            if text := _clean(_para_text(data)):
+                self._emit(text)
+        elif tag == CTRL_HEADER:
+            name = data[:4][::-1]  # 개체 이름은 거꾸로 저장된다 (b" lbt" → b"tbl ")
+            if name in _SKIPPED_CONTROLS or name == b"tbl ":
+                self.stack.append(_Control(level, skip=name != b"tbl ", table=name == b"tbl "))
+        elif inner and inner.table and level == inner.level + 1:
+            if tag == TABLE:
+                inner.cells = True
+            elif tag == LIST_HEADER and inner.cells:
+                # 문단 수(2) + 예약(2) + 속성(4) 뒤에 열 주소(2), 행 주소(2)
+                (row,) = struct.unpack_from("<H", data, 10)
+                inner.cell = []
+                inner.rows.setdefault(row, []).append(inner.cell)
+
+    def finish(self) -> None:
+        while self.stack:
+            self._close(self.stack.pop())
+
+    def _emit(self, text: str) -> None:
+        """가장 안쪽 표의 칸에 넣는다. 표 밖이거나 캡션이면 바깥으로 (캡션은 표 앞의 글)"""
+        for control in reversed(self.stack):
+            if control.table and control.cell is not None:
+                control.cell.append(text)
+                control.chars += len(text) + 1
+                self.blocks.check(sum(c.chars for c in self.stack))  # 칸 글도 상한 안에서
+                return
+        self.blocks.add(text)
+
+    def _close(self, control: _Control) -> None:
+        if control.table:
+            for row in sorted(control.rows):
+                _row([" ".join(c) for c in control.rows[row]], self._emit)
 
 
 def _para_text(data: bytes) -> str:
@@ -212,7 +232,7 @@ def _hwpx_blocks(parent, out: Out) -> None:
                 continue
             for item in run:
                 if _local(item) == "t":
-                    text.append("".join(item.itertext()))
+                    text.append(_hwpx_text(item))
                 else:  # 표·글상자·각주·머리말 등. 글이 없는 설정(secPr 등)은 그냥 지나간다
                     objects.append(item)
         if joined := _clean("".join(text)):
@@ -226,6 +246,10 @@ def _hwpx_object(element, out: Out) -> None:
     if name in ("header", "footer"):
         return
     if name == "tbl":
+        # 캡션(caption/subList)을 표 앞에 따로 내고 행을 낸다
+        for child in element:
+            if _local(child) != "tr":
+                _hwpx_object(child, out)
         for tr in element:
             if _local(tr) == "tr":
                 _row([_hwpx_cell(tc) for tc in tr if _local(tc) == "tc"], out)
@@ -234,6 +258,16 @@ def _hwpx_object(element, out: Out) -> None:
     else:  # 글상자(drawText)·각주(footNote)처럼 안쪽에 subList가 있는 개체
         for child in element:
             _hwpx_object(child, out)
+
+
+def _hwpx_text(t) -> str:
+    """글(t) 안의 줄 바꿈(lineBreak)·탭(tab)은 빈 요소라 itertext로는 앞뒤 낱말이 붙는다"""
+    parts = [t.text or ""]
+    for child in t:
+        name = _local(child)  # 주석이면 "" (주석의 글은 버린다)
+        parts.append(_BREAKS.get(name) or (_hwpx_text(child) if name else ""))
+        parts.append(child.tail or "")
+    return "".join(parts)
 
 
 def _hwpx_cell(tc) -> str:

@@ -3,6 +3,7 @@
 HWP 5.0은 OLE 복합 파일이다. 여기서는 섹터 512바이트, FAT 섹터 하나(최대 64KB)로 된 작은 파일만
 쓴다. 4096바이트보다 작은 스트림은 mini stream에 넣어야 하므로 스트림을 4096바이트까지 0으로
 채운다(본문은 레코드 크기로, FileHeader는 앞 256바이트만 읽으므로 뒤의 0은 읽지 않는다).
+4096바이트 이상인 스트림은 실제 크기 그대로 둔다.
 """
 
 from __future__ import annotations
@@ -57,14 +58,20 @@ def table(level: int, rows: list[list[str]], caption: str | None = None) -> byte
 
 
 def write_hwp(
-    path: Path, sections: list[bytes], *, compressed: bool = True, flags: int = 0
+    path: Path,
+    sections: list[bytes],
+    *,
+    compressed: bool = True,
+    flags: int = 0,
+    finish: int = zlib.Z_FINISH,
 ) -> Path:
+    """finish=zlib.Z_SYNC_FLUSH면 끝 표시 없이 끊긴 압축 스트림을 만든다"""
     header = b"HWP Document File".ljust(32, b"\x00")
     header += struct.pack("<II", 0x05000300, flags | (1 if compressed else 0))
 
     def deflate(data: bytes) -> bytes:
         packer = zlib.compressobj(wbits=-15)
-        return packer.compress(data) + packer.flush()
+        return packer.compress(data) + packer.flush(finish)
 
     bodies = [deflate(s) if compressed else s for s in sections]
     streams = [("FileHeader", header)] + [(f"Section{i}", b) for i, b in enumerate(bodies)]
@@ -82,10 +89,10 @@ def _compound_file(streams: list[tuple[str, bytes]]) -> bytes:
     data = b""
     starts: list[tuple[int, int]] = []
     for _, body in streams:
-        body = body.ljust(4096, b"\x00")
-        body = body.ljust(-(-len(body) // SECTOR) * SECTOR, b"\x00")
+        size = max(len(body), 4096)  # 4096바이트 이상이면 실제 크기 그대로 (뒤에 0이 없다)
+        body = body.ljust(-(-size // SECTOR) * SECTOR, b"\x00")
         n = len(body) // SECTOR
-        starts.append((next_sector, len(body)))
+        starts.append((next_sector, size))
         fat += [next_sector + i + 1 for i in range(n - 1)] + [END]
         next_sector += n
         data += body
@@ -135,8 +142,10 @@ def sub_list(*paragraphs: str) -> str:
     return f"<hp:subList>{''.join(paragraphs)}</hp:subList>"
 
 
-def hp_table(rows: list[list[str]]) -> str:
-    trs = "".join(
+def hp_table(rows: list[list[str]], caption: str | None = None) -> str:
+    """캡션은 한컴이 쓰는 것처럼 행보다 앞에 둔다"""
+    head = f"<hp:sz/><hp:caption>{sub_list(hp(caption))}</hp:caption>" if caption else ""
+    trs = head + "".join(
         "<hp:tr>"
         + "".join(f"<hp:tc><hp:cellAddr/>{sub_list(hp(c))}</hp:tc>" for c in row)
         + "</hp:tr>"
