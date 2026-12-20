@@ -44,6 +44,7 @@ _SKIPPED_CONTROLS = {b"head", b"foot"}  # 머리말·꼬리말
 _BREAKS = {"lineBreak": "\n", "tab": " "}  # HWPX 글 속의 빈 요소
 
 Out = Callable[[str], None]
+_TOO_BIG = "풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)"
 
 
 def read_hwp(path: Path, limits: Limits) -> list[Page]:
@@ -66,9 +67,13 @@ def read_hwp(path: Path, limits: Limits) -> list[Page]:
             raise Unreadable("본문(BodyText)이 없습니다")
         unzipped = 0
         for name in sections:
-            data = ole.openstream(name).read()
+            budget = limits.max_unzipped - unzipped
             if flags & COMPRESSED:
-                data = _inflate(data, limits.max_unzipped - unzipped)
+                data = _inflate(ole.openstream(name).read(), budget)
+            else:  # 압축하지 않은 본문은 읽기 전에 스트림 크기로 본다
+                if ole.get_size(name) > budget:
+                    raise Unreadable(_TOO_BIG)
+                data = ole.openstream(name).read()
             unzipped += len(data)
             walker = _Walker(blocks)
             for record in _records(data):
@@ -92,7 +97,7 @@ def _inflate(data: bytes, budget: int) -> bytes:
     inflater = zlib.decompressobj(-15)
     out = inflater.decompress(data, max(budget, 0) + 1)
     if len(out) > budget:
-        raise Unreadable("풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)")
+        raise Unreadable(_TOO_BIG)
     if not inflater.eof:
         raise Unreadable("본문 압축이 중간에 끊겼습니다")
     return out

@@ -110,6 +110,13 @@ def test_HWP_구역을_여러_개_풀어도_합으로_상한을_본다(tmp_path)
         read(path, Limits(max_unzipped=MB))
 
 
+def test_HWP_압축하지_않은_본문도_읽기_전에_구역들의_합으로_상한을_본다(tmp_path):
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "가" * 3000)] * 2, compressed=False)
+    read(path, Limits(max_unzipped=13_000))  # 구역 하나 6KB 남짓, 둘이면 12KB 남짓
+    with pytest.raises(Unreadable, match="풀었을 때 너무 큽니다"):
+        read(path, Limits(max_unzipped=10_000))
+
+
 def test_HWP는_문단을_모으다가_글자_수_상한을_넘으면_멈춘다(tmp_path):
     path = write_hwp(tmp_path / "a.hwp", [para(0, "가" * 40) * 10])
     with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
