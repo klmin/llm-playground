@@ -157,7 +157,11 @@ class Blocks:
 
     def check(self, pending: int = 0) -> None:
         """아직 더하지 않고 모으는 중인 글(표 칸 등) pending자까지 합쳐 상한을 본다"""
-        _check_chars(self._total + pending, self._limits)
+        _check_chars(max(self._total, 0) + pending, self._limits)
+
+    def room(self, pending: int = 0) -> int:
+        """상한까지 남은 글자 수. 블록 하나를 만들면서 이보다 길어지면 더 볼 필요가 없다"""
+        return self._limits.max_chars - max(self._total, 0) - pending
 
     def page(self) -> Page:
         return Page("\n\n".join(self._blocks))

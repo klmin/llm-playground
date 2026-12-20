@@ -144,7 +144,7 @@ def test_HWP_표_칸의_글도_모으면서_글자_수_상한을_본다(tmp_path
     path = write_hwp(tmp_path / "a.hwp", [para(0, control_char(11), table(1, rows))])
     read_cells = []
     original = hwp._para_text
-    monkeypatch.setattr(hwp, "_para_text", lambda data: read_cells.append(1) or original(data))
+    monkeypatch.setattr(hwp, "_para_text", lambda *a: read_cells.append(1) or original(*a))
     with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
         read(path, Limits(max_chars=200))
     assert len(read_cells) < 10
@@ -167,6 +167,43 @@ def test_HWP_표_안의_표는_바깥_칸의_글이_된다(tmp_path):
     outer = control(1, b"tbl ", record(0x4D, 2, b"\x00" * 20), record(0x48, 2, head) + cell)
     path = write_hwp(tmp_path / "a.hwp", [para(0, "앞" + control_char(11), outer)])
     assert text_of(path) == "앞\n\n칸 안1 | 안2"
+
+
+def test_HWP_아주_긴_문단은_다_바꾸기_전에_글자_수_상한에서_멈춘다(tmp_path, monkeypatch):
+    # 한 문단 1MB는 작게 압축돼 파일 크기 상한을 지난다. 다 바꾼 뒤에 세면 메모리를 다 쓴다
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "가" * (MB // 2))])
+    kept = []
+    original = hwp._para_text
+    monkeypatch.setattr(hwp, "_para_text", lambda *a: kept.append(r := original(*a)) or r)
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+    assert [(len(text), whole) for text, whole in kept] == [(101, False)]
+
+
+def test_HWP_표_칸_안의_긴_문단은_모으는_중인_칸_글까지_빼고_멈춘다(tmp_path, monkeypatch):
+    rows = [["가" * 80, "나" * (MB // 2)]]
+    path = write_hwp(tmp_path / "a.hwp", [para(0, control_char(11), table(1, rows))])
+    kept = []
+    original = hwp._para_text
+    monkeypatch.setattr(hwp, "_para_text", lambda *a: kept.append(r := original(*a)) or r)
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+    # 첫 칸 80자 + 칸 구분 1 → 남은 19자를 넘는 20칸에서 멈춘다
+    assert [(len(t), whole) for t, whole in kept] == [(0, True), (80, True), (20, False)]
+
+
+def test_HWP_공백뿐인_긴_문단도_상한을_넘으면_거절한다(tmp_path):
+    # 멈춘 자리까지가 공백이면 정리 후 빈 글이 되어 남은 내용을 조용히 버릴 수 있다
+    path = write_hwp(tmp_path / "a.hwp", [para(0, " " * 1000 + "뒤의 내용")])
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+
+
+@pytest.mark.parametrize("tail", [b"\x43", b"\x43\x00", b"\x43\x00\x10"])
+def test_HWP_본문_끝에_잘린_레코드_머리가_남으면_읽지_못한다(tmp_path, tail):
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "앞 문단") + tail])
+    with pytest.raises(Unreadable, match="잘렸습니다"):
+        read(path)
 
 
 # HWPX

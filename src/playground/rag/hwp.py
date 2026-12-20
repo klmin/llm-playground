@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import re
 import struct
+import sys
 import zipfile
 import zlib
+from array import array
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,6 +112,8 @@ def _records(data: bytes) -> Iterator[tuple[int, int, bytes]]:
             raise ValueError("레코드가 잘렸습니다")
         yield tag, level, data[pos : pos + size]
         pos += size
+    if pos != len(data):  # 다음 레코드의 머리(4바이트)가 다 오지 않았다
+        raise ValueError("레코드가 잘렸습니다")
 
 
 @dataclass
@@ -143,7 +147,12 @@ class _Walker:
             return
         inner = self.stack[-1] if self.stack else None
         if tag == PARA_TEXT:
-            if text := _clean(_para_text(data)):
+            pending = sum(c.chars for c in self.stack)
+            room = self.blocks.room(pending)
+            text, whole = _para_text(data, room)
+            if not whole:  # 문단 하나가 남은 글자 수보다 길다 → 상한 초과로 거절
+                self.blocks.check(pending + room + 1)
+            if text := _clean(text):
                 self._emit(text)
         elif tag == CTRL_HEADER:
             name = data[:4][::-1]  # 개체 이름은 거꾸로 저장된다 (b" lbt" → b"tbl ")
@@ -178,11 +187,16 @@ class _Walker:
                 _row([" ".join(c) for c in control.rows[row]], self._emit)
 
 
-def _para_text(data: bytes) -> str:
-    units = struct.unpack(f"<{len(data) // 2}H", data[: len(data) // 2 * 2])
-    kept: list[int] = []
+def _para_text(data: bytes, limit: int) -> tuple[str, bool]:
+    """UTF-16LE 문단 글에서 제어 문자를 뺀다. 남길 글이 limit칸을 넘으면 거기서 멈추고
+    (글, False)를 돌려준다. 2바이트 배열로 다뤄 큰 문단도 크기의 몇 배만 쓴다"""
+    units = array("H")
+    units.frombytes(data[: len(data) // 2 * 2])
+    if sys.byteorder == "big":
+        units.byteswap()
+    kept = array("H")
     i = 0
-    while i < len(units):
+    while i < len(units) and len(kept) <= max(limit, 0):
         unit = units[i]
         if unit >= 32:
             kept.append(unit)
@@ -191,7 +205,10 @@ def _para_text(data: bytes) -> str:
         elif unit in (10, 30, 31):  # 줄 바꿈, 묶음 빈칸, 고정폭 빈칸
             kept.append(0x0A if unit == 10 else 0x20)
         i += 1 if unit >= 32 or unit in _CHAR_CONTROLS else 8
-    return struct.pack(f"<{len(kept)}H", *kept).decode("utf-16-le", errors="replace")
+    whole = i >= len(units)
+    if sys.byteorder == "big":
+        kept.byteswap()
+    return kept.tobytes().decode("utf-16-le", errors="replace"), whole
 
 
 def read_hwpx(path: Path, limits: Limits) -> list[Page]:

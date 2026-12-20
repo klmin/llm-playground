@@ -73,7 +73,11 @@ def write_hwp(
         packer = zlib.compressobj(wbits=-15)
         return packer.compress(data) + packer.flush(finish)
 
-    bodies = [deflate(s) if compressed else s for s in sections]
+    def pad(data: bytes) -> bytes:
+        # 압축하지 않은 본문은 4096바이트까지 빈 레코드(머리 4바이트, 크기 0)로 채운다
+        return data + b"\x00" * (-(-max(4096 - len(data), 0) // 4) * 4)
+
+    bodies = [deflate(s) if compressed else pad(s) for s in sections]
     streams = [("FileHeader", header)] + [(f"Section{i}", b) for i, b in enumerate(bodies)]
     path.write_bytes(_compound_file(streams))
     return path
