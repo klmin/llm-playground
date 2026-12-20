@@ -188,13 +188,30 @@ def test_HWP_표_칸_안의_긴_문단은_모으는_중인_칸_글까지_빼고_
     monkeypatch.setattr(hwp, "_para_text", lambda *a: kept.append(r := original(*a)) or r)
     with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
         read(path, Limits(max_chars=100))
-    # 첫 칸 80자 + 칸 구분 1 → 남은 19자를 넘는 20칸에서 멈춘다
-    assert [(len(t), whole) for t, whole in kept] == [(0, True), (80, True), (20, False)]
+    # 칸마다 구분자 3 + 첫 칸 80자·문단 구분 1 + 둘째 칸 구분자 3 = 87 → 남은 13자를 넘는 14칸에서
+    assert [(len(t), whole) for t, whole in kept] == [(0, True), (80, True), (14, False)]
 
 
 def test_HWP_공백뿐인_긴_문단도_상한을_넘으면_거절한다(tmp_path):
     # 멈춘 자리까지가 공백이면 정리 후 빈 글이 되어 남은 내용을 조용히 버릴 수 있다
     path = write_hwp(tmp_path / "a.hwp", [para(0, " " * 1000 + "뒤의 내용")])
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+
+
+def test_HWP_다_읽은_표의_칸_글은_모으던_셈에서_풀고_한_번만_센다(tmp_path):
+    rows = [["가" * 30, "나" * 30]]
+    body = para(0, control_char(11), table(1, rows)) + para(0, "다" * 20)
+    path = write_hwp(tmp_path / "a.hwp", [body])
+    assert len(text_of(path, Limits(max_chars=90))) == 63 + 2 + 20
+
+
+def test_HWP_빈_칸만_아주_많은_표도_칸_구분자로_세어_상한에_걸린다(tmp_path):
+    head = struct.pack("<HHIHHHH", 1, 0, 0, 0, 0, 1, 1) + b"\x00" * 20
+    cells = record(0x48, 2, head) * 1000
+    outer = control(1, b"tbl ", record(0x4D, 2, b"\x00" * 20), cells)
+    path = write_hwp(tmp_path / "a.hwp", [para(0, control_char(11), outer)])
+    assert text_of(path) == ""  # 다 빈 행은 내지 않는다
     with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
         read(path, Limits(max_chars=100))
 
@@ -212,6 +229,44 @@ def test_HWP_본문_끝에_잘린_레코드_머리가_남으면_읽지_못한다
 def test_HWPX_표_캡션은_행_앞에_따로_낸다(tmp_path):
     xml = section(hp("", hp_table([["국내", "10만 원"]], caption="숙박비 한도")))
     assert text_of(write_hwpx(tmp_path / "a.hwpx", [xml])) == "숙박비 한도\n\n국내 | 10만 원"
+
+
+def test_HWPX_표_칸의_글도_모으면서_글자_수_상한을_본다(tmp_path, monkeypatch):
+    cell = "".join(hp("가" * 40) for _ in range(100))
+    xml = section(hp("", hp_table([["X"]]).replace(hp("X"), cell)))
+    path = write_hwpx(tmp_path / "a.hwpx", [xml])
+    seen = []
+    original = hwp._hwpx_text
+    monkeypatch.setattr(hwp, "_hwpx_text", lambda t: seen.append(1) or original(t))
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+    assert len(seen) < 5
+
+
+def test_HWPX_빈_칸만_아주_많은_행도_칸_구분자로_세어_상한에_걸린다(tmp_path):
+    xml = section(hp("", hp_table([[""] * 1000])))
+    path = write_hwpx(tmp_path / "a.hwpx", [xml])
+    assert text_of(path) == ""
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+
+
+def test_HWPX_글_조각이_아주_많은_문단도_모으면서_상한을_본다(tmp_path, monkeypatch):
+    pieces = "".join(f"<hp:t>{'가' * 40}</hp:t>" for _ in range(100))
+    xml = section(f"<hp:p><hp:run>{pieces}</hp:run></hp:p>")
+    path = write_hwpx(tmp_path / "a.hwpx", [xml])
+    seen = []
+    original = hwp._hwpx_text
+    monkeypatch.setattr(hwp, "_hwpx_text", lambda t: seen.append(1) or original(t))
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+    assert len(seen) < 5
+
+
+def test_HWPX_다_읽은_행의_칸_글은_모으던_셈에서_풀고_한_번만_센다(tmp_path):
+    xml = section(hp("", hp_table([["가" * 30, "나" * 30]])), hp("다" * 20))
+    path = write_hwpx(tmp_path / "a.hwpx", [xml])
+    assert len(text_of(path, Limits(max_chars=90))) == 63 + 2 + 20
 
 
 def test_HWPX_글_속의_줄바꿈과_탭은_낱말을_가른다(tmp_path):

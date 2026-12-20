@@ -34,7 +34,8 @@ import logging
 import os
 import re
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -142,26 +143,45 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
 
 
 class Blocks:
-    """문단·표 행을 빈 줄로 이어 쪽 하나로 만든다. 더할 때마다 글자 수 상한을 본다
-    (넘으면 남은 문단·표는 읽지 않는다)"""
+    """문단·표 행을 빈 줄로 이어 쪽 하나로 만든다. 글자 수 상한을 더할 때마다 본다
+    (넘으면 남은 문단·표는 읽지 않는다).
+
+    표 칸처럼 행을 다 모아야 블록이 되는 글은 hold로 미리 세어(held) 모으는 중에도 상한을 본다.
+    다 모으면 release_to(모으기 전의 held)로 풀고 add한다"""
 
     def __init__(self, limits: Limits) -> None:
         self._limits = limits
         self._blocks: list[str] = []
         self._total = -2  # 첫 블록 앞에는 빈 줄이 없다
+        self.held = 0
 
     def add(self, text: str) -> None:
         self._total += len(text) + 2  # 블록 사이의 빈 줄까지
         self.check()
         self._blocks.append(text)
 
-    def check(self, pending: int = 0) -> None:
-        """아직 더하지 않고 모으는 중인 글(표 칸 등) pending자까지 합쳐 상한을 본다"""
-        _check_chars(max(self._total, 0) + pending, self._limits)
+    def hold(self, chars: int) -> None:
+        self.held += chars
+        self.check()
 
-    def room(self, pending: int = 0) -> int:
+    def release_to(self, mark: int) -> None:
+        self.held = mark
+
+    @contextmanager
+    def holding(self) -> Iterator[None]:
+        """안에서 hold한 글을 나갈 때 푼다"""
+        mark = self.held
+        try:
+            yield
+        finally:
+            self.release_to(mark)
+
+    def check(self, extra: int = 0) -> None:
+        _check_chars(max(self._total, 0) + self.held + extra, self._limits)
+
+    def room(self) -> int:
         """상한까지 남은 글자 수. 블록 하나를 만들면서 이보다 길어지면 더 볼 필요가 없다"""
-        return self._limits.max_chars - max(self._total, 0) - pending
+        return self._limits.max_chars - max(self._total, 0) - self.held
 
     def page(self) -> Page:
         return Page("\n\n".join(self._blocks))

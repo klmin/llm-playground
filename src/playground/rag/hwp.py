@@ -124,9 +124,10 @@ class _Control:
     skip: bool = False  # 머리말·꼬리말: 안의 글을 버린다
     table: bool = False
     cells: bool = False  # 표: TABLE 레코드 앞은 캡션, 뒤는 칸
-    rows: dict[int, list[list[str]]] = field(default_factory=dict)
-    cell: list[str] | None = None
-    chars: int = 0  # 아직 내보내지 않은 칸 글자 수
+    rows: dict[int, list[str]] = field(default_factory=dict)  # 다 읽은 칸은 글 하나로
+    row: int = 0
+    parts: list[str] | None = None  # 읽는 중인 칸의 문단들
+    mark: int = 0  # 이 표를 열 때의 Blocks.held. 닫을 때 여기까지 푼다
 
 
 class _Walker:
@@ -137,6 +138,8 @@ class _Walker:
     한 단계 깊은 같은 깊이로 이어지고, 칸 머리에 행 번호가 있다"""
 
     def __init__(self, blocks: Blocks) -> None:
+        # 표 칸의 글은 행을 다 모은 뒤에 블록이 되므로 모으는 동안 blocks.hold로 센다.
+        # 칸마다 구분자(" | ") 3자를 세어 빈 칸만 아주 많은 표도 상한에 걸린다
         self.blocks = blocks
         self.stack: list[_Control] = []
 
@@ -147,25 +150,27 @@ class _Walker:
             return
         inner = self.stack[-1] if self.stack else None
         if tag == PARA_TEXT:
-            pending = sum(c.chars for c in self.stack)
-            room = self.blocks.room(pending)
+            room = self.blocks.room()
             text, whole = _para_text(data, room)
             if not whole:  # 문단 하나가 남은 글자 수보다 길다 → 상한 초과로 거절
-                self.blocks.check(pending + room + 1)
+                self.blocks.check(room + 1)
             if text := _clean(text):
                 self._emit(text)
         elif tag == CTRL_HEADER:
             name = data[:4][::-1]  # 개체 이름은 거꾸로 저장된다 (b" lbt" → b"tbl ")
-            if name in _SKIPPED_CONTROLS or name == b"tbl ":
-                self.stack.append(_Control(level, skip=name != b"tbl ", table=name == b"tbl "))
+            if name == b"tbl ":
+                self.stack.append(_Control(level, table=True, mark=self.blocks.held))
+            elif name in _SKIPPED_CONTROLS:
+                self.stack.append(_Control(level, skip=True))
         elif inner and inner.table and level == inner.level + 1:
             if tag == TABLE:
                 inner.cells = True
             elif tag == LIST_HEADER and inner.cells:
                 # 문단 수(2) + 예약(2) + 속성(4) 뒤에 열 주소(2), 행 주소(2)
                 (row,) = struct.unpack_from("<H", data, 10)
-                inner.cell = []
-                inner.rows.setdefault(row, []).append(inner.cell)
+                _end_cell(inner)
+                self.blocks.hold(3)
+                inner.row, inner.parts = row, []
 
     def finish(self) -> None:
         while self.stack:
@@ -174,17 +179,24 @@ class _Walker:
     def _emit(self, text: str) -> None:
         """가장 안쪽 표의 칸에 넣는다. 표 밖이거나 캡션이면 바깥으로 (캡션은 표 앞의 글)"""
         for control in reversed(self.stack):
-            if control.table and control.cell is not None:
-                control.cell.append(text)
-                control.chars += len(text) + 1
-                self.blocks.check(sum(c.chars for c in self.stack))  # 칸 글도 상한 안에서
+            if control.table and control.parts is not None:
+                self.blocks.hold(len(text) + 1)
+                control.parts.append(text)
                 return
         self.blocks.add(text)
 
     def _close(self, control: _Control) -> None:
         if control.table:
+            _end_cell(control)
+            self.blocks.release_to(control.mark)
             for row in sorted(control.rows):
-                _row([" ".join(c) for c in control.rows[row]], self._emit)
+                _row(control.rows[row], self._emit)
+
+
+def _end_cell(table: _Control) -> None:
+    if table.parts is not None:
+        table.rows.setdefault(table.row, []).append(" ".join(table.parts))
+        table.parts = None
 
 
 def _para_text(data: bytes, limit: int) -> tuple[str, bool]:
@@ -227,8 +239,9 @@ def read_hwpx(path: Path, limits: Limits) -> list[Page]:
             raise Unreadable("본문(section)이 없습니다")
         # 엔티티를 펼치지 않고(billion laughs) 외부 문서를 가져오지 않는다
         parser = etree.XMLParser(resolve_entities=False, no_network=True)
+        reader = _Hwpx(blocks)
         for name in sections:
-            _hwpx_blocks(etree.fromstring(archive.read(name), parser), blocks.add)
+            reader.paragraphs(etree.fromstring(archive.read(name), parser), blocks.add)
     return [blocks.page()]
 
 
@@ -237,44 +250,67 @@ def _local(element) -> str:
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""  # 주석·처리 지시는 ""
 
 
-def _hwpx_blocks(parent, out: Out) -> None:
-    """parent 바로 아래 문단들. 문단의 글을 먼저 내고 그 안의 표·개체를 뒤에 낸다"""
-    for p in parent:
-        if _local(p) != "p":
-            continue
-        text: list[str] = []
-        objects = []
-        for run in p:
-            if _local(run) != "run":
+class _Hwpx:
+    """구역 XML의 문단을 본문 순서대로 낸다. 칸·문단의 글은 다 모은 뒤에 블록이 되므로
+    모으는 동안 blocks.hold로 세어 큰 칸·문단 하나도 상한에서 멈춘다 (HWP의 _Walker와 같다)"""
+
+    def __init__(self, blocks: Blocks) -> None:
+        self.blocks = blocks
+
+    def paragraphs(self, parent, out: Out) -> None:
+        """parent 바로 아래 문단들. 문단의 글을 먼저 내고 그 안의 표·개체를 뒤에 낸다"""
+        for p in parent:
+            if _local(p) != "p":
                 continue
-            for item in run:
-                if _local(item) == "t":
-                    text.append(_hwpx_text(item))
-                else:  # 표·글상자·각주·머리말 등. 글이 없는 설정(secPr 등)은 그냥 지나간다
-                    objects.append(item)
-        if joined := _clean("".join(text)):
-            out(joined)
-        for item in objects:
-            _hwpx_object(item, out)
+            text: list[str] = []
+            objects = []
+            with self.blocks.holding():
+                for run in p:
+                    if _local(run) != "run":
+                        continue
+                    for item in run:
+                        if _local(item) == "t":
+                            text.append(piece := _hwpx_text(item))
+                            self.blocks.hold(len(piece))
+                        else:  # 표·글상자·각주·머리말 등. 글이 없는 설정(secPr 등)은 지나간다
+                            objects.append(item)
+            if joined := _clean("".join(text)):
+                out(joined)
+            for item in objects:
+                self.object(item, out)
 
+    def object(self, element, out: Out) -> None:
+        name = _local(element)
+        if name in ("header", "footer"):
+            return
+        if name == "tbl":
+            # 캡션(caption/subList)을 표 앞에 따로 내고 행을 낸다
+            for child in element:
+                if _local(child) != "tr":
+                    self.object(child, out)
+            for tr in element:
+                if _local(tr) == "tr":
+                    with self.blocks.holding():
+                        cells = [self.cell(tc) for tc in tr if _local(tc) == "tc"]
+                    _row(cells, out)
+        elif name == "subList":
+            self.paragraphs(element, out)
+        else:  # 글상자(drawText)·각주(footNote)처럼 안쪽에 subList가 있는 개체
+            for child in element:
+                self.object(child, out)
 
-def _hwpx_object(element, out: Out) -> None:
-    name = _local(element)
-    if name in ("header", "footer"):
-        return
-    if name == "tbl":
-        # 캡션(caption/subList)을 표 앞에 따로 내고 행을 낸다
-        for child in element:
-            if _local(child) != "tr":
-                _hwpx_object(child, out)
-        for tr in element:
-            if _local(tr) == "tr":
-                _row([_hwpx_cell(tc) for tc in tr if _local(tc) == "tc"], out)
-    elif name == "subList":
-        _hwpx_blocks(element, out)
-    else:  # 글상자(drawText)·각주(footNote)처럼 안쪽에 subList가 있는 개체
-        for child in element:
-            _hwpx_object(child, out)
+    def cell(self, tc) -> str:
+        self.blocks.hold(3)  # 칸 구분자 " | ". 빈 칸만 아주 많은 행도 상한에 걸린다
+        parts: list[str] = []
+
+        def put(text: str) -> None:
+            self.blocks.hold(len(text) + 1)
+            parts.append(text)
+
+        for child in tc:
+            if _local(child) == "subList":
+                self.paragraphs(child, put)
+        return " ".join(parts)
 
 
 def _hwpx_text(t) -> str:
@@ -285,14 +321,6 @@ def _hwpx_text(t) -> str:
         parts.append(_BREAKS.get(name) or (_hwpx_text(child) if name else ""))
         parts.append(child.tail or "")
     return "".join(parts)
-
-
-def _hwpx_cell(tc) -> str:
-    parts: list[str] = []
-    for child in tc:
-        if _local(child) == "subList":
-            _hwpx_blocks(child, parts.append)
-    return " ".join(parts)
 
 
 def _clean(text: str) -> str:
