@@ -1,0 +1,156 @@
+"""한글 문서(HWP 5.0, HWPX) 읽기. 테스트 파일은 tests/hwp_files.py가 형식대로 만든다."""
+
+import struct
+
+import pytest
+
+from hwp_files import (
+    control,
+    control_char,
+    hp,
+    hp_table,
+    para,
+    record,
+    section,
+    sub_list,
+    table,
+    write_hwp,
+    write_hwpx,
+)
+from playground.rag import hwp
+from playground.rag.hwp import PARA_TEXT
+from playground.rag.readers import MB, Limits, Unreadable, read
+
+
+def text_of(path, limits=None) -> str:
+    pages = read(path, limits or Limits())
+    assert len(pages) == 1 and pages[0].number is None
+    return pages[0].text
+
+
+# HWP 5.0
+
+
+def test_HWP는_문단과_표를_본문_순서대로_읽고_머리말은_뺀다(tmp_path):
+    rows = [["구분", "한도"], ["국내", "10만 원"]]
+    body = (
+        para(0, "출장 규정", control(1, b"head", para(2, "회사 머리말")))
+        + para(0, "숙박비 한도" + control_char(11), table(1, rows))
+        + para(0, "끝 문단")
+    )
+    path = write_hwp(tmp_path / "a.hwp", [body])
+    assert text_of(path) == (
+        "출장 규정\n\n숙박비 한도\n\n구분 | 한도\n\n국내 | 10만 원\n\n끝 문단"
+    )
+
+
+def test_HWP_표_캡션은_칸이_아니라_표_앞의_글이다(tmp_path):
+    body = para(0, control_char(11), table(1, [["가", "나"]], caption="표 1 숙박비"))
+    assert text_of(write_hwp(tmp_path / "a.hwp", [body])) == "표 1 숙박비\n\n가 | 나"
+
+
+def test_HWP_글상자_각주처럼_개체_안의_문단도_읽는다(tmp_path):
+    footnote = control(1, b"fn  ", record(0x48, 2, b"\x00" * 8), para(2, "각주 내용"))
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "본문" + control_char(17), footnote)])
+    assert text_of(path) == "본문\n\n각주 내용"
+
+
+def test_HWP_글_속의_제어_문자는_빼고_탭_줄바꿈은_공백_줄바꿈으로(tmp_path):
+    # 18: 자동 번호(8칸), 9: 탭(8칸), 10: 줄 바꿈(1칸), 30: 묶음 빈칸(1칸)
+    text = "표 " + control_char(18) + " 위" + control_char(9) + "다음\n줄\x1e끝"
+    path = write_hwp(tmp_path / "a.hwp", [para(0, text)])
+    assert text_of(path) == "표 위 다음\n줄 끝"
+
+
+def test_HWP_구역은_번호_순서대로_읽고_압축하지_않은_파일도_읽는다(tmp_path):
+    sections = [para(0, f"구역 {i}") for i in range(3)]
+    path = write_hwp(tmp_path / "a.hwp", sections, compressed=False)
+    assert text_of(path) == "구역 0\n\n구역 1\n\n구역 2"
+    names = [["BodyText", f"Section{i}"] for i in (10, 2, 0)] + [["DocInfo"]]
+    assert hwp._sections(names) == ["BodyText/Section0", "BodyText/Section2", "BodyText/Section10"]
+
+
+def test_HWP_4095바이트가_넘는_레코드는_뒤따르는_크기를_읽는다(tmp_path):
+    long = "가" * 3000  # 6000바이트
+    path = write_hwp(tmp_path / "a.hwp", [para(0, long) + para(0, "다음")])
+    assert text_of(path) == f"{long}\n\n다음"
+
+
+@pytest.mark.parametrize(
+    ("flags", "reason"), [(2, "암호가 걸린 HWP"), (4, "배포용 문서")]
+)
+def test_암호_문서와_배포용_문서는_읽지_못한다(tmp_path, flags, reason):
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "비밀")], flags=flags)
+    with pytest.raises(Unreadable, match=reason):
+        read(path)
+
+
+def test_HWP_잘린_레코드나_본문이_없는_파일은_읽지_못한다(tmp_path):
+    cut = struct.pack("<I", PARA_TEXT | 100 << 20) + b"\x00" * 10  # 100바이트라더니 10바이트
+    with pytest.raises(Unreadable, match="잘렸습니다"):
+        read(write_hwp(tmp_path / "cut.hwp", [cut]))
+    with pytest.raises(Unreadable, match="본문"):
+        read(write_hwp(tmp_path / "empty.hwp", []))
+
+
+def test_HWP_본문을_풀면서_상한을_넘으면_멈춘다(tmp_path):
+    # 0으로 채운 1MB는 압축하면 1KB 남짓이다
+    path = write_hwp(tmp_path / "bomb.hwp", [b"\x00" * MB])
+    with pytest.raises(Unreadable, match="풀었을 때 너무 큽니다"):
+        read(path, Limits(max_unzipped=MB // 2))
+
+
+def test_HWP_구역을_여러_개_풀어도_합으로_상한을_본다(tmp_path):
+    path = write_hwp(tmp_path / "a.hwp", [b"\x00" * (MB // 2)] * 3)
+    read(path, Limits(max_unzipped=2 * MB))
+    with pytest.raises(Unreadable, match="풀었을 때 너무 큽니다"):
+        read(path, Limits(max_unzipped=MB))
+
+
+def test_HWP는_문단을_모으다가_글자_수_상한을_넘으면_멈춘다(tmp_path):
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "가" * 40) * 10])
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        read(path, Limits(max_chars=100))
+
+
+# HWPX
+
+
+def test_HWPX는_문단과_표를_본문_순서대로_읽고_머리말은_뺀다(tmp_path):
+    header = f"<hp:ctrl><hp:header>{sub_list(hp('회사 머리말'))}</hp:header></hp:ctrl>"
+    xml = section(
+        hp("출장 규정", header),
+        hp("숙박비 한도", hp_table([["구분", "한도"], ["국내", "10만 원"]])),
+        hp("끝 문단"),
+    )
+    path = write_hwpx(tmp_path / "a.hwpx", [xml])
+    assert text_of(path) == "출장 규정\n\n숙박비 한도\n\n구분 | 한도\n\n국내 | 10만 원\n\n끝 문단"
+
+
+def test_HWPX_각주_글상자_안의_문단도_읽는다(tmp_path):
+    footnote = f"<hp:ctrl><hp:footNote>{sub_list(hp('각주 내용'))}</hp:footNote></hp:ctrl>"
+    box = f"<hp:rect><hp:drawText>{sub_list(hp('글상자 내용'))}</hp:drawText></hp:rect>"
+    path = write_hwpx(tmp_path / "a.hwpx", [section(hp("본문", footnote, box))])
+    assert text_of(path) == "본문\n\n각주 내용\n\n글상자 내용"
+
+
+def test_HWPX_구역은_번호_순서대로_읽는다(tmp_path):
+    path = write_hwpx(tmp_path / "a.hwpx", [section(hp(f"구역 {i}")) for i in range(11)])
+    assert text_of(path).split("\n\n")[-2:] == ["구역 9", "구역 10"]
+
+
+def test_HWPX는_XML_엔티티를_펼치지_않는다(tmp_path):
+    doctype = (
+        '<!DOCTYPE hs:sec [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">'
+        '<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]>'
+    )
+    path = write_hwpx(tmp_path / "a.hwpx", [section(hp("앞 &c; 뒤"), doctype=doctype)])
+    assert "aaaa" not in text_of(path)
+
+
+def test_HWPX_본문이_없거나_풀면_너무_크면_읽지_못한다(tmp_path):
+    with pytest.raises(Unreadable, match="본문"):
+        read(write_hwpx(tmp_path / "empty.hwpx", []))
+    path = write_hwpx(tmp_path / "bomb.hwpx", [section(hp("가"))], {"big.bin": b"\x00" * MB})
+    with pytest.raises(Unreadable, match="풀었을 때 너무 큽니다"):
+        read(path, Limits(max_unzipped=MB // 2))

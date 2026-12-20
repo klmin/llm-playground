@@ -1,4 +1,6 @@
-"""폴더의 문서를 읽어 청크로 쪼개고 벡터 저장소에 넣는다 (.md .txt .pdf .docx, rag/readers.py).
+"""폴더의 문서를 읽어 청크로 쪼개고 벡터 저장소에 넣는다.
+
+형식: .md .txt .pdf .docx .hwp .hwpx (rag/readers.py).
 
     uv run rag-ingest              # data/docs
     uv run rag-ingest my/notes     # 다른 폴더

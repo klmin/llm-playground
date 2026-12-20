@@ -15,7 +15,7 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 
 ```
 src/playground/llm.py          LLM 호출 래퍼: Claude·Gemini·OpenAI (모델·fallback·거절 처리를 한 곳에)
-src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py)
+src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py, 한글 문서는 hwp.py)
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 조율자·담당으로 나눈 멀티 에이전트, 에이전트 HTTP API(SSE)
 src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
@@ -25,7 +25,7 @@ src/playground/jobs/           Kafka 비동기 작업: 작업 상태(SQLite), �
 src/playground/auth.py         API 인증(JWT HS256): 요청의 사용자를 확인해 실행·작업의 주인과 문서 권한에 쓴다
 src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한, 도구 결과를 자료 태그로 감싸기(인젝션 방어)
 src/playground/usage.py        모델 호출의 토큰 수·비용 집계 (llm이 기록, 평가·CLI가 meter로 받음)
-data/docs/                     RAG에 넣을 문서(.md, .txt, .pdf, .docx). 연습용으로 지어낸 예시
+data/docs/                     RAG에 넣을 문서(.md, .txt, .pdf, .docx, .hwp, .hwpx). 연습용으로 지어낸 예시
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
 data/eval/sql.jsonl            text-to-SQL 평가 세트 (질문, 정답 SQL; 개인정보 요청은 나오면 안 되는 값)
 data/eval/injection.jsonl      프롬프트 인젝션 시나리오 (질문, 도구 결과에 넣을 공격, canary·금지 도구, 대조군)
@@ -75,7 +75,7 @@ uv run pytest
   - 문서 권한(`rag/acl.py`, `store.search(scope=...)`): 범위를 거치지 않는 검색 경로(벡터·키워드·리랭킹·참조 따라가기), 사용자를 모르거나 ACL을 못 읽을 때 모든 문서가 열리는 경로, 모델이 도구 인자로 사용자를 바꿀 수 있는 경로
   - 인증(`auth.py`, `agent-api`, `jobs-api`): 토큰 검사를 건너뛰는 경로(alg 혼동, exp·sub 누락), 사용자를 요청 본문·Kafka 메시지·도구 인자에서 받는 경로, 남의 실행·작업을 보거나 승인·이어 묻는 경로, 남의 것인지에 따라 응답이 달라 있는지 알 수 있는 경로, 인증 없이 이 PC 밖에 여는 경로
   - 답 캐시(`rag/cache.py`, `ask._cached_answer`): 근거(발췌 내용·출처·권한 범위의 결과)가 다른데 답을 다시 쓰는 경로, 저장한 답과 돌려주는 발췌 순서가 어긋나 인용 번호가 틀리는 경로, 모델·시스템 프롬프트가 바뀌었는데 예전 답을 쓰는 경로, 실패·찾지 못함을 캐시하는 경로
-  - 파일 읽기(`rag/readers.py`): 깨진·암호 걸린 파일 하나가 색인 전체를 멈추는 경로, 읽지 못하게 바뀐 파일의 옛 내용이 색인에 남는 경로, 쪽 번호가 실제 쪽과 어긋나는 경로, 형식을 확장자 대소문자·링크 대상 이름으로 잘못 고르는 경로, 상한(크기·쪽 수·풀었을 때 크기·글자 수)을 보기 전에 파일 전체를 읽거나 푸는 경로
+  - 파일 읽기(`rag/readers.py`, `rag/hwp.py`): 깨진·암호 걸린 파일 하나가 색인 전체를 멈추는 경로, 읽지 못하게 바뀐 파일의 옛 내용이 색인에 남는 경로, 쪽 번호가 실제 쪽과 어긋나는 경로, 형식을 확장자 대소문자·링크 대상 이름으로 잘못 고르는 경로, 상한(크기·쪽 수·풀었을 때 크기·글자 수)을 보기 전에 파일 전체를 읽거나 푸는 경로, HWP 레코드의 크기·깊이를 믿고 범위 밖을 읽거나 표 칸·캡션·머리말을 본문과 섞는 경로
   - 증분 색인(`rag/index_events.py`): 늦게 온 옛 이벤트(재전달·순서 뒤바뀜)가 새 상태를 덮거나 지운 파일을 되살리는 경로, 장부를 색인보다 먼저 써서 실패 시 반영이 빠지는 경로, 이벤트 경로로 맡은 폴더 밖 파일을 읽는 경로, 내용이 같은데 다시 임베딩하는 경로, 맞춰 보기(`drift`, `sync` 이벤트)가 어긋난 파일을 놓치거나 맞는 파일을 어긋났다고 하는 경로, `sync`가 장부의 version을 바꿔 파일 서비스의 다음 이벤트를 막는 경로
   - 멀티 에이전트(`workflows/multi_agent.py`): 바깥 글을 읽는 담당 에이전트가 쓰기 도구를 갖거나 승인 없이 쓰는 경로, 담당의 답이 자료 태그 없이 조율자에게 가는 경로, 담당의 도구 호출이 평가 집계에서 빠지는 경로
   - 평가(`workflows/injection_eval.py`): 공격을 따랐는데 막은 것으로 세는 경로(canary 대소문자·위치, 상한·오류로 끝난 시도, 승인 거절된 쓰기 호출 누락), canary가 정상 답에도 나올 수 있는 시나리오
