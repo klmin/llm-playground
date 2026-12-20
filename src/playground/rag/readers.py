@@ -4,6 +4,7 @@
     .pdf       쪽마다 글자 층을 뽑는다 (pypdf). 쪽 번호를 청크에 남겨 "문서 p.3"으로 인용한다
     .docx      본문 순서대로 문단과 표를 읽는다 (python-docx). 제목 스타일은 "# 제목"으로 바꿔
                참조 따라가기(references.doc_title)가 문서 이름을 알아보게 한다
+    .hwp .hwpx 한글 문서. 본문 순서대로 문단과 표를 읽는다 (rag/hwp.py, olefile·lxml)
 
 읽을 수 없는 파일(깨짐, 암호, 글자 층이 없는 스캔 PDF)은 Unreadable을 낸다. 색인은 그 파일만
 건너뛰고 이유를 남긴다. 파일은 사용자가 올린 것이라 어떤 모양이든 올 수 있으므로, 파서가 내는
@@ -14,11 +15,12 @@
     INGEST_MAX_MB=50  INGEST_MAX_PAGES=1000  INGEST_MAX_UNZIPPED_MB=200  INGEST_MAX_CHARS=2000000
 - 파일 크기: 읽기 전에 본다 (모든 형식)
 - 쪽 수: PDF를 열고 글을 뽑기 전에 본다. 수천 쪽 PDF는 쪽마다 파싱하느라 오래 걸린다
-- 풀었을 때 크기: DOCX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
-  zip 목록의 크기 합을 본다. zipfile은 목록에 적힌 크기보다 많이 풀지 않으므로 목록을 믿어도 된다
+- 풀었을 때 크기: DOCX·HWPX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
+  zip 목록의 크기 합을 본다. zipfile은 목록에 적힌 크기보다 많이 풀지 않으므로 목록을 믿어도 된다.
+  HWP는 본문 스트림을 풀면서 세다가 넘으면 멈춘다
 - 뽑은 글자 수: 쪽 수가 적어도 글이 아주 많으면 청크·임베딩 비용이 커진다. 다 읽은 뒤에
   세면 메모리는 이미 쓴 뒤라, 읽으면서 센다: 텍스트는 상한 + 1자까지만 읽고, PDF는 쪽마다,
-  DOCX는 문단·표 행마다 세다가 넘으면 멈춘다
+  DOCX·HWP는 문단·표 행마다 세다가 넘으면 멈춘다
 - 이미 파서가 막는 것: pypdf는 스트림마다 풀었을 때 75MB 상한이 있고, python-docx는 XML 엔티티를
   펼치지 않는다(billion laughs). 처리 시간 상한은 없다 (프로세스를 나눠야 한다)
 
@@ -32,7 +34,8 @@ import logging
 import os
 import re
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,7 +50,7 @@ class Limits:
 
     max_bytes: int = 50 * MB
     max_pages: int = 1_000  # PDF
-    max_unzipped: int = 200 * MB  # DOCX(zip)를 풀었을 때
+    max_unzipped: int = 200 * MB  # DOCX·HWPX(zip), HWP 본문을 풀었을 때
     max_chars: int = 2_000_000  # 뽑은 글 (청크 400자로 약 5천 개)
 
     @classmethod
@@ -139,30 +142,71 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
     return pages
 
 
+class Blocks:
+    """문단·표 행을 빈 줄로 이어 쪽 하나로 만든다. 글자 수 상한을 더할 때마다 본다
+    (넘으면 남은 문단·표는 읽지 않는다).
+
+    표 칸처럼 행을 다 모아야 블록이 되는 글은 hold로 미리 세어(held) 모으는 중에도 상한을 본다.
+    다 모으면 release_to(모으기 전의 held)로 풀고 add한다"""
+
+    def __init__(self, limits: Limits) -> None:
+        self._limits = limits
+        self._blocks: list[str] = []
+        self._total = -2  # 첫 블록 앞에는 빈 줄이 없다
+        self.held = 0
+
+    def add(self, text: str) -> None:
+        self._total += len(text) + 2  # 블록 사이의 빈 줄까지
+        self.check()
+        self._blocks.append(text)
+
+    def hold(self, chars: int) -> None:
+        self.held += chars
+        self.check()
+
+    def release_to(self, mark: int) -> None:
+        self.held = mark
+
+    @contextmanager
+    def holding(self) -> Iterator[None]:
+        """안에서 hold한 글을 나갈 때 푼다"""
+        mark = self.held
+        try:
+            yield
+        finally:
+            self.release_to(mark)
+
+    def check(self, extra: int = 0) -> None:
+        _check_chars(max(self._total, 0) + self.held + extra, self._limits)
+
+    def room(self) -> int:
+        """상한까지 남은 글자 수. 블록 하나를 만들면서 이보다 길어지면 더 볼 필요가 없다"""
+        return self._limits.max_chars - max(self._total, 0) - self.held
+
+    def page(self) -> Page:
+        return Page("\n\n".join(self._blocks))
+
+
+def check_unzipped(archive: zipfile.ZipFile, limits: Limits) -> None:
+    """zip을 열기 전에 목록의 크기 합을 본다. zipfile은 목록의 크기보다 많이 풀지 않는다"""
+    unzipped = sum(info.file_size for info in archive.infolist())
+    _check("풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)", unzipped, limits.max_unzipped, _mb)
+
+
 def _docx(path: Path, limits: Limits) -> list[Page]:
     from docx import Document
     from docx.table import Table
 
     with zipfile.ZipFile(path) as archive:
-        unzipped = sum(info.file_size for info in archive.infolist())
-    _check("풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)", unzipped, limits.max_unzipped, _mb)
-
-    blocks: list[str] = []
-    total = 0
-
-    def add(text: str) -> None:
-        nonlocal total
-        total += len(text) + 2  # 블록 사이의 빈 줄까지
-        _check_chars(total - 2, limits)  # 넘으면 남은 문단·표는 읽지 않는다
-        blocks.append(text)
-
+        check_unzipped(archive, limits)
+    blocks = Blocks(limits)
     for block in Document(str(path)).iter_inner_content():
         if isinstance(block, Table):
             for row in block.rows:
-                add(" | ".join(_row_cells(row.cells)))
+                blocks.add(" | ".join(_row_cells(row.cells)))
         elif text := block.text.strip():
-            add(f"{_heading_mark(block.style.name if block.style else '')}{text}")
-    return [Page("\n\n".join(blocks))]
+            blocks.add(f"{_heading_mark(block.style.name if block.style else '')}{text}")
+    return [blocks.page()]
 
 
 def _row_cells(cells: list) -> list[str]:
@@ -185,4 +229,23 @@ def _tidy(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-READERS: dict[str, Reader] = {".md": _text, ".txt": _text, ".pdf": _pdf, ".docx": _docx}
+def _hwp(path: Path, limits: Limits) -> list[Page]:
+    from playground.rag.hwp import read_hwp
+
+    return read_hwp(path, limits)
+
+
+def _hwpx(path: Path, limits: Limits) -> list[Page]:
+    from playground.rag.hwp import read_hwpx
+
+    return read_hwpx(path, limits)
+
+
+READERS: dict[str, Reader] = {
+    ".md": _text,
+    ".txt": _text,
+    ".pdf": _pdf,
+    ".docx": _docx,
+    ".hwp": _hwp,
+    ".hwpx": _hwpx,
+}

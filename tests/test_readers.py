@@ -96,6 +96,8 @@ def test_암호가_걸린_PDF는_읽지_못하고_빈_암호면_읽는다(tmp_pa
         ("broken.pdf", b"%PDF-1.7 garbage"),
         ("broken.docx", b"PK not a zip"),
         ("bad.md", b"\xff\xfe"),
+        ("broken.hwp", b"HWP Document File but not OLE"),
+        ("broken.hwpx", b"PK not a zip"),
     ],
 )
 def test_깨진_파일은_형식을_가리지_않고_Unreadable(tmp_path, name, data):
@@ -114,7 +116,8 @@ def test_모르는_형식은_ValueError_확장자는_대소문자를_가리지_�
     with pytest.raises(ValueError):
         read(tmp_path / "a.png")
     assert readers.supported("A.PDF") and readers.supported("b.Docx")
-    assert not readers.supported("c.hwp")
+    assert readers.supported("c.HWP") and readers.supported("d.Hwpx")
+    assert not readers.supported("e.hwt")
 
 
 # 상한 (Limits): 올린 파일 하나가 메모리·시간·임베딩 비용을 다 쓰지 못하게
