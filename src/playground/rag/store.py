@@ -43,12 +43,16 @@ class Hit:
     score: float | None = None
     folder: str = ""  # 색인한 폴더. 참조가 같은 제목의 문서 중 어느 것을 가리키는지 고를 때 쓴다
     path: str = ""  # 색인 폴더 기준 상대 경로 (ACL이 문서를 가리키는 이름)
-    page: int | None = None  # PDF의 쪽 번호
+    page: int | None = None  # PDF의 쪽 번호 (청크가 시작한 쪽)
+    last_page: int | None = None  # 청크가 끝난 쪽 (쪽을 넘었을 때만)
 
     @property
     def cited(self) -> str:
-        """답과 출처 목록에 보여 줄 이름. 쪽이 있으면 쪽까지 (docs/규정.pdf p.3)"""
-        return f"{self.source} p.{self.page}" if self.page else self.source
+        """답과 출처 목록에 보여 줄 이름. 쪽이 있으면 쪽까지 (docs/규정.pdf p.3, 넘으면 p.3-4)"""
+        if not self.page:
+            return self.source
+        pages = f"{self.page}-{self.last_page}" if self.last_page else f"{self.page}"
+        return f"{self.source} p.{pages}"
 
 
 def _embedding_function():
@@ -112,8 +116,11 @@ def replace_source(
 
 
 def _page(c: Chunk) -> dict:
-    # Chroma 메타데이터는 None을 받지 않아 쪽이 없으면 키를 뺀다
-    return {} if c.page is None else {"page": c.page}
+    # Chroma 메타데이터는 None을 받지 않아 쪽이 없으면 키를 뺀다. 끝 쪽은 쪽을 넘을 때만
+    meta = {} if c.page is None else {"page": c.page}
+    if c.last_page is not None and c.last_page != c.page:
+        meta["last_page"] = c.last_page
+    return meta
 
 
 def remove_missing(folder: str, keep: set[str]) -> list[str]:
@@ -334,6 +341,7 @@ def _hit(
         folder=str(meta.get("folder") or ""),
         path=str(meta["source"]),
         page=int(meta["page"]) if "page" in meta else None,
+        last_page=int(meta["last_page"]) if "last_page" in meta else None,
     )
 
 

@@ -327,8 +327,9 @@ def test_PDF와_DOCX도_색인하고_PDF는_쪽까지_인용한다(tmp_path, cap
     doc.save(docs / "event.docx")
     ingest(docs)
 
+    # 짧은 두 쪽이라 쪽을 이어 청크 하나가 된다
     [hit] = store.search("해외 출장 숙박비", k=1, mode="keyword")
-    assert hit.page == 2 and hit.cited.endswith("travel.pdf p.2")
+    assert (hit.page, hit.last_page) == (1, 2) and hit.cited.endswith("travel.pdf p.1-2")
     [hit] = store.search("결혼 축하금", k=1, mode="keyword")
     assert hit.page is None and hit.cited == hit.source and hit.text.startswith("# 경조사 규정")
 
@@ -342,3 +343,10 @@ def test_읽지_못하는_파일은_건너뛰고_예전에_색인한_내용도_�
     ingest(docs)
     assert ids("a.docx") == [] and ids("ok.md")
     assert "a.docx: 건너뜀" in capsys.readouterr().out
+
+
+def test_쪽을_넘는_청크만_끝_쪽을_저장하고_인용에_쪽_범위를_보인다():
+    chunks = [Chunk("가", "a.pdf", 0, 2, 2), Chunk("나", "a.pdf", 1, 2, 3), Chunk("다", "a.md", 2)]
+    assert [store._page(c) for c in chunks] == [{"page": 2}, {"page": 2, "last_page": 3}, {}]
+    hits = [store._hit(c.id, c.text, {"source": c.source, **store._page(c)}) for c in chunks]
+    assert [h.cited for h in hits] == ["a.pdf p.2", "a.pdf p.2-3", "a.md"]

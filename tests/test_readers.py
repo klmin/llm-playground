@@ -372,11 +372,22 @@ def test_머리글만_남은_쪽은_빼고_빈_줄은_그대로_둔다():
     assert running("머리\n가", "머리\n나") == ["머리\n가", "나"]  # 짧은 쪽도 처음 것은 남긴다
 
 
-def test_청크는_쪽을_넘지_않고_번호는_문서_전체에서_이어_센다():
-    pages = [Page("가" * 30, 1), Page("나" * 30, 2)]
+def test_청크는_쪽을_이어_쪼개고_시작_쪽과_끝_쪽을_남긴다():
+    # 쪽 경계에서 주제가 갈리지 않게 줄바꿈 하나로 이어 쪼갠다
+    pages = [Page("가" * 30, 1), Page("나" * 30, 2), Page("다" * 5, 3)]
     chunks = chunk_pages(pages, "a.pdf", size=20, overlap=0)
-    assert [(c.index, c.page) for c in chunks] == [(0, 1), (1, 1), (2, 2), (3, 2)]
-    assert all(set(c.text) == {"가"} for c in chunks if c.page == 1)
+    assert [(c.index, c.page, c.last_page) for c in chunks] == [
+        (0, 1, 1), (1, 1, 2), (2, 2, 2), (3, 2, 3)
+    ]
+    assert chunks[1].text == "가" * 10 + "\n" + "나" * 9
+    assert chunks[3].text == "나\n" + "다" * 5
+
+
+def test_쪽이_없는_문서의_청크는_쪽도_없다():
+    chunks = chunk_pages([Page("  가나다라 마바사  ")], "a.md", size=4, overlap=0)
+    assert [(c.text, c.page, c.last_page) for c in chunks] == [
+        ("가나다라", None, None), ("마바사", None, None)
+    ]
 
 
 def test_DOCX는_제목을_마크다운으로_표를_행으로_본문_순서대로_읽는다(tmp_path):

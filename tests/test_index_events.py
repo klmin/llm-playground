@@ -200,7 +200,18 @@ def test_PDF는_쪽_번호와_함께_색인하고_같은_내용이면_건너뛴�
         "unchanged",
     ]
     got = store.collection().get(where={"source": "travel.pdf"}, include=["metadatas"])
-    assert sorted(m["page"] for m in got["metadatas"]) == [1, 2]
+    # 짧은 두 쪽이라 쪽을 이어 청크 하나가 된다
+    assert [(m["page"], m["last_page"]) for m in got["metadatas"]] == [(1, 2)]
+
+
+def test_쪽_있는_문서의_청킹_방식이_바뀌면_PDF만_fingerprint가_바뀐다(monkeypatch):
+    from playground.rag.chunking import Page
+
+    pdf, md = [Page("가", 1), Page("나", 2)], [Page("가나")]
+    before = index_events.fingerprint(pdf, 400, 80), index_events.fingerprint(md, 400, 80)
+    monkeypatch.setattr(index_events, "PAGED_CHUNKING", index_events.PAGED_CHUNKING + 1)
+    after = index_events.fingerprint(pdf, 400, 80), index_events.fingerprint(md, 400, 80)
+    assert before[0] != after[0] and before[1] == after[1]
 
 
 def test_읽지_못하게_바뀐_파일은_옛_내용을_빼고_고치면_다시_색인한다(docs, run):

@@ -149,7 +149,14 @@ def fingerprint(pages: list[Page], size: int, overlap: int) -> str:
     # 청크 설정이 바뀌면 내용이 같아도 다시 쪼개야 하므로 함께 넣는다.
     # 쪽이 하나인 문서(.md 등)는 예전과 같은 값이 나와 다시 임베딩하지 않는다
     text = "\f".join(p.text if p.number is None else f"{p.number}\n{p.text}" for p in pages)
-    return hashlib.sha256(f"{size}:{overlap}\n{text}".encode()).hexdigest()
+    paged = any(p.number is not None for p in pages)
+    method = f":{PAGED_CHUNKING}" if paged else ""
+    return hashlib.sha256(f"{size}:{overlap}{method}\n{text}".encode()).hexdigest()
+
+
+# 쪽 있는 문서(PDF)를 쪼개는 방식이 바뀌면 올린다. fingerprint가 바뀌어 증분 색인과 맞춰 보기가
+# 내용이 같은 PDF도 다시 쪼갠다. 2: 쪽을 이어 쪼개기 (청크가 쪽을 넘는다)
+PAGED_CHUNKING = 2
 
 
 def _record(
