@@ -345,8 +345,21 @@ def test_읽지_못하는_파일은_건너뛰고_예전에_색인한_내용도_�
     assert "a.docx: 건너뜀" in capsys.readouterr().out
 
 
-def test_쪽을_넘는_청크만_끝_쪽을_저장하고_인용에_쪽_범위를_보인다():
+def test_청크의_시작_끝_쪽을_저장하고_쪽을_넘을_때만_인용에_쪽_범위를_보인다():
     chunks = [Chunk("가", "a.pdf", 0, 2, 2), Chunk("나", "a.pdf", 1, 2, 3), Chunk("다", "a.md", 2)]
-    assert [store._page(c) for c in chunks] == [{"page": 2}, {"page": 2, "last_page": 3}, {}]
+    chunks.append(Chunk("라", "a.pdf", 3, 4))  # 끝 쪽을 모르면 시작 쪽
+    assert [store._page(c) for c in chunks] == [
+        {"page": 2, "last_page": 2}, {"page": 2, "last_page": 3}, {}, {"page": 4, "last_page": 4}
+    ]
     hits = [store._hit(c.id, c.text, {"source": c.source, **store._page(c)}) for c in chunks]
-    assert [h.cited for h in hits] == ["a.pdf p.2", "a.pdf p.2-3", "a.md"]
+    assert [h.cited for h in hits] == ["a.pdf p.2", "a.pdf p.2-3", "a.md", "a.pdf p.4"]
+    # 끝 쪽을 남기기 전에 색인한 청크
+    assert store._hit("x", "마", {"source": "a.pdf", "page": 5}).cited == "a.pdf p.5"
+
+
+def test_쪽을_넘던_청크가_다시_색인되어_한_쪽에_들어오면_끝_쪽도_바뀐다():
+    # upsert는 넘긴 메타데이터 키만 갱신하므로 끝 쪽을 늘 함께 넘겨야 예전 값이 남지 않는다
+    store.replace_source("a.pdf", [Chunk("출장 숙박비", "a.pdf", 0, 1, 2)])
+    store.replace_source("a.pdf", [Chunk("출장 숙박비", "a.pdf", 0, 1, 1)])
+    [hit] = store.search("출장 숙박비", k=1, mode="keyword")
+    assert hit.cited == "a.pdf p.1"
