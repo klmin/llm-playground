@@ -145,7 +145,10 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
             pages.append(Page(text, n))
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
-    pages = _strip_running(pages)
+    running = _running(pages)
+    pages = _strip_running(pages, running)
+    # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
+    runs = _drop_running(runs, running)
     if pages and pages[0].number == 1 and (title := find_title(runs)):
         pages[0] = Page(mark_title(pages[0].text, title), 1)
     return pages
@@ -153,12 +156,42 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
 
 def _size_visitor(runs: list[Run]) -> Callable[..., None]:
     def visit(text: str, cm: list[float], tm: list[float], font: object, size: float) -> None:
-        # 실제 크기 = 글꼴 크기 × 글자 행렬과 현재 변환 행렬의 세로 배율
-        scale = math.hypot(tm[2], tm[3]) * math.hypot(cm[2], cm[3])
+        # 실제 크기 = 글꼴 크기 × 글자 공간의 세로 단위 벡터 (0, 1)을 글자 행렬과 현재 변환
+        # 행렬로 차례로 옮긴 길이. 회전·비균등 배율이 섞이면 두 배율을 따로 곱하면 틀린다
+        x, y = tm[2], tm[3]
+        scale = math.hypot(x * cm[0] + y * cm[2], x * cm[1] + y * cm[3])
         if text.strip():
             runs.append(Run(text, round(size * scale, 1)))
 
     return visit
+
+
+def _drop_running(runs: list[Run], running: set[str]) -> list[Run]:
+    """머리글·바닥글 줄을 이루는 글 조각들을 뺀다. 줄 하나가 글꼴이 바뀌는 자리에서 여러
+    조각으로 그려지기도 해서, 이어진 조각을 붙인 것이 되풀이 줄과 똑같을 때만 뺀다
+    (머리글 "사내 규정집"의 일부와 같은 제목 조각 "규정"은 남긴다)"""
+    kept: list[Run] = []
+    i = 0
+    while i < len(runs):
+        if end := _running_end(runs, i, running):
+            i = end
+        else:
+            kept.append(runs[i])
+            i += 1
+    return kept
+
+
+def _running_end(runs: list[Run], start: int, running: set[str]) -> int | None:
+    """runs[start:end]를 붙인 글이 되풀이 줄 하나와 같으면 end"""
+    text = ""
+    for end in range(start + 1, len(runs) + 1):
+        text += runs[end - 1].text
+        key = _line_key(text)
+        if key in running:  # 되풀이 줄은 빈 줄이 아니다
+            return end
+        if not any(line.startswith(key) for line in running):
+            return None
+    return None
 
 
 # 제목 알아보기: 글자 크기가 본문보다 확실히 큰 앞쪽 글을 제목으로 보고 첫 줄을 "# 제목"으로
@@ -171,6 +204,15 @@ TITLE_SEARCH_LINES = 8  # 제목을 찾을 앞쪽 줄 수 (머리글 아래에 �
 
 
 @dataclass(frozen=True)
+class Title:
+    """알아본 제목. earlier는 제목 조각 앞의 (작은 글자) 글에 같은 글이 나온 횟수로,
+    글에서 제목 줄을 찾을 때 그만큼 건너뛴다 (앞쪽 본문의 같은 글을 제목으로 바꾸지 않게)"""
+
+    text: str
+    earlier: int = 0
+
+
+@dataclass(frozen=True)
 class Run:
     """글자 크기가 같은 글 조각 (PDF는 그리기 단위, 한글 문서는 문단)"""
 
@@ -178,38 +220,46 @@ class Run:
     size: float
 
 
-def find_title(runs: list[Run], sep: str = "") -> str:
+def find_title(runs: list[Run], sep: str = "") -> Title | None:
     """가장 큰 글자가 본문(글자 수가 가장 많은 크기)의 TITLE_SCALE배 이상이면, 그 크기로 처음
-    이어진 조각들. 아니면 빈 문자열"""
+    이어진 조각들. 아니면 None"""
     sized = [r for r in runs if r.text.strip() and r.size > 0]
     if not sized:
-        return ""
+        return None
     weight: Counter[float] = Counter()
     for r in sized:
         weight[r.size] += len(r.text)
     body = max(weight, key=lambda size: (weight[size], -size))
     top = max(weight)
     if top < body * TITLE_SCALE:
-        return ""
+        return None
     start = next(i for i, r in enumerate(sized) if r.size == top)
     parts = takewhile(lambda r: r.size == top, sized[start:])
     title = " ".join(sep.join(r.text for r in parts).split())
-    return title if len(title) <= TITLE_MAX_CHARS else ""
+    if len(title) > TITLE_MAX_CHARS:
+        return None
+    before = "".join("".join(r.text.split()) for r in sized[:start])
+    return Title(title, before.count("".join(title.split())))
 
 
-def mark_title(text: str, title: str) -> str:
-    """앞쪽 줄에서 title을 이루는 줄들(공백을 빼고 비교)을 찾아 빼고 맨 앞에 "# title"을 둔다.
+def mark_title(text: str, title: Title) -> str:
+    """앞쪽 줄에서 제목을 이루는 줄들(공백을 빼고 비교)을 찾아 빼고 맨 앞에 "# 제목"을 둔다.
+    앞쪽 본문에 같은 글이 있으면(title.earlier) 그만큼 건너뛴 것이 제목 줄이다.
     못 찾으면 그대로 (엉뚱한 글에 제목을 붙이지 않는다)"""
-    target = "".join(title.split())
+    target = "".join(title.text.split())
     lines = text.splitlines()
     filled = [i for i, line in enumerate(lines) if line.strip()][:TITLE_SEARCH_LINES]
+    skip = title.earlier
     for n, start in enumerate(filled):
         joined = ""
         for end in filled[n:]:
             joined += "".join(lines[end].split())
             if joined == target:
-                rest = lines[:start] + lines[end + 1 :]
-                return f"# {title}\n" + "\n".join(rest).strip()
+                if skip == 0:
+                    rest = lines[:start] + lines[end + 1 :]
+                    return f"# {title.text}\n" + "\n".join(rest).strip()
+                skip -= 1
+                break
             if not target.startswith(joined):
                 break
     return text
@@ -219,26 +269,31 @@ EDGE_LINES = 2  # 쪽 위·아래에서 머리글·바닥글로 볼 줄 수
 RUNNING_SHARE = 0.6  # 이만큼의 쪽 가장자리에 같은 줄이 나오면 머리글·바닥글
 
 
-def _strip_running(pages: list[Page]) -> list[Page]:
+def _strip_running(pages: list[Page], running: set[str]) -> list[Page]:
     """쪽마다 위·아래 가장자리에 되풀이되는 줄(머리글·바닥글·쪽 번호)을 처음 한 번만 남기고 뺀다.
 
     숫자를 #로 바꾸고 공백을 빼서 줄을 묶되, 숫자는 쪽마다 같거나 쪽 번호와 같은 간격으로
     늘어나야(쪽 번호) 되풀이로 본다. "대외비 - 3 -"는 머리글이고, 쪽마다 둘째 줄에 있는
     "기본급: 3000000원"·"기본급: 4000000원"은 서로 다른 본문이라 남는다.
     가장자리에서만 빼고 본문 가운데의 같은 줄은 남긴다. 처음 나온 것을 남기는 것은 쪽마다
-    되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다"""
+    되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다.
+    running은 _running이 찾은 되풀이 줄"""
+    if not running:
+        return pages
+    seen: set[str] = set()
+    stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
+    return [p for p in stripped if p.text]
+
+
+def _running(pages: list[Page]) -> set[str]:
+    """쪽 가장자리에 RUNNING_SHARE 이상의 쪽에서 되풀이되는 줄들(_line_key 꼴)"""
     found: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)  # 줄 → 쪽 → 그 줄의 숫자
     for page in pages:
         lines = page.text.splitlines()
         for i in _edges(lines):
             found[_line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
     least = max(2, len(pages) * RUNNING_SHARE)
-    running = {key for key, at in found.items() if len(at) >= least and _paged(at)}
-    if not running:
-        return pages
-    seen: set[str] = set()
-    stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
-    return [p for p in stripped if p.text]
+    return {key for key, at in found.items() if len(at) >= least and _paged(at)}
 
 
 def _numbers(line: str) -> tuple[int, ...]:

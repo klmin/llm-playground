@@ -276,6 +276,18 @@ def test_HWP_제목과_본문_크기는_앞쪽_글_문단만_보고_정한다(tm
     assert text_of(path).startswith("# 출장 규정\n짧은 본문")
 
 
+def test_HWP_앞쪽_본문에_같은_글이_있으면_뒤쪽의_큰_글자만_제목으로_본다(tmp_path):
+    small = para(0, "적용 대상", shapes=[(0, 0)])
+    big = para(0, "적용 대상", shapes=[(0, 1)])
+    near = small + para(0, BODY, shapes=[(0, 0)]) + big
+    path = write_hwp(tmp_path / "a.hwp", [near], info=doc_info(1000, 2000))
+    assert text_of(path) == f"# 적용 대상\n적용 대상\n\n{BODY.strip()}"
+    # 큰 글자 문단이 앞쪽 8줄 밖이면 제목을 달지 않는다 (앞쪽 본문을 지우지 않는다)
+    far = small + para(0, BODY, shapes=[(0, 0)]) * 9 + big
+    path = write_hwp(tmp_path / "b.hwp", [far], info=doc_info(1000, 2000))
+    assert text_of(path).startswith("적용 대상\n\n본문")
+
+
 def test_HWP_제목은_첫_구역에서만_찾는다(tmp_path):
     first = para(0, "본문", shapes=[(0, 0)])
     second = para(0, "둘째 구역 큰 글자", shapes=[(0, 1)]) + para(0, BODY, shapes=[(0, 0)])
