@@ -278,7 +278,7 @@ def test_HWP_제목과_본문_크기는_앞쪽_글_문단만_보고_정한다(tm
         PARA_CHAR_SHAPE, 1, struct.pack("<II", 0, 1)
     )
     short = empty + para(0, "짧은 본문", shapes=[(0, 0)])
-    front = para(0, "출장 규정", shapes=[(0, 1)]) + short * (hwp.TITLE_PARAGRAPHS - 1)
+    front = para(0, "출장 규정", shapes=[(0, 1)]) + short * (hwp.TITLE_BLOCKS - 1)
     late = para(0, "뒤쪽의 큰 글자 " * 5, shapes=[(0, 1)]) * 30  # 다 보면 본문 크기가 20pt
     path = write_hwp(tmp_path / "a.hwp", [front + late], info=doc_info(1000, 2000))
     assert text_of(path).startswith("# 출장 규정\n짧은 본문")
@@ -298,6 +298,36 @@ def test_HWP_앞쪽_본문에_같은_글이_있으면_뒤쪽의_큰_글자만_�
     far = small + para(0, BODY, shapes=[(0, 0)]) * 9 + big
     path = write_hwp(tmp_path / "b.hwp", [far], info=doc_info(1000, 2000))
     assert text_of(path).startswith("적용 대상\n\n본문")
+
+
+def test_HWP_개체_안의_같은_글도_제목_앞의_글로_센다(tmp_path):
+    # 글상자 "적용 대상"(10pt)이 먼저 나오면 그 줄은 제목 줄이 아니다
+    box = para(2, "적용 대상", shapes=[(0, 0)])
+    anchor = para(0, control_char(11), control(1, b"gso ", box), shapes=[(0, 0)])
+    big = para(0, "적용 대상", shapes=[(0, 1)])
+    near = anchor + para(0, BODY, shapes=[(0, 0)]) + big
+    path = write_hwp(tmp_path / "a.hwp", [near], info=doc_info(1000, 2000))
+    assert text_of(path) == f"# 적용 대상\n적용 대상\n\n{BODY.strip()}"
+    far = anchor + para(0, BODY, shapes=[(0, 0)]) * 9 + big
+    path = write_hwp(tmp_path / "b.hwp", [far], info=doc_info(1000, 2000))
+    assert text_of(path).startswith("적용 대상\n\n본문")
+    # 한 칸짜리 표 행도 같다
+    cell = para(0, control_char(11), table(1, [["적용 대상"]]), shapes=[(0, 0)])
+    body = cell + para(0, BODY, shapes=[(0, 0)]) + big
+    path = write_hwp(tmp_path / "c.hwp", [body], info=doc_info(1000, 2000))
+    assert text_of(path) == f"# 적용 대상\n적용 대상\n\n{BODY.strip()}"
+
+
+def test_HWP_글자_모양_레코드가_없는_문단에_다른_문단의_글자_모양을_쓰지_않는다(tmp_path):
+    bare = para(0, "출장 규정")  # PARA_CHAR_SHAPE가 없다
+    empty = record(PARA_HEADER, 0, b"\x00" * 22) + record(
+        PARA_CHAR_SHAPE, 1, struct.pack("<II", 0, 1)
+    )
+    nested = control(1, b"gso ", para(2, "", shapes=[(0, 1)]))
+    body = para(0, BODY, shapes=[(0, 0)])
+    for between in (empty, nested):
+        path = write_hwp(tmp_path / "a.hwp", [bare + between + body], info=doc_info(1000, 2000))
+        assert not text_of(path).startswith("#")
 
 
 def test_HWP_제목은_첫_구역에서만_찾는다(tmp_path):
@@ -435,11 +465,18 @@ def test_HWPX_문단의_크기는_글자를_가장_많이_차지한_글자_모�
 
 def test_HWPX_제목과_본문_크기는_앞쪽_글_문단만_보고_정한다(tmp_path):
     front = [hp("출장 규정", shape=1)] + [hp(""), hp("짧은 본문", shape=0)] * (
-        hwp.TITLE_PARAGRAPHS - 1
+        hwp.TITLE_BLOCKS - 1
     )
     late = [hp("뒤쪽의 큰 글자 " * 5, shape=1)] * 30
     path = write_hwpx(tmp_path / "a.hwpx", [section(*front, *late)], head=header(1000, 2000))
     assert text_of(path).startswith("# 출장 규정\n짧은 본문")
+
+
+def test_HWPX_개체_안의_같은_글도_제목_앞의_글로_센다(tmp_path):
+    box = f"<hp:drawText>{sub_list(hp('적용 대상', shape=0))}</hp:drawText>"
+    xml = section(hp("", box), hp(BODY, shape=0), hp("적용 대상", shape=1))
+    path = write_hwpx(tmp_path / "a.hwpx", [xml], head=header(1000, 2000))
+    assert text_of(path) == f"# 적용 대상\n적용 대상\n\n{BODY.strip()}"
 
 
 def test_HWPX_제목은_첫_구역에서만_찾는다(tmp_path):

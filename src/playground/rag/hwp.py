@@ -12,6 +12,7 @@ HWPX (KS X 6101, OWPML)
 - 머리말·꼬리말은 쪽마다 반복되는 글이라 뺀다
 - 제목: 첫 구역 앞쪽 본문 문단의 글자 크기(글자 모양)를 보고 본문보다 확실히 큰 문단을 "# 제목"으로
   (readers.find_title, PDF와 같은 규칙). 참조 따라가기가 문서 이름을 알아보는 데 쓴다.
+  낸 블록을 그대로 조각으로 남겨(_Output) 글 순서와 조각 순서가 같다.
   HWP는 DocInfo의 글자 모양(CHAR_SHAPE)과 문단의 글자 모양 위치(PARA_CHAR_SHAPE),
   HWPX는 header.xml의 charPr과 run의 charPrIDRef. 문단 모양(개요 수준)은 읽지 않는다
 - 배포용 문서(본문을 암호화해 ViewText에 둔 것), 암호 문서, 압축이 중간에 끊긴 본문은 Unreadable
@@ -57,9 +58,37 @@ _CHAR_CONTROLS = {0, 10, 13, *range(24, 32)}
 _SKIPPED_CONTROLS = {b"head", b"foot"}  # 머리말·꼬리말
 _BREAKS = {"lineBreak": "\n", "tab": " "}  # HWPX 글 속의 빈 요소
 
-Out = Callable[[str], None]
+Out = Callable[[str], object]
 _TOO_BIG = "풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)"
-TITLE_PARAGRAPHS = 20  # 제목·본문 크기를 볼 첫 구역 앞쪽 문단 수 (글이 있는 본문 문단만 센다)
+TITLE_BLOCKS = 20  # 제목·본문 크기를 볼 첫 구역 앞쪽 블록(글이 있는 문단·표 행) 수
+
+
+class _Output:
+    """본문 블록을 내면서 첫 구역 앞쪽 TITLE_BLOCKS개를 제목 알아보기용 조각(Run)으로 남긴다.
+    낸 블록을 그대로 남기므로 조각 순서가 글의 순서와 같다(제목 앞의 같은 글을 정확히 센다).
+    크기는 개체 밖 본문 문단만 주고, 표·글상자·캡션의 글은 크기 0(제목 후보가 아님)이다"""
+
+    def __init__(self, blocks: Blocks) -> None:
+        self.blocks = blocks
+        self.runs: list[Run] = []
+        self.collecting = True
+
+    def add(self, text: str, size: float = 0.0) -> int | None:
+        """블록을 내고, 남겼으면 그 조각의 번호"""
+        self.blocks.add(text)
+        if not self.collecting or len(self.runs) >= TITLE_BLOCKS:
+            return None
+        self.runs.append(Run(text, size))
+        return len(self.runs) - 1
+
+    def resize(self, index: int, size: float) -> None:
+        self.runs[index] = Run(self.runs[index].text, size)
+
+    def titled(self) -> Page:
+        """앞쪽 조각 중 글자가 본문보다 확실히 큰 문단이 있으면 그것을 "# 제목"으로"""
+        page = self.blocks.page()
+        title = find_title(self.runs, sep=" ")
+        return Page(mark_title(page.text, title)) if title else page
 
 
 def read_hwp(path: Path, limits: Limits) -> list[Page]:
@@ -95,23 +124,14 @@ def read_hwp(path: Path, limits: Limits) -> list[Page]:
             return data
 
         sizes = _char_sizes(stream("DocInfo")) if ole.exists("DocInfo") else []
-        runs: list[Run] = []
-        for n, name in enumerate(sections):
-            data = stream(name)
-            walker = _Walker(blocks)
-            for record in _records(data):
+        output = _Output(blocks)
+        for name in sections:
+            walker = _Walker(blocks, output, sizes)
+            for record in _records(stream(name)):
                 walker.feed(*record)
             walker.finish()
-            if n == 0:
-                runs = _hwp_runs(data, sizes)
-    return [_titled(blocks, runs)]
-
-
-def _titled(blocks: Blocks, runs: list[Run]) -> Page:
-    """앞쪽 문단(Run) 중 글자가 본문보다 확실히 큰 문단이 있으면 그것을 "# 제목"으로"""
-    page = blocks.page()
-    title = find_title(runs, sep=" ")
-    return Page(mark_title(page.text, title)) if title else page
+            output.collecting = False  # 제목은 첫 구역에서만 찾는다
+    return [output.titled()]
 
 
 def _char_sizes(info: bytes) -> list[float]:
@@ -124,31 +144,17 @@ def _char_sizes(info: bytes) -> list[float]:
     ]
 
 
-def _hwp_runs(data: bytes, sizes: list[float]) -> list[Run]:
-    """구역 앞쪽 본문 문단(개체 밖, 깊이 0)마다 글과 그 문단에서 글자를 가장 많이 차지한 크기.
-    문단의 글자 모양은 (시작 위치, 글자 모양 번호) 쌍으로 PARA_TEXT 뒤에 온다. 위치는 개체
-    자리(8칸) 같은 제어 문자까지 센 칸이라, 구간마다 실제로 남는 글자 수로 무게를 단다"""
-    runs: list[Run] = []
-    text, shown = "", []  # 문단 글, 남는 글자의 원래 위치
-    for tag, level, record in _records(data):
-        if len(runs) == TITLE_PARAGRAPHS:
-            break
-        if tag == PARA_HEADER and level == 0:
-            text, shown = "", []  # 빈 문단은 PARA_TEXT 없이 글자 모양만 있다
-        elif tag == PARA_TEXT and level == 1:
-            visible = list(_visible(_units(record)))
-            shown = [pos for pos, _ in visible]
-            text = _clean(_decode(array("H", (unit for _, unit in visible))))
-        elif tag == PARA_CHAR_SHAPE and level == 1 and text:
-            pairs = list(struct.iter_unpack("<II", record[: len(record) // 8 * 8]))
-            ends = [start for start, _ in pairs[1:]] + [1 << 32]
-            weight: Counter[float] = Counter()
-            for (start, shape), end in zip(pairs, ends, strict=True):
-                count = bisect_left(shown, end) - bisect_left(shown, start)
-                weight[sizes[shape] if shape < len(sizes) else 0.0] += max(count, 0)
-            if weight:
-                runs.append(Run(text, max(weight, key=weight.__getitem__)))
-    return runs
+def _shape_size(record: bytes, shown: list[int], sizes: list[float]) -> float:
+    """문단의 글자 모양 위치(PARA_CHAR_SHAPE: (시작 위치, 글자 모양 번호) 쌍)로 본 문단 크기:
+    글자를 가장 많이 차지한 글자 모양의 크기. 위치는 개체 자리(8칸) 같은 제어 문자까지 센
+    칸이라, 구간마다 실제로 남는 글자(shown: 남는 글자의 원래 위치) 수로 무게를 단다"""
+    pairs = list(struct.iter_unpack("<II", record[: len(record) // 8 * 8]))
+    ends = [start for start, _ in pairs[1:]] + [1 << 32]
+    weight: Counter[float] = Counter()
+    for (start, shape), end in zip(pairs, ends, strict=True):
+        count = bisect_left(shown, end) - bisect_left(shown, start)
+        weight[sizes[shape] if shape < len(sizes) else 0.0] += max(count, 0)
+    return max(weight, key=weight.__getitem__) if weight else 0.0
 
 
 def _sections(streams: list[list[str]]) -> list[str]:
@@ -211,11 +217,15 @@ class _Walker:
     레코드는 부모 바로 뒤에 깊이 + 1로 온다. 표의 칸(LIST_HEADER)과 그 칸의 문단은 표 개체보다
     한 단계 깊은 같은 깊이로 이어지고, 칸 머리에 행 번호가 있다"""
 
-    def __init__(self, blocks: Blocks) -> None:
+    def __init__(self, blocks: Blocks, output: _Output, sizes: list[float]) -> None:
         # 표 칸의 글은 행을 다 모은 뒤에 블록이 되므로 모으는 동안 blocks.hold로 센다.
         # 칸마다 구분자(" | ") 3자를 세어 빈 칸만 아주 많은 표도 상한에 걸린다
         self.blocks = blocks
+        self.output = output
+        self.sizes = sizes
         self.stack: list[_Control] = []
+        # 글자 모양을 기다리는 본문 문단: (남긴 조각 번호, 남는 글자의 원래 위치)
+        self.pending: tuple[int, list[int]] | None = None
 
     def feed(self, tag: int, level: int, data: bytes) -> None:
         while self.stack and self.stack[-1].level >= level:
@@ -223,13 +233,22 @@ class _Walker:
         if any(c.skip for c in self.stack):
             return
         inner = self.stack[-1] if self.stack else None
-        if tag == PARA_TEXT:
+        # 개체 밖 본문 문단은 깊이 0, 그 글·글자 모양은 깊이 1이다 (글상자 같은 개체는
+        # stack에 올리지 않으므로 깊이로 가린다)
+        if tag == PARA_HEADER and level == 0:
+            self.pending = None  # 빈 문단은 PARA_TEXT 없이 글자 모양만 있다
+        elif tag == PARA_TEXT:
             room = self.blocks.room()
             text, whole = _para_text(data, room)
             if not whole:  # 문단 하나가 남은 글자 수보다 길다 → 상한 초과로 거절
                 self.blocks.check(room + 1)
-            if text := _clean(text):
-                self._emit(text)
+            if (text := _clean(text)) and (index := self._emit(text)) is not None:
+                if level == 1:  # 개체 밖 본문 문단: 크기는 뒤따르는 글자 모양으로
+                    self.pending = index, [pos for pos, _ in _visible(_units(data))]
+        elif tag == PARA_CHAR_SHAPE and level == 1 and self.pending:
+            index, shown = self.pending
+            self.output.resize(index, _shape_size(data, shown, self.sizes))
+            self.pending = None
         elif tag == CTRL_HEADER:
             name = data[:4][::-1]  # 개체 이름은 거꾸로 저장된다 (b" lbt" → b"tbl ")
             if name == b"tbl ":
@@ -250,14 +269,15 @@ class _Walker:
         while self.stack:
             self._close(self.stack.pop())
 
-    def _emit(self, text: str) -> None:
-        """가장 안쪽 표의 칸에 넣는다. 표 밖이거나 캡션이면 바깥으로 (캡션은 표 앞의 글)"""
+    def _emit(self, text: str) -> int | None:
+        """가장 안쪽 표의 칸에 넣는다. 표 밖이거나 캡션이면 바깥으로 (캡션은 표 앞의 글).
+        바깥으로 내서 제목 알아보기용으로 남겼으면 그 번호"""
         for control in reversed(self.stack):
             if control.table and control.parts is not None:
                 self.blocks.hold(len(text) + 1)
                 control.parts.append(text)
-                return
-        self.blocks.add(text)
+                return None
+        return self.output.add(text)
 
     def _close(self, control: _Control) -> None:
         if control.table:
@@ -329,15 +349,15 @@ def read_hwpx(path: Path, limits: Limits) -> list[Page]:
             raise Unreadable("본문(section)이 없습니다")
         # 엔티티를 펼치지 않고(billion laughs) 외부 문서를 가져오지 않는다
         parser = etree.XMLParser(resolve_entities=False, no_network=True)
-        reader = _Hwpx(blocks)
-        runs: list[Run] = []
-        for n, name in enumerate(sections):
-            root = etree.fromstring(archive.read(name), parser)
-            reader.paragraphs(root, blocks.add)
-            if n == 0 and "Contents/header.xml" in archive.namelist():
-                head = etree.fromstring(archive.read("Contents/header.xml"), parser)
-                runs = _hwpx_runs(root, _hwpx_sizes(head))
-    return [_titled(blocks, runs)]
+        sizes: dict[str, float] = {}
+        if "Contents/header.xml" in archive.namelist():
+            sizes = _hwpx_sizes(etree.fromstring(archive.read("Contents/header.xml"), parser))
+        output = _Output(blocks)
+        reader = _Hwpx(blocks, output, sizes)
+        for name in sections:
+            reader.paragraphs(etree.fromstring(archive.read(name), parser))
+            output.collecting = False  # 제목은 첫 구역에서만 찾는다
+    return [output.titled()]
 
 
 def _hwpx_sizes(head) -> dict[str, float]:
@@ -352,26 +372,6 @@ def _hwpx_sizes(head) -> dict[str, float]:
     return sizes
 
 
-def _hwpx_runs(section, sizes: dict[str, float]) -> list[Run]:
-    """구역 앞쪽 본문 문단마다 글과 그 문단에서 글자를 가장 많이 차지한 크기 (HWP와 같다)"""
-    runs: list[Run] = []
-    for p in section:
-        if len(runs) == TITLE_PARAGRAPHS:
-            break
-        if _local(p) != "p":
-            continue
-        weight: Counter[float] = Counter()
-        pieces: list[str] = []
-        for run in p:
-            if _local(run) == "run":
-                piece = "".join(_hwpx_text(t) for t in run if _local(t) == "t")
-                pieces.append(piece)
-                weight[sizes.get(run.get("charPrIDRef", ""), 0.0)] += len(piece)
-        if text := _clean("".join(pieces)):
-            runs.append(Run(text, max(weight, key=weight.__getitem__)))
-    return runs
-
-
 def _local(element) -> str:
     tag = element.tag
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""  # 주석·처리 지시는 ""
@@ -381,30 +381,40 @@ class _Hwpx:
     """구역 XML의 문단을 본문 순서대로 낸다. 칸·문단의 글은 다 모은 뒤에 블록이 되므로
     모으는 동안 blocks.hold로 세어 큰 칸·문단 하나도 상한에서 멈춘다 (HWP의 _Walker와 같다)"""
 
-    def __init__(self, blocks: Blocks) -> None:
+    def __init__(self, blocks: Blocks, output: _Output, sizes: dict[str, float]) -> None:
         self.blocks = blocks
+        self.output = output
+        self.sizes = sizes
 
-    def paragraphs(self, parent, out: Out) -> None:
-        """parent 바로 아래 문단들. 문단의 글을 먼저 내고 그 안의 표·개체를 뒤에 낸다"""
+    def paragraphs(self, parent, out: Out | None = None) -> None:
+        """parent 바로 아래 문단들. 문단의 글을 먼저 내고 그 안의 표·개체를 뒤에 낸다.
+        out이 없으면 구역 바로 아래 본문 문단이라 글자 크기(글자를 가장 많이 차지한 글자
+        모양의 크기)와 함께 낸다"""
         for p in parent:
             if _local(p) != "p":
                 continue
             text: list[str] = []
+            weight: Counter[float] = Counter()
             objects = []
             with self.blocks.holding():
                 for run in p:
                     if _local(run) != "run":
                         continue
+                    size = self.sizes.get(run.get("charPrIDRef", ""), 0.0)
                     for item in run:
                         if _local(item) == "t":
                             text.append(piece := _hwpx_text(item))
+                            weight[size] += len(piece)
                             self.blocks.hold(len(piece))
                         else:  # 표·글상자·각주·머리말 등. 글이 없는 설정(secPr 등)은 지나간다
                             objects.append(item)
             if joined := _clean("".join(text)):
-                out(joined)
+                if out:
+                    out(joined)
+                else:
+                    self.output.add(joined, max(weight, key=weight.__getitem__))
             for item in objects:
-                self.object(item, out)
+                self.object(item, out or self.output.add)
 
     def object(self, element, out: Out) -> None:
         name = _local(element)
