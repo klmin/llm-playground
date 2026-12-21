@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 from docx import Document
 from pypdf import PageObject, PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+)
 
 from playground.rag import readers
 from playground.rag.chunking import Page, chunk_pages
@@ -30,6 +36,12 @@ def test_PDF_글자의_겹친_공백과_줄_끝_공백을_정리한다():
     assert readers._tidy(raw) == "1 박에 10 만 원\n\n다음 줄"
 
 
+def test_PDF_닫는_문장부호_앞의_공백은_빼고_가운뎃점_양쪽은_남긴다():
+    # 따로 그린 문장부호는 앞 덩이의 끝을 짧게 잡아 공백이 붙어 나온다 (WORD_SPACE)
+    raw = "아니다 . 커피 , 차 (예시 ) 끝 !\n규정집 · 인사총무팀"
+    assert readers._tidy(raw) == "아니다. 커피, 차 (예시) 끝!\n규정집 · 인사총무팀"
+
+
 HANDBOOK_PDF = Path(__file__).parent / "fixtures" / "handbook.pdf"
 
 
@@ -38,14 +50,21 @@ def test_PDF_쪽마다_되풀이되는_머리글_바닥글은_처음_한_번만_
     assert [p.number for p in pages] == [1, 2, 3]
     joined = "".join("".join(p.text.split()) for p in pages)
     assert joined.count("사내규정집·인사총무팀") == 1 and joined.count("대외비-") == 1
-    assert pages[0].text.startswith("# 신입안내서(연습용예시문서)\n사내규정집")
-    assert pages[0].text.endswith("대외비- 1 -")
+    assert pages[0].text.startswith("# 신입 안내서 (연습용 예시 문서)\n사내 규정집")
+    assert pages[0].text.endswith("대외비 - 1 -")
     assert pages[1].text.startswith("장비") and pages[2].text.startswith("수습")
 
 
 def test_PDF_첫_쪽의_큰_글자를_제목으로_알아본다():
     # 참조 따라가기가 이 제목으로 문서 이름을 알아본다
-    assert doc_title(read(HANDBOOK_PDF)[0].text) == "신입안내서"
+    assert doc_title(read(HANDBOOK_PDF)[0].text) == "신입 안내서"
+
+
+def test_PDF_낱말_사이_간격과_따로_그린_공백_글자를_읽는_순서대로_띄운다():
+    # LibreOffice PDF: 낱말 사이는 TJ 간격으로만 띄우고, 공백 글자는 줄 오른쪽에 따로 먼저 그린다
+    text = read(HANDBOOK_PDF)[0].text
+    assert "이 문서는 테스트를 위해 지어낸 예시다. 실제 회\n사 규정이 아니다." in text
+    assert "첫날 아침 9시에 1층 안내 데스크에서 출입증을" in text
 
 
 def write_text_pdf(path: Path, *contents: str) -> Path:
@@ -82,12 +101,71 @@ def test_PDF_글자_크기는_글꼴_크기에_글자_행렬과_변환_행렬의
 
 def test_PDF_회전된_글자도_두_행렬을_합성한_세로_배율로_크기를_잰다():
     drawn: list[readers.Drawn] = []
-    visit = readers._size_visitor(drawn)
+    visit = readers._drawn_visitor(drawn)
     # 글자 행렬이 90도 돌아 세로 벡터가 (-1, 0)이 되면 변환 행렬의 세로 2배는 닿지 않는다
     visit("회전", [1, 0, 0, 2, 0, 0], [0, 1, -1, 0, 0, 0], None, 10)
-    visit("확대", [2, 0, 0, 2, 0, 5], [10, 0, 0, 10, 0, 100], None, 1)
+    visit("확대", [2, 0, 0, 2, 0, 5], [10, 0, 0, 10, 7, 100], None, 1)
+    visit("", [1, 0, 0, 1, 0, 0], [1, 0, 0, 1, 0, 0], None, 1)  # 낸 글이 없으면 남기지 않는다
     assert [d.run.size for d in drawn] == [10.0, 20.0]
     assert [d.height for d in drawn] == [0.0, 205.0]  # 원점 높이 100 × 2 + 5
+    assert [d.x for d in drawn] == [0.0, 14.0]  # 원점 가로 7 × 2 + 0
+
+
+def write_wide_space_pdf(path: Path, content: str) -> Path:
+    """코드 32의 폭이 1000인 글꼴로 그린 PDF (서브셋 글꼴에서 코드 32가 한글 글자인 경우)"""
+    path = write_text_pdf(path, content)
+    reader = PdfReader(path)
+    writer = PdfWriter(clone_from=reader)
+    font = writer.pages[0]["/Resources"]["/Font"]["/F1"].get_object()
+    font[NameObject("/FirstChar")] = NumberObject(32)
+    font[NameObject("/LastChar")] = NumberObject(126)
+    font[NameObject("/Widths")] = ArrayObject([NumberObject(1000)] * 95)
+    writer.write(path)
+    return path
+
+
+def test_PDF_코드_32의_폭이_넓은_글꼴에서도_TJ_간격을_띄어쓰기로_본다(tmp_path):
+    # 공백 폭을 코드 32의 폭(1000)으로 잡으면 공백 글자 폭(317)만큼의 간격을 놓친다
+    pdf = write_wide_space_pdf(
+        tmp_path / "a.pdf", "BT /F1 10 Tf 20 150 Td [(Travel) -317 (policy) -30 (s)] TJ ET"
+    )
+    assert read(pdf)[0].text == "Travel policys"  # 글자 사이 좁은 간격(kerning)은 띄우지 않는다
+
+
+def test_PDF_첫_쪽의_공백_조각은_머리글_자리를_가리는_가장자리_줄로_세지_않는다(tmp_path):
+    # 맨 위에 공백만 그린 줄이 있어도 머리글은 가장자리 줄이다 (머리글이 제목보다 크다)
+    header = "BT /F1 24 Tf 20 270 Td (Company Rules) Tj ET "
+    body = "BT /F1 10 Tf 20 150 Td (Body text about {}.) Tj ET"
+    blanks = "BT /F1 10 Tf 20 295 Td ( ) Tj ET BT /F1 10 Tf 20 290 Td ( ) Tj ET "
+    title = "BT /F1 18 Tf 20 230 Td (Travel Policy) Tj ET "
+    first = blanks + header + title + body.format("hotels")
+    rest = [header + body.format(topic) for topic in ("trains", "meals")]
+    pages = read(write_text_pdf(tmp_path / "a.pdf", first, *rest))
+    assert pages[0].text.startswith("# Travel Policy\nCompany Rules\n")
+
+
+Run, Title, D = readers.Run, readers.Title, readers.Drawn
+
+
+def test_읽는_순서_밖에서_그린_공백_조각만_뺀다():
+    drawn = [
+        D(Run("  ", 11), 300, 50),  # 줄 오른쪽에 먼저 그린 공백: 뒤의 글이 왼쪽에서 시작
+        D(Run("모든 직원은", 11), 300, 28),
+        D(Run(" ", 11), 300, 90),  # 차례대로 그린 공백: 뒤의 글이 오른쪽에서 시작
+        D(Run("1", 11), 300, 95),
+        D(Run("   ", 11), 300, 140),
+        D(Run("년에", 11), 300, 100),
+        D(Run(" ", 11), 300, 120),  # 다음 글이 같은 자리에서 시작해도 순서 밖이다
+        D(Run("한 번", 11), 300, 120),
+        D(Run(" \n", 11), 300, 150),  # 줄을 바꾸는 조각은 남긴다
+        D(Run("  ", 11), 280, 60),  # 다음 줄의 글: 높이가 다르면 남긴다
+        D(Run("받는다", 11), 260, 28),
+        D(Run("  ", 11), 260, 80),  # 뒤에 글이 없다
+    ]
+    kept = readers._in_reading_order(drawn)
+    assert [d.run.text for d in kept] == [
+        "모든 직원은", " ", "1", "년에", "한 번", " \n", "  ", "받는다", "  "
+    ]
 
 
 def test_PDF_머리글과_같은_글이라도_가장자리가_아닌_큰_글자는_제목이다(tmp_path):
@@ -114,12 +192,9 @@ def test_PDF_쪽마다_되풀이되는_머리글은_제목보다_커도_제목�
     assert [p.text for p in pages[1:]] == ["Body text about trains.", "Body text about meals."]
 
 
-Run, Title = readers.Run, readers.Title
-
 
 def test_머리글_조각은_가장자리에서_이어_붙여_줄과_똑같을_때만_크기_후보에서_뺀다():
     running = {"사내규정집·인사총무팀", "대외비-#-"}
-    D = readers.Drawn
     drawn = [
         D(Run("사내 규정집 ", 9), 280),
         D(Run("· 인사총무팀", 9), 280),
