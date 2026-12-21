@@ -10,7 +10,10 @@ import pytest
 from hwp_files import (
     control,
     control_char,
+    doc_info,
+    header,
     hp,
+    hp_runs,
     hp_table,
     para,
     record,
@@ -21,7 +24,7 @@ from hwp_files import (
     write_hwpx,
 )
 from playground.rag import hwp
-from playground.rag.hwp import PARA_TEXT
+from playground.rag.hwp import CHAR_SHAPE, PARA_CHAR_SHAPE, PARA_HEADER, PARA_TEXT
 from playground.rag.readers import MB, Limits, Unreadable, read
 
 
@@ -230,6 +233,78 @@ def test_HWP_본문_끝에_잘린_레코드_머리가_남으면_읽지_못한다
         read(path)
 
 
+BODY = "본문 문단입니다. " * 4
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_HWP_앞쪽의_큰_글자_문단을_제목으로_알아본다(tmp_path, compressed):
+    # 글자 모양 0은 10pt, 1은 20pt. 두 문단에 걸친 제목은 한 줄로 잇는다
+    body = (
+        para(0, "출장", shapes=[(0, 1)])
+        + para(0, "규정", shapes=[(0, 1)])
+        + para(0, BODY, shapes=[(0, 0)])
+    )
+    path = write_hwp(tmp_path / "a.hwp", [body], info=doc_info(1000, 2000), compressed=compressed)
+    assert text_of(path) == f"# 출장 규정\n{BODY.strip()}"
+
+
+def test_HWP_문단의_크기는_글자를_가장_많이_차지한_글자_모양이다(tmp_path):
+    # 첫 글자만 큰 본문 문단은 제목이 아니다
+    body = para(0, "큰" + BODY, shapes=[(0, 1), (1, 0)]) + para(0, "규정", shapes=[(0, 1)])
+    path = write_hwp(tmp_path / "a.hwp", [body], info=doc_info(1000, 2000))
+    assert text_of(path) == f"# 규정\n큰{BODY.strip()}"
+
+
+def test_HWP_개체_안의_문단은_제목으로_보지_않는다(tmp_path):
+    big = para(2, "글상자 큰 글자", shapes=[(0, 1)])
+    box = para(0, control_char(11), control(1, b"gso ", big), shapes=[(0, 0)])
+    body = box + para(0, BODY, shapes=[(0, 0)])
+    path = write_hwp(tmp_path / "a.hwp", [body], info=doc_info(1000, 2000))
+    assert not text_of(path).startswith("#")
+
+
+def test_HWP_제목과_본문_크기는_앞쪽_글_문단만_보고_정한다(tmp_path):
+    # 빈 문단(PARA_TEXT 없이 글자 모양만 있다)은 세지 않고, 앞 문단의 글을 다시 쓰지 않는다.
+    # 제목 바로 뒤의 빈 줄은 제목 글자 모양을 그대로 갖기도 한다
+    empty = record(PARA_HEADER, 0, b"\x00" * 22) + record(
+        PARA_CHAR_SHAPE, 1, struct.pack("<II", 0, 1)
+    )
+    short = empty + para(0, "짧은 본문", shapes=[(0, 0)])
+    front = para(0, "출장 규정", shapes=[(0, 1)]) + short * (hwp.TITLE_PARAGRAPHS - 1)
+    late = para(0, "뒤쪽의 큰 글자 " * 5, shapes=[(0, 1)]) * 30  # 다 보면 본문 크기가 20pt
+    path = write_hwp(tmp_path / "a.hwp", [front + late], info=doc_info(1000, 2000))
+    assert text_of(path).startswith("# 출장 규정\n짧은 본문")
+
+
+def test_HWP_제목은_첫_구역에서만_찾는다(tmp_path):
+    first = para(0, "본문", shapes=[(0, 0)])
+    second = para(0, "둘째 구역 큰 글자", shapes=[(0, 1)]) + para(0, BODY, shapes=[(0, 0)])
+    path = write_hwp(tmp_path / "a.hwp", [first, second], info=doc_info(1000, 2000))
+    assert not text_of(path).startswith("#")
+
+
+@pytest.mark.parametrize(
+    ("info", "shape"),
+    [
+        (None, 1),  # DocInfo가 없다
+        (doc_info(1000, 2000), 7),  # 없는 글자 모양 번호
+        # 기준 크기까지 오지 않는 글자 모양 (뒤의 30pt 모양들과 번호가 밀리지 않아야 한다)
+        (doc_info(1000) + record(CHAR_SHAPE, 1, b"\x00" * 42) + doc_info(3000), 1),
+    ],
+)
+def test_HWP_글자_모양을_알_수_없으면_제목_없이_읽는다(tmp_path, info, shape):
+    body = para(0, "출장 규정", shapes=[(0, shape)]) + para(0, BODY, shapes=[(0, 0)])
+    path = write_hwp(tmp_path / "a.hwp", [body], info=info)
+    assert text_of(path) == f"출장 규정\n\n{BODY.strip()}"
+
+
+def test_HWP_글자_모양_목록도_풀었을_때_크기_상한에_넣는다(tmp_path):
+    info = doc_info(*[1000] * 2000)  # 약 150KB
+    path = write_hwp(tmp_path / "a.hwp", [para(0, "본문")], info=info)
+    with pytest.raises(Unreadable, match="풀었을 때"):
+        read(path, Limits(max_unzipped=100_000))
+
+
 # HWPX
 
 
@@ -320,3 +395,39 @@ def test_HWPX_본문이_없거나_풀면_너무_크면_읽지_못한다(tmp_path
     path = write_hwpx(tmp_path / "bomb.hwpx", [section(hp("가"))], {"big.bin": b"\x00" * MB})
     with pytest.raises(Unreadable, match="풀었을 때 너무 큽니다"):
         read(path, Limits(max_unzipped=MB // 2))
+
+
+def test_HWPX_앞쪽의_큰_글자_문단을_제목으로_알아본다(tmp_path):
+    xml = section(hp("출장 규정", shape=1), hp(BODY, shape=0))
+    path = write_hwpx(tmp_path / "a.hwpx", [xml], head=header(1000, 2000))
+    assert text_of(path) == f"# 출장 규정\n{BODY.strip()}"
+
+
+def test_HWPX_문단의_크기는_글자를_가장_많이_차지한_글자_모양이다(tmp_path):
+    xml = section(hp_runs((1, "큰"), (0, BODY)), hp("규정", shape=1))
+    path = write_hwpx(tmp_path / "a.hwpx", [xml], head=header(1000, 2000))
+    assert text_of(path) == f"# 규정\n큰{BODY.strip()}"
+
+
+def test_HWPX_제목과_본문_크기는_앞쪽_글_문단만_보고_정한다(tmp_path):
+    front = [hp("출장 규정", shape=1)] + [hp(""), hp("짧은 본문", shape=0)] * (
+        hwp.TITLE_PARAGRAPHS - 1
+    )
+    late = [hp("뒤쪽의 큰 글자 " * 5, shape=1)] * 30
+    path = write_hwpx(tmp_path / "a.hwpx", [section(*front, *late)], head=header(1000, 2000))
+    assert text_of(path).startswith("# 출장 규정\n짧은 본문")
+
+
+def test_HWPX_제목은_첫_구역에서만_찾는다(tmp_path):
+    second = section(hp("둘째 구역 큰 글자", shape=1), hp(BODY, shape=0))
+    sections = [section(hp("본문", shape=0)), second]
+    path = write_hwpx(tmp_path / "a.hwpx", sections, head=header(1000, 2000))
+    assert not text_of(path).startswith("#")
+
+
+def test_HWPX_글자_모양이_없거나_크기를_읽지_못하면_제목_없이_읽는다(tmp_path):
+    xml = section(hp("출장 규정", shape=1), hp(BODY, shape=0))
+    broken = header(1000, 2000).replace('height="2000"', 'height="큼"')
+    for head in (header(1000), broken):
+        path = write_hwpx(tmp_path / "a.hwpx", [xml], head=head)
+        assert text_of(path) == f"출장 규정\n\n{BODY.strip()}"

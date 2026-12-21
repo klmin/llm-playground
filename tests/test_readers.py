@@ -7,10 +7,12 @@ from pathlib import Path
 import pytest
 from docx import Document
 from pypdf import PageObject, PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from playground.rag import readers
 from playground.rag.chunking import Page, chunk_pages
 from playground.rag.readers import MB, Limits, Unreadable, read
+from playground.rag.references import doc_title
 
 TRAVEL_PDF = Path(__file__).parent / "fixtures" / "travel.pdf"
 
@@ -36,8 +38,92 @@ def test_PDF_쪽마다_되풀이되는_머리글_바닥글은_처음_한_번만_
     assert [p.number for p in pages] == [1, 2, 3]
     joined = "".join("".join(p.text.split()) for p in pages)
     assert joined.count("사내규정집·인사총무팀") == 1 and joined.count("대외비-") == 1
-    assert pages[0].text.startswith("사내규정집") and pages[0].text.endswith("대외비- 1 -")
+    assert pages[0].text.startswith("# 신입안내서(연습용예시문서)\n사내규정집")
+    assert pages[0].text.endswith("대외비- 1 -")
     assert pages[1].text.startswith("장비") and pages[2].text.startswith("수습")
+
+
+def test_PDF_첫_쪽의_큰_글자를_제목으로_알아본다():
+    # 참조 따라가기가 이 제목으로 문서 이름을 알아본다
+    assert doc_title(read(HANDBOOK_PDF)[0].text) == "신입안내서"
+
+
+def write_text_pdf(path: Path, content: str) -> Path:
+    """content(PDF 그리기 명령)를 Helvetica 글꼴 F1로 그린 한 쪽짜리 PDF"""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=300)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    fonts = DictionaryObject({NameObject("/F1"): writer._add_object(font)})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): fonts})
+    stream = DecodedStreamObject()
+    stream.set_data(content.encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    writer.write(path)
+    return path
+
+
+def test_PDF_글자_크기는_글꼴_크기에_글자_행렬과_변환_행렬의_배율을_곱한_값이다(tmp_path):
+    # 글꼴 크기 1 × 글자 행렬 10배 × 변환 행렬 2배 = 20pt. 본문은 10pt
+    content = (
+        "q 2 0 0 2 0 0 cm BT /F1 1 Tf 10 0 0 10 10 120 Tm (Travel Policy) Tj ET Q "
+        "BT /F1 10 Tf 20 150 Td (Body text of the travel policy.) Tj "
+        "0 -14 Td (More body text for the weight.) Tj ET"
+    )
+    text = read(write_text_pdf(tmp_path / "a.pdf", content))[0].text
+    assert text.startswith("# Travel Policy\n")
+
+
+Run = readers.Run
+
+
+def test_제목은_본문보다_확실히_큰_글자로_처음_이어진_조각이다():
+    runs = [
+        Run("사내 규정집", 9),
+        Run("출장", 18),
+        Run(" 규정", 18),
+        Run("본문 " * 20, 10),
+        Run("다른 큰 글자", 18),
+    ]
+    assert readers.find_title(runs) == "출장 규정"
+    paragraphs = [Run("출장", 18), Run("규정", 18), Run("본문 " * 20, 10)]
+    assert readers.find_title(paragraphs, sep=" ") == "출장 규정"  # 한글 문서는 문단 단위
+
+
+def test_큰_글자가_없거나_너무_길면_제목이_아니다():
+    assert readers.find_title([Run("조금 큰 글자", 11.9), Run("본문 " * 20, 10)]) == ""
+    assert readers.find_title([Run("큰 글자", 12), Run("본문 " * 20, 10)]) == "큰 글자"
+    long = Run("가" * (readers.TITLE_MAX_CHARS + 1), 20)
+    assert readers.find_title([long, Run("본문 " * 200, 10)]) == ""
+    assert readers.find_title([Run("  ", 30), Run("본문", 0)]) == ""
+    assert readers.find_title([]) == ""
+
+
+def test_본문_크기는_글자_수가_가장_많은_크기다():
+    # 큰 글자 조각이 더 많아도 글자 수가 많은 쪽이 본문이다
+    runs = [Run("가", 20), Run("나", 20), Run("다", 20), Run("본문입니다", 10)]
+    assert readers.find_title(runs) == "가나다"
+    # 본문보다 작은 글자만 있으면 제목이 없다
+    assert readers.find_title([Run("주석", 8), Run("본문입니다", 10)]) == ""
+
+
+def test_제목_줄을_찾아_맨_앞에_제목_표시를_둔다():
+    text = "사내 규정집\n\n출장\n규정\n본문 첫 줄"
+    assert readers.mark_title(text, "출장 규정") == "# 출장 규정\n사내 규정집\n\n본문 첫 줄"
+    # 띄어쓰기가 달라도 같은 줄로 본다
+    assert readers.mark_title("출장규정\n본문", "출장 규정") == "# 출장 규정\n본문"
+
+
+def test_제목_줄을_찾지_못하면_글을_그대로_둔다():
+    text = "출장 규정 안내\n본문"
+    assert readers.mark_title(text, "출장 규정") == text  # 줄 일부만 맞으면 제목 줄이 아니다
+    lines = "\n".join(f"줄 {n}" for n in range(readers.TITLE_SEARCH_LINES)) + "\n출장 규정"
+    assert readers.mark_title(lines, "출장 규정") == lines  # 앞쪽 줄에만 제목이 있다
 
 
 def running(*texts: str) -> list[str]:

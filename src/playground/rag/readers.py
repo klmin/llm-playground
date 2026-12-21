@@ -32,13 +32,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 
 from playground.rag.chunking import Page
@@ -132,16 +134,85 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         raise Unreadable("암호가 걸린 PDF입니다")
     _check("쪽이 너무 많습니다", len(pdf.pages), limits.max_pages, lambda n: f"{n:,}쪽")
     pages: list[Page] = []
+    runs: list[Run] = []  # 첫 쪽의 글자 크기 (제목 알아보기)
     total = 0
     for n, page in enumerate(pdf.pages, start=1):
-        text = _tidy(page.extract_text() or "")
+        visitor = _size_visitor(runs) if n == 1 else None
+        text = _tidy(page.extract_text(visitor_text=visitor) or "")
         total += len(text)
         _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
         if text:
             pages.append(Page(text, n))
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
-    return _strip_running(pages)
+    pages = _strip_running(pages)
+    if pages and pages[0].number == 1 and (title := find_title(runs)):
+        pages[0] = Page(mark_title(pages[0].text, title), 1)
+    return pages
+
+
+def _size_visitor(runs: list[Run]) -> Callable[..., None]:
+    def visit(text: str, cm: list[float], tm: list[float], font: object, size: float) -> None:
+        # 실제 크기 = 글꼴 크기 × 글자 행렬과 현재 변환 행렬의 세로 배율
+        scale = math.hypot(tm[2], tm[3]) * math.hypot(cm[2], cm[3])
+        if text.strip():
+            runs.append(Run(text, round(size * scale, 1)))
+
+    return visit
+
+
+# 제목 알아보기: 글자 크기가 본문보다 확실히 큰 앞쪽 글을 제목으로 보고 첫 줄을 "# 제목"으로
+# 바꾼다. 참조 따라가기(references.doc_title)가 문서 이름을 알아보는 방법이 이것뿐이라,
+# 제목 스타일이 있는 DOCX·md와 달리 PDF·한글 문서는 글자 크기로 찾는다
+
+TITLE_SCALE = 1.2  # 본문 크기의 이 배 이상이어야 제목
+TITLE_MAX_CHARS = 100  # 이보다 길면 제목이 아니라 큰 글씨 본문
+TITLE_SEARCH_LINES = 8  # 제목을 찾을 앞쪽 줄 수 (머리글 아래에 있을 수 있다)
+
+
+@dataclass(frozen=True)
+class Run:
+    """글자 크기가 같은 글 조각 (PDF는 그리기 단위, 한글 문서는 문단)"""
+
+    text: str
+    size: float
+
+
+def find_title(runs: list[Run], sep: str = "") -> str:
+    """가장 큰 글자가 본문(글자 수가 가장 많은 크기)의 TITLE_SCALE배 이상이면, 그 크기로 처음
+    이어진 조각들. 아니면 빈 문자열"""
+    sized = [r for r in runs if r.text.strip() and r.size > 0]
+    if not sized:
+        return ""
+    weight: Counter[float] = Counter()
+    for r in sized:
+        weight[r.size] += len(r.text)
+    body = max(weight, key=lambda size: (weight[size], -size))
+    top = max(weight)
+    if top < body * TITLE_SCALE:
+        return ""
+    start = next(i for i, r in enumerate(sized) if r.size == top)
+    parts = takewhile(lambda r: r.size == top, sized[start:])
+    title = " ".join(sep.join(r.text for r in parts).split())
+    return title if len(title) <= TITLE_MAX_CHARS else ""
+
+
+def mark_title(text: str, title: str) -> str:
+    """앞쪽 줄에서 title을 이루는 줄들(공백을 빼고 비교)을 찾아 빼고 맨 앞에 "# title"을 둔다.
+    못 찾으면 그대로 (엉뚱한 글에 제목을 붙이지 않는다)"""
+    target = "".join(title.split())
+    lines = text.splitlines()
+    filled = [i for i, line in enumerate(lines) if line.strip()][:TITLE_SEARCH_LINES]
+    for n, start in enumerate(filled):
+        joined = ""
+        for end in filled[n:]:
+            joined += "".join(lines[end].split())
+            if joined == target:
+                rest = lines[:start] + lines[end + 1 :]
+                return f"# {title}\n" + "\n".join(rest).strip()
+            if not target.startswith(joined):
+                break
+    return text
 
 
 EDGE_LINES = 2  # 쪽 위·아래에서 머리글·바닥글로 볼 줄 수

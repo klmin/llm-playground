@@ -13,7 +13,15 @@ import zipfile
 import zlib
 from pathlib import Path
 
-from playground.rag.hwp import CTRL_HEADER, LIST_HEADER, PARA_HEADER, PARA_TEXT, TABLE
+from playground.rag.hwp import (
+    CHAR_SHAPE,
+    CTRL_HEADER,
+    LIST_HEADER,
+    PARA_CHAR_SHAPE,
+    PARA_HEADER,
+    PARA_TEXT,
+    TABLE,
+)
 
 SECTOR = 512
 FREE, END, FAT, NONE = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFF
@@ -33,10 +41,22 @@ def control_char(code: int) -> str:
     return chr(code) + "dlbt\x00\x00" + chr(code)
 
 
-def para(level: int, text: str, *children: bytes) -> bytes:
-    """문단 하나. children은 이 문단에 딸린 개체(깊이 level + 1)"""
+def para(level: int, text: str, *children: bytes, shapes: list[tuple[int, int]] = ()) -> bytes:
+    """문단 하나. children은 이 문단에 딸린 개체(깊이 level + 1).
+    shapes는 글자 모양 (시작 위치, 글자 모양 번호) 목록 (PARA_CHAR_SHAPE)"""
     body = record(PARA_TEXT, level + 1, (text + "\r").encode("utf-16-le"))
+    if shapes:
+        pairs = b"".join(struct.pack("<II", pos, shape) for pos, shape in shapes)
+        body += record(PARA_CHAR_SHAPE, level + 1, pairs)
     return record(PARA_HEADER, level, b"\x00" * 22) + body + b"".join(children)
+
+
+def doc_info(*sizes: int) -> bytes:
+    """글자 모양(CHAR_SHAPE) 목록. 번호는 순서대로 0, 1, ...이고 기준 크기는 1/100pt"""
+    return b"".join(
+        record(CHAR_SHAPE, 1, b"\x00" * 42 + struct.pack("<i", size) + b"\x00" * 26)
+        for size in sizes
+    )
 
 
 def control(level: int, name: bytes, *children: bytes) -> bytes:
@@ -64,8 +84,10 @@ def write_hwp(
     compressed: bool = True,
     flags: int = 0,
     finish: int = zlib.Z_FINISH,
+    info: bytes | None = None,
 ) -> Path:
-    """finish=zlib.Z_SYNC_FLUSH면 끝 표시 없이 끊긴 압축 스트림을 만든다"""
+    """finish=zlib.Z_SYNC_FLUSH면 끝 표시 없이 끊긴 압축 스트림을 만든다.
+    info는 DocInfo 스트림의 레코드 (doc_info). 없으면 DocInfo를 넣지 않는다"""
     header = b"HWP Document File".ljust(32, b"\x00")
     header += struct.pack("<II", 0x05000300, flags | (1 if compressed else 0))
 
@@ -77,16 +99,21 @@ def write_hwp(
         # 압축하지 않은 본문은 4096바이트까지 빈 레코드(머리 4바이트, 크기 0)로 채운다
         return data + b"\x00" * (-(-max(4096 - len(data), 0) // 4) * 4)
 
-    bodies = [deflate(s) if compressed else pad(s) for s in sections]
-    streams = [("FileHeader", header)] + [(f"Section{i}", b) for i, b in enumerate(bodies)]
-    path.write_bytes(_compound_file(streams))
+    def pack(data: bytes) -> bytes:
+        return deflate(data) if compressed else pad(data)
+
+    top = [("FileHeader", header)] + ([("DocInfo", pack(info))] if info is not None else [])
+    bodies = [(f"Section{i}", pack(s)) for i, s in enumerate(sections)]
+    path.write_bytes(_compound_file(top, bodies))
     return path
 
 
-def _compound_file(streams: list[tuple[str, bytes]]) -> bytes:
-    """Root ─ FileHeader, BodyText ─ Section0, Section1, ... (첫 스트림만 Root 바로 아래)"""
-    # 디렉터리: 0 Root, 1 FileHeader, 2 BodyText, 3.. Section
-    count = 3 + len(streams) - 1
+def _compound_file(top: list[tuple[str, bytes]], sections: list[tuple[str, bytes]]) -> bytes:
+    """Root ─ top 스트림들, BodyText ─ Section0, Section1, ...
+    디렉터리: 0 Root, 1.. top, 그 뒤 BodyText, 그 뒤 Section들 (형제는 right로 잇는다)"""
+    streams = top + sections
+    body_text = 1 + len(top)
+    count = body_text + 1 + len(sections)
     dir_sectors = -(-count // 4)
     next_sector = 1 + dir_sectors
     fat = [FAT] + [i + 2 for i in range(dir_sectors - 1)] + [END]
@@ -109,15 +136,14 @@ def _compound_file(streams: list[tuple[str, bytes]]) -> bytes:
             encoded, len(encoded), kind, 1, left, right, child, b"", 0, 0, 0, start, size, 0,
         )  # fmt: skip
 
-    sections = streams[1:]
-    entries = [
-        entry("Root Entry", 5, child=1),
-        entry("FileHeader", 2, right=2, start=starts[0][0], size=starts[0][1]),
-        entry("BodyText", 1, child=3 if sections else NONE, start=0),
-    ]
+    entries = [entry("Root Entry", 5, child=1)]
+    for i, (name, _) in enumerate(top):
+        start, size = starts[i]
+        entries.append(entry(name, 2, right=2 + i, start=start, size=size))
+    entries.append(entry("BodyText", 1, child=body_text + 1 if sections else NONE, start=0))
     for i, (name, _) in enumerate(sections):
-        start, size = starts[i + 1]
-        right = 4 + i if i + 1 < len(sections) else NONE
+        start, size = starts[len(top) + i]
+        right = body_text + 2 + i if i + 1 < len(sections) else NONE
         entries.append(entry(name, 2, right=right, start=start, size=size))
     directory = b"".join(entries).ljust(dir_sectors * SECTOR, b"\x00")
 
@@ -135,11 +161,29 @@ def _compound_file(streams: list[tuple[str, bytes]]) -> bytes:
 
 HP = "http://www.hancom.co.kr/hwpml/2011/paragraph"
 HS = "http://www.hancom.co.kr/hwpml/2011/section"
+HH = "http://www.hancom.co.kr/hwpml/2011/head"
 
 
-def hp(text: str, *objects: str) -> str:
-    """문단 하나. objects는 같은 run에 들어가는 개체 XML (표, 머리말 등)"""
-    return f'<hp:p><hp:run><hp:t>{text}</hp:t>{"".join(objects)}</hp:run></hp:p>'
+def hp(text: str, *objects: str, shape: int | None = None) -> str:
+    """문단 하나. objects는 같은 run에 들어가는 개체 XML (표, 머리말 등).
+    shape는 run의 글자 모양 번호 (charPrIDRef)"""
+    ref = f' charPrIDRef="{shape}"' if shape is not None else ""
+    return f'<hp:p><hp:run{ref}><hp:t>{text}</hp:t>{"".join(objects)}</hp:run></hp:p>'
+
+
+def hp_runs(*runs: tuple[int, str]) -> str:
+    """글자 모양이 다른 run 여러 개로 된 문단"""
+    inner = "".join(f'<hp:run charPrIDRef="{s}"><hp:t>{t}</hp:t></hp:run>' for s, t in runs)
+    return f"<hp:p>{inner}</hp:p>"
+
+
+def header(*sizes: int) -> str:
+    """글자 모양 목록 (header.xml). 번호는 순서대로 0, 1, ...이고 height는 1/100pt"""
+    shapes = "".join(f'<hh:charPr id="{i}" height="{h}"/>' for i, h in enumerate(sizes))
+    return (
+        f'<hh:head xmlns:hh="{HH}"><hh:refList>'
+        f"<hh:charProperties>{shapes}</hh:charProperties></hh:refList></hh:head>"
+    )
 
 
 def sub_list(*paragraphs: str) -> str:
@@ -165,10 +209,15 @@ def section(*paragraphs: str, doctype: str = "") -> str:
     )
 
 
-def write_hwpx(path: Path, sections: list[str], extra: dict[str, bytes] | None = None) -> Path:
+def write_hwpx(
+    path: Path,
+    sections: list[str],
+    extra: dict[str, bytes] | None = None,
+    head: str = f'<hh:head xmlns:hh="{HH}"/>',
+) -> Path:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("mimetype", "application/hwp+zip", zipfile.ZIP_STORED)
-        archive.writestr("Contents/header.xml", "<hh:head/>")
+        archive.writestr("Contents/header.xml", head)
         for i, xml in enumerate(sections):
             archive.writestr(f"Contents/section{i}.xml", xml)
         for name, data in (extra or {}).items():

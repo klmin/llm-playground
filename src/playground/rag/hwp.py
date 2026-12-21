@@ -10,7 +10,10 @@ HWPX (KS X 6101, OWPML)
     zip 안의 Contents/section0.xml..에 문단(p) → 글(run/t), 표(tbl) → 행(tr) → 칸(tc) → subList
 
 - 머리말·꼬리말은 쪽마다 반복되는 글이라 뺀다
-- 문단 모양(개요 수준)은 읽지 않는다. 제목을 "# "로 바꾸는 것은 DOCX만 한다
+- 제목: 첫 구역 앞쪽 본문 문단의 글자 크기(글자 모양)를 보고 본문보다 확실히 큰 문단을 "# 제목"으로
+  (readers.find_title, PDF와 같은 규칙). 참조 따라가기가 문서 이름을 알아보는 데 쓴다.
+  HWP는 DocInfo의 글자 모양(CHAR_SHAPE)과 문단의 글자 모양 위치(PARA_CHAR_SHAPE),
+  HWPX는 header.xml의 charPr과 run의 charPrIDRef. 문단 모양(개요 수준)은 읽지 않는다
 - 배포용 문서(본문을 암호화해 ViewText에 둔 것), 암호 문서, 압축이 중간에 끊긴 본문은 Unreadable
 - 레코드를 트리로 모으지 않고 순서대로 한 번 지나며 글을 낸다(_Walker). 빈 레코드 수십만 개짜리
   본문도 메모리에 쌓이지 않는다
@@ -25,15 +28,25 @@ import sys
 import zipfile
 import zlib
 from array import array
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from playground.rag.chunking import Page
-from playground.rag.readers import Blocks, Limits, Unreadable, check_unzipped
+from playground.rag.readers import (
+    Blocks,
+    Limits,
+    Run,
+    Unreadable,
+    check_unzipped,
+    find_title,
+    mark_title,
+)
 
 # 레코드 태그 (HWPTAG_BEGIN = 0x10 기준)
 PARA_HEADER, PARA_TEXT, CTRL_HEADER, LIST_HEADER, TABLE = 0x42, 0x43, 0x47, 0x48, 0x4D
+CHAR_SHAPE, PARA_CHAR_SHAPE = 0x15, 0x44  # DocInfo의 글자 모양, 문단의 글자 모양 위치
 
 # FileHeader 속성 비트
 COMPRESSED, PASSWORD, DISTRIBUTION = 1, 2, 4
@@ -45,6 +58,7 @@ _BREAKS = {"lineBreak": "\n", "tab": " "}  # HWPX 글 속의 빈 요소
 
 Out = Callable[[str], None]
 _TOO_BIG = "풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)"
+TITLE_PARAGRAPHS = 20  # 제목·본문 크기를 볼 첫 구역 앞쪽 문단 수 (글이 있는 본문 문단만 센다)
 
 
 def read_hwp(path: Path, limits: Limits) -> list[Page]:
@@ -66,20 +80,69 @@ def read_hwp(path: Path, limits: Limits) -> list[Page]:
         if not sections:
             raise Unreadable("본문(BodyText)이 없습니다")
         unzipped = 0
-        for name in sections:
+
+        def stream(name: str) -> bytes:
+            nonlocal unzipped
             budget = limits.max_unzipped - unzipped
             if flags & COMPRESSED:
                 data = _inflate(ole.openstream(name).read(), budget)
-            else:  # 압축하지 않은 본문은 읽기 전에 스트림 크기로 본다
+            else:  # 압축하지 않은 스트림은 읽기 전에 크기로 본다
                 if ole.get_size(name) > budget:
                     raise Unreadable(_TOO_BIG)
                 data = ole.openstream(name).read()
             unzipped += len(data)
+            return data
+
+        sizes = _char_sizes(stream("DocInfo")) if ole.exists("DocInfo") else []
+        runs: list[Run] = []
+        for n, name in enumerate(sections):
+            data = stream(name)
             walker = _Walker(blocks)
             for record in _records(data):
                 walker.feed(*record)
             walker.finish()
-    return [blocks.page()]
+            if n == 0:
+                runs = _hwp_runs(data, sizes)
+    return [_titled(blocks, runs)]
+
+
+def _titled(blocks: Blocks, runs: list[Run]) -> Page:
+    """앞쪽 문단(Run) 중 글자가 본문보다 확실히 큰 문단이 있으면 그것을 "# 제목"으로"""
+    page = blocks.page()
+    title = find_title(runs, sep=" ")
+    return Page(mark_title(page.text, title)) if title else page
+
+
+def _char_sizes(info: bytes) -> list[float]:
+    """DocInfo의 글자 모양 번호(순서) → 기준 크기(pt). 글자 모양 레코드에서 글꼴 번호(2×7)·
+    장평·자간·상대 크기·글자 위치(1×7씩) 뒤 42바이트째에 기준 크기(1/100pt)가 있다"""
+    return [
+        struct.unpack_from("<i", data, 42)[0] / 100 if len(data) >= 46 else 0.0
+        for tag, _, data in _records(info)
+        if tag == CHAR_SHAPE
+    ]
+
+
+def _hwp_runs(data: bytes, sizes: list[float]) -> list[Run]:
+    """구역 앞쪽 본문 문단(개체 밖, 깊이 0)마다 글과 그 문단에서 글자를 가장 많이 차지한 크기.
+    문단의 글자 모양은 (시작 위치, 글자 모양 번호) 쌍으로 PARA_TEXT 뒤에 온다"""
+    runs: list[Run] = []
+    text, units = "", 0
+    for tag, level, record in _records(data):
+        if len(runs) == TITLE_PARAGRAPHS:
+            break
+        if tag == PARA_HEADER and level == 0:
+            text, units = "", 0  # 빈 문단은 PARA_TEXT 없이 글자 모양만 있다
+        elif tag == PARA_TEXT and level == 1:
+            text, units = _clean(_para_text(record, len(record))[0]), len(record) // 2
+        elif tag == PARA_CHAR_SHAPE and level == 1 and text:
+            pairs = list(struct.iter_unpack("<II", record[: len(record) // 8 * 8]))
+            weight: Counter[float] = Counter()
+            for (start, shape), (end, _) in zip(pairs, [*pairs[1:], (units, 0)], strict=True):
+                weight[sizes[shape] if shape < len(sizes) else 0.0] += max(end - start, 0)
+            if weight:
+                runs.append(Run(text, max(weight, key=weight.__getitem__)))
+    return runs
 
 
 def _sections(streams: list[list[str]]) -> list[str]:
@@ -245,9 +308,46 @@ def read_hwpx(path: Path, limits: Limits) -> list[Page]:
         # 엔티티를 펼치지 않고(billion laughs) 외부 문서를 가져오지 않는다
         parser = etree.XMLParser(resolve_entities=False, no_network=True)
         reader = _Hwpx(blocks)
-        for name in sections:
-            reader.paragraphs(etree.fromstring(archive.read(name), parser), blocks.add)
-    return [blocks.page()]
+        runs: list[Run] = []
+        for n, name in enumerate(sections):
+            root = etree.fromstring(archive.read(name), parser)
+            reader.paragraphs(root, blocks.add)
+            if n == 0 and "Contents/header.xml" in archive.namelist():
+                head = etree.fromstring(archive.read("Contents/header.xml"), parser)
+                runs = _hwpx_runs(root, _hwpx_sizes(head))
+    return [_titled(blocks, runs)]
+
+
+def _hwpx_sizes(head) -> dict[str, float]:
+    """header.xml의 글자 모양 번호(charPr id) → 기준 크기(height, 1/100pt)"""
+    sizes: dict[str, float] = {}
+    for shape in head.iter():
+        if _local(shape) == "charPr" and (key := shape.get("id")) is not None:
+            try:
+                sizes[key] = float(shape.get("height", "")) / 100
+            except ValueError:
+                sizes[key] = 0.0
+    return sizes
+
+
+def _hwpx_runs(section, sizes: dict[str, float]) -> list[Run]:
+    """구역 앞쪽 본문 문단마다 글과 그 문단에서 글자를 가장 많이 차지한 크기 (HWP와 같다)"""
+    runs: list[Run] = []
+    for p in section:
+        if len(runs) == TITLE_PARAGRAPHS:
+            break
+        if _local(p) != "p":
+            continue
+        weight: Counter[float] = Counter()
+        pieces: list[str] = []
+        for run in p:
+            if _local(run) == "run":
+                piece = "".join(_hwpx_text(t) for t in run if _local(t) == "t")
+                pieces.append(piece)
+                weight[sizes.get(run.get("charPrIDRef", ""), 0.0)] += len(piece)
+        if text := _clean("".join(pieces)):
+            runs.append(Run(text, max(weight, key=weight.__getitem__)))
+    return runs
 
 
 def _local(element) -> str:
