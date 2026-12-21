@@ -318,6 +318,17 @@ def test_HWP_개체_안의_같은_글도_제목_앞의_글로_센다(tmp_path):
     assert text_of(path) == f"# 적용 대상\n적용 대상\n\n{BODY.strip()}"
 
 
+def test_HWP_문단_안_줄_바꿈이_있어도_제목_자리를_맞게_찾는다(tmp_path):
+    small = para(0, "적용 대상\n안내 문구", shapes=[(0, 0)])
+    big = para(0, "적용 대상", shapes=[(0, 1)])
+    far = small + para(0, BODY, shapes=[(0, 0)]) * 9 + big
+    path = write_hwp(tmp_path / "a.hwp", [far], info=doc_info(1000, 2000))
+    assert text_of(path).startswith("적용 대상\n안내 문구\n\n본문")
+    near = small + para(0, BODY, shapes=[(0, 0)]) + big
+    path = write_hwp(tmp_path / "b.hwp", [near], info=doc_info(1000, 2000))
+    assert text_of(path) == f"# 적용 대상\n적용 대상\n안내 문구\n\n{BODY.strip()}"
+
+
 def test_HWP_글자_모양_레코드가_없는_문단에_다른_문단의_글자_모양을_쓰지_않는다(tmp_path):
     bare = para(0, "출장 규정")  # PARA_CHAR_SHAPE가 없다
     empty = record(PARA_HEADER, 0, b"\x00" * 22) + record(

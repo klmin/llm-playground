@@ -149,7 +149,7 @@ def test_제목은_본문보다_확실히_큰_글자로_처음_이어진_조각�
         Run("본문 " * 20, 10),
         Run("다른 큰 글자", 18),
     ]
-    assert readers.find_title(runs) == Title("출장 규정")
+    assert readers.find_title(runs) == Title("출장 규정", offset=len("사내규정집"))
     paragraphs = [Run("출장", 18), Run("규정", 18), Run("본문 " * 20, 10)]
     assert readers.find_title(paragraphs, sep=" ") == Title("출장 규정")  # 한글 문서는 문단 단위
 
@@ -173,31 +173,41 @@ def test_본문_크기는_글자_수가_가장_많은_크기다():
 
 def test_제목_줄을_찾아_맨_앞에_제목_표시를_둔다():
     text = "사내 규정집\n\n출장\n규정\n본문 첫 줄"
-    assert readers.mark_title(text, Title("출장 규정")) == "# 출장 규정\n사내 규정집\n\n본문 첫 줄"
+    title = Title("출장 규정", offset=len("사내규정집"))
+    assert readers.mark_title(text, title) == "# 출장 규정\n사내 규정집\n\n본문 첫 줄"
     # 띄어쓰기가 달라도 같은 줄로 본다
     assert readers.mark_title("출장규정\n본문", Title("출장 규정")) == "# 출장 규정\n본문"
 
 
-def test_앞쪽_본문에_제목과_같은_글이_있으면_그만큼_건너뛴_줄이_제목이다():
+def test_제목_줄은_제목_앞_글의_글자_수가_같은_자리에서만_찾는다():
+    # 조각은 글을 낸 순서대로다. 앞쪽 본문에 같은 글이 있어도 그 줄은 제목 줄이 아니다
     runs = [Run("적용 대상", 10), Run("본문 " * 20, 10), Run("적용 대상", 20)]
     title = readers.find_title(runs, sep=" ")
-    assert title == Title("적용 대상", earlier=1)
-    text = "적용 대상\n본문\n적용 대상"
-    assert readers.mark_title(text, title) == "# 적용 대상\n적용 대상\n본문"
-    # 건너뛰고 나면 제목 줄이 앞쪽 줄 밖이면 그대로 둔다
-    far = "적용 대상\n" + "본문\n" * readers.TITLE_SEARCH_LINES + "적용 대상"
-    assert readers.mark_title(far, title) == far
-
-    # 크기를 모르는 조각(머리글 등)도 글에는 있으므로 센다
+    assert title == Title("적용 대상", offset=len("적용대상") + len("본문") * 20)
+    text = "적용 대상\n" + "본문 " * 20 + "\n적용 대상"
+    assert readers.mark_title(text, title) == "# 적용 대상\n적용 대상\n" + ("본문 " * 20).strip()
+    # 크기를 모르는 조각(머리글·글상자)도 글에는 있으므로 자리에 넣는다
     unknown = [Run("적용 대상", 0), Run("본문 " * 20, 10), Run("적용 대상", 20)]
-    assert readers.find_title(unknown) == Title("적용 대상", earlier=1)
-    # 제목을 품은 긴 글은 같은 글이 아니다 (줄 전체로 맞춘다)
-    runs = [Run("출장 규정 안내", 10), Run("출장 규정", 20), Run("본문 " * 20, 10)]
-    runs.append(Run("출장 규정", 10))
-    title = readers.find_title(runs)
-    assert title == Title("출장 규정", earlier=0)
-    text = "출장 규정 안내\n출장 규정\n본문\n출장 규정"
-    assert readers.mark_title(text, title) == "# 출장 규정\n출장 규정 안내\n본문\n출장 규정"
+    assert readers.find_title(unknown) == title
+    # 그 자리의 줄이 앞쪽 줄 밖이면 그대로 둔다
+    far = "적용 대상\n" + "본문\n" * readers.TITLE_SEARCH_LINES + "적용 대상"
+    assert readers.mark_title(far, Title("적용 대상", offset=len(_squash(far)) - 4)) == far
+    # 문단 안의 줄 바꿈이나 제목을 품은 긴 글이 앞에 있어도 자리는 글자 수로 정해진다
+    lines = "적용 대상\n안내 문구\n적용 대상 안내\n적용 대상\n본문"
+    title = Title("적용 대상", offset=len("적용대상안내문구적용대상안내"))
+    marked = "# 적용 대상\n적용 대상\n안내 문구\n적용 대상 안내\n본문"
+    assert readers.mark_title(lines, title) == marked
+
+
+def test_제목_자리에_제목_줄이_없으면_글을_그대로_둔다():
+    # 자리가 줄 가운데이거나(조각 순서와 글 순서가 어긋남) 그 자리의 줄이 제목이 아니다
+    text = "가나 적용 대상\n본문"
+    assert readers.mark_title(text, Title("적용 대상", offset=2)) == text
+    assert readers.mark_title(text, Title("본문", offset=0)) == text
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
 
 
 def test_제목_줄을_찾지_못하면_글을_그대로_둔다():

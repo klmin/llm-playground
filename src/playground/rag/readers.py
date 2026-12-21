@@ -223,11 +223,11 @@ TITLE_SEARCH_LINES = 8  # 제목을 찾을 앞쪽 줄 수 (머리글 아래에 �
 
 @dataclass(frozen=True)
 class Title:
-    """알아본 제목. earlier는 제목 조각 앞에 제목과 똑같은 (작은 글자) 조각이 나온 횟수로,
-    글에서 제목 줄을 찾을 때 그만큼 건너뛴다 (앞쪽 본문의 같은 글을 제목으로 바꾸지 않게)"""
+    """알아본 제목. offset은 제목 앞 글의 글자 수(공백 제외)로, 글에서 제목 줄을 이 자리에서만
+    찾는다 (앞쪽 본문·글상자에 같은 글이 있어도 그 줄을 제목으로 바꾸지 않게)"""
 
     text: str
-    earlier: int = 0
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -258,37 +258,39 @@ def find_title(runs: list[Run], sep: str = "") -> Title | None:
     title = " ".join(sep.join(r.text for r in parts).split())
     if len(title) > TITLE_MAX_CHARS:
         return None
-    # 앞쪽에서 조각 전체가 제목과 같은 것만 센다. mark_title이 줄 전체로 맞추므로,
-    # "출장 규정 안내"처럼 제목을 품은 긴 글은 세지 않는다
-    key = "".join(title.split())
-    return Title(title, sum("".join(r.text.split()) == key for r in shown[:start]))
+    return Title(title, sum(len(_squash(r.text)) for r in shown[:start]))
 
 
 def mark_title(text: str, title: Title) -> str:
     """앞쪽 줄에서 제목을 이루는 줄들(공백을 빼고 비교)을 찾아 빼고 맨 앞에 "# 제목"을 둔다.
-    앞쪽 본문에 같은 글이 있으면(title.earlier) 그만큼 건너뛴 것이 제목 줄이다.
-    못 찾으면 그대로 (엉뚱한 글에 제목을 붙이지 않는다)"""
-    target = "".join(title.text.split())
+    제목 조각은 글을 낸 순서대로 모은 것이라, 앞 글의 글자 수(title.offset)가 같은 자리에서
+    시작하는 줄들만 제목 줄이다. 못 찾으면 그대로 (엉뚱한 글에 제목을 붙이지 않는다)"""
+    target = _squash(title.text)
     lines = text.splitlines()
     filled = [i for i, line in enumerate(lines) if line.strip()][:TITLE_SEARCH_LINES]
-    skip = title.earlier
+    seen = 0  # filled[n] 앞 글의 글자 수 (공백 제외)
     for n, start in enumerate(filled):
-        joined = ""
-        for end in filled[n:]:
-            joined += "".join(lines[end].split())
-            if joined == target:
-                if skip == 0:
+        if seen == title.offset:
+            joined = ""
+            for end in filled[n:]:
+                joined += _squash(lines[end])
+                if joined == target:
                     after = end + 1
                     # 가운데 줄을 빼면 앞뒤 빈 줄이 겹친다
                     if 0 < start and after < len(lines) and not lines[start - 1].strip():
                         after += not lines[after].strip()
                     rest = lines[:start] + lines[after:]
                     return f"# {title.text}\n" + "\n".join(rest).strip()
-                skip -= 1
-                break
-            if not target.startswith(joined):
-                break
+                if not target.startswith(joined):
+                    break
+        seen += len(_squash(lines[start]))
+        if seen > title.offset:
+            break
     return text
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
 
 
 EDGE_LINES = 2  # 쪽 위·아래에서 머리글·바닥글로 볼 줄 수
