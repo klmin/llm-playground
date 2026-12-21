@@ -141,7 +141,7 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         drawn: list[Drawn] = []
         page.extract_text(space_width=WORD_SPACE, visitor_text=_drawn_visitor(drawn))
         drawn = _in_reading_order(drawn)
-        text = _tidy("".join(d.run.text for d in drawn))
+        text = _tidy(_join(drawn))
         total += len(text)
         _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
         if text:
@@ -164,7 +164,7 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
 # 1000)라 문턱이 475가 되어 낱말 사이 간격(공백 글자 폭, 약 317)을 놓치고 "모든직원은"처럼 붙인다.
 # 그래서 모든 글꼴의 공백 폭을 pypdf가 처음에 쓰는 250(문턱 119, 라틴 글꼴의 공백 폭 250~278과
 # 비슷)으로 정한다. 대가로 코드 32인 글자도 폭이 250으로 잡혀 덩이 끝 위치가 짧아지고, 다음
-# 덩이(따로 그린 문장부호·숫자) 앞에 공백이 생긴다. 문장부호 앞의 것은 _tidy가 뺀다
+# 덩이(따로 그린 문장부호·숫자) 앞에 공백이 생긴다. 문장부호 앞의 것은 _join이 뺀다
 WORD_SPACE = 250
 
 
@@ -199,17 +199,36 @@ def _in_reading_order(drawn: list[Drawn]) -> list[Drawn]:
     """읽는 순서 밖에서 그린 공백 조각을 뺀다. LibreOffice는 한 줄의 공백 글자를 따로 모아 오른쪽
     자리에 먼저 그리고 줄 앞으로 돌아가 글자를 그려서, 그린 순서대로 이으면 공백이 줄 앞이나 숫자
     뒤("1   년에")에 몰린다. 낱말 사이는 TJ 간격으로 이미 띄웠으므로(WORD_SPACE), 같은 줄의 다음
-    글이 그보다 오른쪽에서 시작하지 않는 공백 조각만 뺀다. 차례대로 그린 공백은 다음 글이 공백
-    폭만큼 오른쪽에서 시작하므로 남는다"""
+    글이 그보다 왼쪽에서 시작하는 공백 조각만 뺀다. 차례대로 그린 공백은 남는다. pypdf는 한 BT
+    안의 Tj가 나아간 거리를 조각 자리에 더하지 않아, 차례대로 그린 공백과 다음 글이 같은 자리로
+    오기도 한다"""
     kept: list[Drawn] = []
     after: Drawn | None = None  # 뒤에 오는 첫 글 조각
     for d in reversed(drawn):
         if d.run.text.strip():
             after = d
-        elif "\n" not in d.run.text and after and after.height == d.height and after.x <= d.x:
+        elif "\n" not in d.run.text and after and after.height == d.height and after.x < d.x:
             continue
         kept.append(d)
     return kept[::-1]
+
+
+def _join(drawn: list[Drawn]) -> str:
+    """조각을 잇되, 한글 뒤에 따로 그린 닫는 문장부호 조각 앞의 공백은 뺀다. 이 공백은 원문이
+    아니라 WORD_SPACE의 대가로 앞 조각의 끝을 짧게 잡아 생긴다("아니다 ."). 한 조각 안의 공백이나
+    한글 뒤가 아닌 자리("cd ..")는 원문일 수 있어 그대로 둔다"""
+    parts: list[str] = []
+    for d in drawn:
+        text = d.run.text
+        if CLOSING.fullmatch(text.strip(" ")) and parts and HANGUL_END.search(parts[-1]):
+            parts[-1] = parts[-1].rstrip(" ")
+            text = text.lstrip(" ")
+        parts.append(text)
+    return "".join(parts)
+
+
+CLOSING = re.compile(r"[.,:;!?)\]}]+")
+HANGUL_END = re.compile(r"[가-힣] *$")
 
 
 def _hide_running(drawn: list[Drawn], running: set[str]) -> list[Run]:
@@ -468,13 +487,9 @@ def _heading_mark(style: str) -> str:
 
 
 def _tidy(text: str) -> str:
-    """PDF 글자 층의 흔한 잡음 정리: 글꼴이 바뀌는 자리에 생기는 겹친 공백, 줄 끝 공백, 따로 그린
-    닫는 문장부호 앞의 공백 (WORD_SPACE). 가운뎃점은 양쪽을 띄워 쓰기도 해서 남긴다"""
+    """PDF 글자 층의 흔한 잡음 정리: 글꼴이 바뀌는 자리에 생기는 겹친 공백, 줄 끝 공백"""
     lines = (re.sub(r"[ \t ]+", " ", line).strip() for line in text.splitlines())
-    return CLOSING_SPACE.sub("", "\n".join(lines)).strip()
-
-
-CLOSING_SPACE = re.compile(r" +(?=[.,:;!?)\]}])")
+    return "\n".join(lines).strip()
 
 
 def _hwp(path: Path, limits: Limits) -> list[Page]:

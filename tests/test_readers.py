@@ -36,10 +36,18 @@ def test_PDF_글자의_겹친_공백과_줄_끝_공백을_정리한다():
     assert readers._tidy(raw) == "1 박에 10 만 원\n\n다음 줄"
 
 
-def test_PDF_닫는_문장부호_앞의_공백은_빼고_가운뎃점_양쪽은_남긴다():
-    # 따로 그린 문장부호는 앞 덩이의 끝을 짧게 잡아 공백이 붙어 나온다 (WORD_SPACE)
-    raw = "아니다 . 커피 , 차 (예시 ) 끝 !\n규정집 · 인사총무팀"
-    assert readers._tidy(raw) == "아니다. 커피, 차 (예시) 끝!\n규정집 · 인사총무팀"
+def test_PDF_한글_뒤에_따로_그린_닫는_문장부호_앞의_공백만_뺀다():
+    # 따로 그린 문장부호는 앞 조각의 끝을 짧게 잡아 공백이 붙어 나온다 (WORD_SPACE)
+    pieces = ["아니다", " .", "\n커피 ", ",", " 차 (예시", " )", " · ", "인사총무팀"]
+    # 원문일 수 있는 공백: 한 조각 안("pip install ."), 한글 뒤가 아닌 자리("cd ..")
+    pieces += ["\n그리고", " ...", "\npip install .", "\ncd", " ..", " [ -f config", " ]"]
+    # 문장부호만 그린 조각이 아니거나, 앞 조각이 한글로 끝나지 않으면 그대로
+    pieces += ["\n비용", " 항목.", "\n예시 RAG", " ."]
+    drawn = [D(Run(text, 10), 0, 0) for text in pieces]
+    assert readers._join(drawn) == (
+        "아니다.\n커피, 차 (예시) · 인사총무팀\n그리고...\npip install .\ncd .. [ -f config ]"
+        "\n비용 항목.\n예시 RAG ."
+    )
 
 
 HANDBOOK_PDF = Path(__file__).parent / "fixtures" / "handbook.pdf"
@@ -124,6 +132,12 @@ def write_wide_space_pdf(path: Path, content: str) -> Path:
     return path
 
 
+def test_PDF_한_BT_안에서_글꼴을_다시_정하며_차례대로_그린_공백은_남긴다(tmp_path):
+    # pypdf는 Tf마다 조각을 내보내지만 Tj가 나아간 거리를 자리에 더하지 않아 셋 다 x가 같다
+    content = "BT /F1 10 Tf 20 150 Td (Travel) Tj /F1 10 Tf ( ) Tj /F1 10 Tf (policy) Tj ET"
+    assert read(write_text_pdf(tmp_path / "a.pdf", content))[0].text == "Travel policy"
+
+
 def test_PDF_코드_32의_폭이_넓은_글꼴에서도_TJ_간격을_띄어쓰기로_본다(tmp_path):
     # 공백 폭을 코드 32의 폭(1000)으로 잡으면 공백 글자 폭(317)만큼의 간격을 놓친다
     pdf = write_wide_space_pdf(
@@ -155,7 +169,7 @@ def test_읽는_순서_밖에서_그린_공백_조각만_뺀다():
         D(Run("1", 11), 300, 95),
         D(Run("   ", 11), 300, 140),
         D(Run("년에", 11), 300, 100),
-        D(Run(" ", 11), 300, 120),  # 다음 글이 같은 자리에서 시작해도 순서 밖이다
+        D(Run(" ", 11), 300, 120),  # 같은 자리: 한 BT 안에서 차례대로 그린 공백일 수 있다
         D(Run("한 번", 11), 300, 120),
         D(Run(" \n", 11), 300, 150),  # 줄을 바꾸는 조각은 남긴다
         D(Run("  ", 11), 280, 60),  # 다음 줄의 글: 높이가 다르면 남긴다
@@ -164,7 +178,7 @@ def test_읽는_순서_밖에서_그린_공백_조각만_뺀다():
     ]
     kept = readers._in_reading_order(drawn)
     assert [d.run.text for d in kept] == [
-        "모든 직원은", " ", "1", "년에", "한 번", " \n", "  ", "받는다", "  "
+        "모든 직원은", " ", "1", "년에", " ", "한 번", " \n", "  ", "받는다", "  "
     ]
 
 
