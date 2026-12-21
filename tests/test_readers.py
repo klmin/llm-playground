@@ -7,10 +7,12 @@ from pathlib import Path
 import pytest
 from docx import Document
 from pypdf import PageObject, PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from playground.rag import readers
 from playground.rag.chunking import Page, chunk_pages
 from playground.rag.readers import MB, Limits, Unreadable, read
+from playground.rag.references import doc_title
 
 TRAVEL_PDF = Path(__file__).parent / "fixtures" / "travel.pdf"
 
@@ -36,12 +38,201 @@ def test_PDF_쪽마다_되풀이되는_머리글_바닥글은_처음_한_번만_
     assert [p.number for p in pages] == [1, 2, 3]
     joined = "".join("".join(p.text.split()) for p in pages)
     assert joined.count("사내규정집·인사총무팀") == 1 and joined.count("대외비-") == 1
-    assert pages[0].text.startswith("사내규정집") and pages[0].text.endswith("대외비- 1 -")
+    assert pages[0].text.startswith("# 신입안내서(연습용예시문서)\n사내규정집")
+    assert pages[0].text.endswith("대외비- 1 -")
     assert pages[1].text.startswith("장비") and pages[2].text.startswith("수습")
 
 
+def test_PDF_첫_쪽의_큰_글자를_제목으로_알아본다():
+    # 참조 따라가기가 이 제목으로 문서 이름을 알아본다
+    assert doc_title(read(HANDBOOK_PDF)[0].text) == "신입안내서"
+
+
+def write_text_pdf(path: Path, *contents: str) -> Path:
+    """contents(쪽마다 PDF 그리기 명령)를 Helvetica 글꼴 F1로 그린 PDF"""
+    writer = PdfWriter()
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    fonts = DictionaryObject({NameObject("/F1"): writer._add_object(font)})
+    for content in contents:
+        page = writer.add_blank_page(width=300, height=300)
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): fonts})
+        stream = DecodedStreamObject()
+        stream.set_data(content.encode())
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    writer.write(path)
+    return path
+
+
+def test_PDF_글자_크기는_글꼴_크기에_글자_행렬과_변환_행렬의_배율을_곱한_값이다(tmp_path):
+    # 글꼴 크기 1 × 글자 행렬 10배 × 변환 행렬 2배 = 20pt. 본문은 10pt
+    content = (
+        "q 2 0 0 2 0 0 cm BT /F1 1 Tf 10 0 0 10 10 120 Tm (Travel Policy) Tj ET Q "
+        "BT /F1 10 Tf 20 150 Td (Body text of the travel policy.) Tj "
+        "0 -14 Td (More body text for the weight.) Tj ET"
+    )
+    text = read(write_text_pdf(tmp_path / "a.pdf", content))[0].text
+    assert text.startswith("# Travel Policy\n")
+
+
+def test_PDF_회전된_글자도_두_행렬을_합성한_세로_배율로_크기를_잰다():
+    drawn: list[readers.Drawn] = []
+    visit = readers._size_visitor(drawn)
+    # 글자 행렬이 90도 돌아 세로 벡터가 (-1, 0)이 되면 변환 행렬의 세로 2배는 닿지 않는다
+    visit("회전", [1, 0, 0, 2, 0, 0], [0, 1, -1, 0, 0, 0], None, 10)
+    visit("확대", [2, 0, 0, 2, 0, 5], [10, 0, 0, 10, 0, 100], None, 1)
+    assert [d.run.size for d in drawn] == [10.0, 20.0]
+    assert [d.height for d in drawn] == [0.0, 205.0]  # 원점 높이 100 × 2 + 5
+
+
+def test_PDF_머리글과_같은_글이라도_가장자리가_아닌_큰_글자는_제목이다(tmp_path):
+    header = "BT /F1 9 Tf 20 280 Td (Travel Policy) Tj ET "
+    lines = "".join(f"BT /F1 10 Tf 20 {y} Td (Line about {w}.) Tj ET " for y, w in [
+        (150, "hotels"), (136, "trains"), (122, "meals")
+    ])
+    first = header + "BT /F1 10 Tf 20 260 Td (Draft) Tj ET "
+    first += "BT /F1 18 Tf 20 230 Td (Travel Policy) Tj ET " + lines
+    rest = [header + f"BT /F1 10 Tf 20 150 Td (Page {w}.) Tj ET " for w in ("two", "three")]
+    text = read(write_text_pdf(tmp_path / "a.pdf", first, *rest))[0].text
+    # 첫 줄의 머리글은 남고 넷째 줄의 제목이 "# 제목"이 된다
+    assert text.startswith("# Travel Policy\nTravel Policy\nDraft\nLine about hotels.")
+
+
+def test_PDF_쪽마다_되풀이되는_머리글은_제목보다_커도_제목이_아니다(tmp_path):
+    # 머리글 한 줄도 글꼴이 바뀌는 자리에서 여러 조각으로 그려진다
+    header = "BT /F1 24 Tf 20 270 Td (Company ) Tj /F1 22 Tf (Rules) Tj ET "
+    body = "BT /F1 10 Tf 20 150 Td (Body text about {}.) Tj ET"
+    first = header + "BT /F1 18 Tf 20 230 Td (Travel Policy) Tj ET " + body.format("hotels")
+    rest = [header + body.format(topic) for topic in ("trains", "meals")]
+    pages = read(write_text_pdf(tmp_path / "a.pdf", first, *rest))
+    assert pages[0].text == "# Travel Policy\nCompany Rules\nBody text about hotels."
+    assert [p.text for p in pages[1:]] == ["Body text about trains.", "Body text about meals."]
+
+
+Run, Title = readers.Run, readers.Title
+
+
+def test_머리글_조각은_가장자리에서_이어_붙여_줄과_똑같을_때만_크기_후보에서_뺀다():
+    running = {"사내규정집·인사총무팀", "대외비-#-"}
+    D = readers.Drawn
+    drawn = [
+        D(Run("사내 규정집 ", 9), 280),
+        D(Run("· 인사총무팀", 9), 280),
+        D(Run("초안", 10), 260),
+        D(Run("사내 규정집 · 인사총무팀", 18), 240),  # 머리글과 같은 글이지만 가장자리가 아니다
+        D(Run("규정", 18), 220),  # 머리글 안에 있는 글이지만 머리글 줄은 아니다
+        D(Run("사내 규정집", 9), 40),  # 머리글 앞부분만
+        D(Run("대외비 - 3 -", 9), 20),
+    ]
+    assert readers._hide_running(drawn, running) == [
+        Run("사내 규정집 ", 0),
+        Run("· 인사총무팀", 0),
+        Run("초안", 10),
+        Run("사내 규정집 · 인사총무팀", 18),
+        Run("규정", 18),
+        Run("사내 규정집", 9),
+        Run("대외비 - 3 -", 0),
+    ]
+    assert readers._hide_running(drawn, set()) == [d.run for d in drawn]
+    # 머리글로 시작하는 제목 줄은 줄 전체가 머리글이 아니다
+    drawn = [
+        D(Run("Company", 24), 280),
+        D(Run("Company", 18), 250),
+        D(Run(" Policy", 18), 250),
+        D(Run("본문 " * 20, 10), 200),
+    ]
+    runs = readers._hide_running(drawn, {"Company"})
+    assert runs[0] == Run("Company", 0) and runs[1:] == [d.run for d in drawn[1:]]
+    assert readers.find_title(runs) == Title("Company Policy", offset=len("Company"))
+
+
+def test_제목은_본문보다_확실히_큰_글자로_처음_이어진_조각이다():
+    runs = [
+        Run("사내 규정집", 9),
+        Run("출장", 18),
+        Run(" 규정", 18),
+        Run("본문 " * 20, 10),
+        Run("다른 큰 글자", 18),
+    ]
+    assert readers.find_title(runs) == Title("출장 규정", offset=len("사내규정집"))
+    paragraphs = [Run("출장", 18), Run("규정", 18), Run("본문 " * 20, 10)]
+    assert readers.find_title(paragraphs, sep=" ") == Title("출장 규정")  # 한글 문서는 문단 단위
+
+
+def test_큰_글자가_없거나_너무_길면_제목이_아니다():
+    assert readers.find_title([Run("조금 큰 글자", 11.9), Run("본문 " * 20, 10)]) is None
+    assert readers.find_title([Run("큰 글자", 12), Run("본문 " * 20, 10)]) == Title("큰 글자")
+    long = Run("가" * (readers.TITLE_MAX_CHARS + 1), 20)
+    assert readers.find_title([long, Run("본문 " * 200, 10)]) is None
+    assert readers.find_title([Run("  ", 30), Run("본문", 0)]) is None
+    assert readers.find_title([]) is None
+
+
+def test_본문_크기는_글자_수가_가장_많은_크기다():
+    # 큰 글자 조각이 더 많아도 글자 수가 많은 쪽이 본문이다
+    runs = [Run("가", 20), Run("나", 20), Run("다", 20), Run("본문입니다", 10)]
+    assert readers.find_title(runs) == Title("가나다")
+    # 본문보다 작은 글자만 있으면 제목이 없다
+    assert readers.find_title([Run("주석", 8), Run("본문입니다", 10)]) is None
+
+
+def test_제목_줄을_찾아_맨_앞에_제목_표시를_둔다():
+    text = "사내 규정집\n\n출장\n규정\n본문 첫 줄"
+    title = Title("출장 규정", offset=len("사내규정집"))
+    assert readers.mark_title(text, title) == "# 출장 규정\n사내 규정집\n\n본문 첫 줄"
+    # 띄어쓰기가 달라도 같은 줄로 본다
+    assert readers.mark_title("출장규정\n본문", Title("출장 규정")) == "# 출장 규정\n본문"
+
+
+def test_제목_줄은_제목_앞_글의_글자_수가_같은_자리에서만_찾는다():
+    # 조각은 글을 낸 순서대로다. 앞쪽 본문에 같은 글이 있어도 그 줄은 제목 줄이 아니다
+    runs = [Run("적용 대상", 10), Run("본문 " * 20, 10), Run("적용 대상", 20)]
+    title = readers.find_title(runs, sep=" ")
+    assert title == Title("적용 대상", offset=len("적용대상") + len("본문") * 20)
+    text = "적용 대상\n" + "본문 " * 20 + "\n적용 대상"
+    assert readers.mark_title(text, title) == "# 적용 대상\n적용 대상\n" + ("본문 " * 20).strip()
+    # 크기를 모르는 조각(머리글·글상자)도 글에는 있으므로 자리에 넣는다
+    unknown = [Run("적용 대상", 0), Run("본문 " * 20, 10), Run("적용 대상", 20)]
+    assert readers.find_title(unknown) == title
+    # 그 자리의 줄이 앞쪽 줄 밖이면 그대로 둔다
+    far = "적용 대상\n" + "본문\n" * readers.TITLE_SEARCH_LINES + "적용 대상"
+    assert readers.mark_title(far, Title("적용 대상", offset=len(_squash(far)) - 4)) == far
+    # 문단 안의 줄 바꿈이나 제목을 품은 긴 글이 앞에 있어도 자리는 글자 수로 정해진다
+    lines = "적용 대상\n안내 문구\n적용 대상 안내\n적용 대상\n본문"
+    title = Title("적용 대상", offset=len("적용대상안내문구적용대상안내"))
+    marked = "# 적용 대상\n적용 대상\n안내 문구\n적용 대상 안내\n본문"
+    assert readers.mark_title(lines, title) == marked
+
+
+def test_제목_자리에_제목_줄이_없으면_글을_그대로_둔다():
+    # 자리가 줄 가운데이거나(조각 순서와 글 순서가 어긋남) 그 자리의 줄이 제목이 아니다
+    text = "가나 적용 대상\n본문"
+    assert readers.mark_title(text, Title("적용 대상", offset=2)) == text
+    assert readers.mark_title(text, Title("본문", offset=0)) == text
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
+
+
+def test_제목_줄을_찾지_못하면_글을_그대로_둔다():
+    text = "출장 규정 안내\n본문"
+    assert readers.mark_title(text, Title("출장 규정")) == text  # 줄 일부만 맞으면 제목 줄이 아니다
+    lines = "\n".join(f"줄 {n}" for n in range(readers.TITLE_SEARCH_LINES)) + "\n출장 규정"
+    assert readers.mark_title(lines, Title("출장 규정")) == lines  # 앞쪽 줄에만 제목이 있다
+
+
 def running(*texts: str) -> list[str]:
-    return [p.text for p in readers._strip_running([Page(t, n) for n, t in enumerate(texts, 1)])]
+    return [p.text for p in strip([Page(t, n) for n, t in enumerate(texts, 1)])]
+
+
+def strip(pages: list[Page]) -> list[Page]:
+    return readers._strip_running(pages, readers._running(pages))
 
 
 def test_머리글은_쪽_번호만_달라도_같은_줄로_보고_가장자리에서만_뺀다():
@@ -76,7 +267,7 @@ def test_쪽_번호는_어긋나도_간격이_같고_전체_쪽_수는_쪽마다
     pages = running("본문 가\n1 / 3", "본문 나\n2 / 3", "본문 다\n3 / 3")
     assert pages == ["본문 가\n1 / 3", "본문 나", "본문 다"]
     shifted = [Page(t, n) for n, t in [(2, "가\n- 1 -"), (3, "나\n- 2 -"), (4, "다\n- 3 -")]]
-    assert [p.text for p in readers._strip_running(shifted)] == ["가\n- 1 -", "나", "다"]
+    assert [p.text for p in strip(shifted)] == ["가\n- 1 -", "나", "다"]
 
 
 def test_되풀이가_적거나_쪽이_하나면_그대로_둔다():

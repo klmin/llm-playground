@@ -227,6 +227,22 @@ def test_같은_제목의_문서가_폴더마다_있으면_참조한_청크의_�
     assert "보안팀" in hits[1].text
 
 
+def test_참조_따라가기는_띄어쓰기만_다른_제목도_알아본다(tmp_path):
+    # PDF에서 뽑은 문서는 제목과 본문의 띄어쓰기가 빠져 있기도 하다
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "equip.md").write_text(
+        "# 장비 안내\n\n잃어버리면정보보안규정문서를따른다.", encoding="utf-8"
+    )
+    (docs / "sec.md").write_text("# 정보보안 규정\n\n1시간 안에 보안팀에 신고한다.", "utf-8")
+    ingest(docs)
+
+    plain = store.search("잃어버리면", k=2, mode="keyword", follow_refs=False)
+    assert [h.source.rsplit("/", 1)[-1] for h in plain] == ["equip.md"]
+    hits = store.search("잃어버리면", k=2, mode="keyword")
+    assert [h.source.rsplit("/", 1)[-1] for h in hits] == ["equip.md", "sec.md"]
+
+
 def write_docs(folder, **docs: str) -> None:
     folder.mkdir()
     for name, text in docs.items():

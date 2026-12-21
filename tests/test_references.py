@@ -1,6 +1,12 @@
 """참조 따라가기의 순수 함수 (제목 읽기, 참조 찾기, 결과에 끼워 넣기)."""
 
-from playground.rag.references import doc_title, follow, pick_target, referenced_titles
+from playground.rag.references import (
+    doc_title,
+    follow,
+    pick_target,
+    referenced_titles,
+    title_key,
+)
 from playground.rag.store import Hit
 
 
@@ -30,6 +36,22 @@ def test_짧은_제목이_긴_제목의_끝이면_긴_쪽만_센다():
         "사내 근무 규정"
     ]
     assert referenced_titles("문서 없이 정보보안 규정만", ["정보보안 규정"]) == []
+
+
+def test_띄어쓰기가_달라도_같은_제목으로_본다():
+    # PDF에서 뽑은 글은 낱말 사이 공백이 빠지기도 한다
+    assert title_key(" 출장  규정\n") == "출장규정"
+    assert referenced_titles("출장중주차비는출장규정문서를따른다", ["출장 규정"]) == ["출장 규정"]
+    assert referenced_titles("출장 규정 문서를 따른다", ["출장규정"]) == ["출장규정"]
+    assert referenced_titles("사내근무 규정문서를", ["근무 규정", "사내 근무 규정"]) == [
+        "사내 근무 규정"
+    ]
+    # 긴 제목이 차지한 자리는 띄어쓰기를 뺀 길이다 (바로 뒤의 참조를 건너뛰지 않는다)
+    text = "정보보안업무규정문서출장규정문서를"
+    assert referenced_titles(text, ["정보 보안 업무 규정", "출장 규정"]) == [
+        "정보 보안 업무 규정",
+        "출장 규정",
+    ]
 
 
 PLACES = {"정보보안 규정": "sec.md", "사내 근무 규정": "policy.md", "장비 안내": "equip.md"}

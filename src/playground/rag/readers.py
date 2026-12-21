@@ -32,13 +32,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import groupby, takewhile
 from pathlib import Path
 
 from playground.rag.chunking import Page
@@ -132,42 +134,174 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         raise Unreadable("암호가 걸린 PDF입니다")
     _check("쪽이 너무 많습니다", len(pdf.pages), limits.max_pages, lambda n: f"{n:,}쪽")
     pages: list[Page] = []
+    drawn: list[Drawn] = []  # 첫 쪽의 글 조각과 크기·높이 (제목 알아보기)
     total = 0
     for n, page in enumerate(pdf.pages, start=1):
-        text = _tidy(page.extract_text() or "")
+        visitor = _size_visitor(drawn) if n == 1 else None
+        text = _tidy(page.extract_text(visitor_text=visitor) or "")
         total += len(text)
         _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
         if text:
             pages.append(Page(text, n))
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
-    return _strip_running(pages)
+    running = _running(pages)
+    pages = _strip_running(pages, running)
+    # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
+    runs = _hide_running(drawn, running)
+    if pages and pages[0].number == 1 and (title := find_title(runs)):
+        pages[0] = Page(mark_title(pages[0].text, title), 1)
+    return pages
+
+
+@dataclass(frozen=True)
+class Drawn:
+    """PDF 첫 쪽에 그린 글 조각과 그 높이 (머리글·바닥글 자리를 가린다)"""
+
+    run: Run
+    height: float
+
+
+def _size_visitor(drawn: list[Drawn]) -> Callable[..., None]:
+    def visit(text: str, cm: list[float], tm: list[float], font: object, size: float) -> None:
+        # 실제 크기 = 글꼴 크기 × 글자 공간의 세로 단위 벡터 (0, 1)을 글자 행렬과 현재 변환
+        # 행렬로 차례로 옮긴 길이. 회전·비균등 배율이 섞이면 두 배율을 따로 곱하면 틀린다
+        x, y = tm[2], tm[3]
+        scale = math.hypot(x * cm[0] + y * cm[2], x * cm[1] + y * cm[3])
+        # 쪽에서의 높이 = 글자 원점 (tm[4], tm[5])을 변환 행렬로 옮긴 세로 좌표
+        height = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+        if text.strip():
+            drawn.append(Drawn(Run(text, round(size * scale, 1)), round(height, 1)))
+
+    return visit
+
+
+def _hide_running(drawn: list[Drawn], running: set[str]) -> list[Run]:
+    """첫 쪽 위·아래 가장자리 줄(높이가 같은 이어진 조각들, EDGE_LINES줄씩) 중 줄 전체가
+    머리글·바닥글 줄과 같은 것의 조각들을 크기 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는
+    남아 제목 자리를 셀 때 들어간다). 줄 하나가 글꼴이 바뀌는 자리에서 여러 조각으로 그려지기도
+    해서 줄로 모아 본다. 머리글 안의 낱말이나 머리글로 시작하는 제목("회사" / "회사 규정"),
+    머리글과 같은 글이라도 가장자리가 아닌 자리의 제목은 남는다"""
+    edge = set(_ends(sorted({d.height for d in drawn})))  # 위·아래 끝 줄의 높이
+    runs: list[Run] = []
+    for height, group in groupby(drawn, key=lambda d: d.height):
+        line = [d.run for d in group]
+        if height in edge and _line_key("".join(r.text for r in line)) in running:
+            line = [Run(r.text, 0) for r in line]
+        runs += line
+    return runs
+
+
+# 제목 알아보기: 글자 크기가 본문보다 확실히 큰 앞쪽 글을 제목으로 보고 첫 줄을 "# 제목"으로
+# 바꾼다. 참조 따라가기(references.doc_title)가 문서 이름을 알아보는 방법이 이것뿐이라,
+# 제목 스타일이 있는 DOCX·md와 달리 PDF·한글 문서는 글자 크기로 찾는다
+
+TITLE_SCALE = 1.2  # 본문 크기의 이 배 이상이어야 제목
+TITLE_MAX_CHARS = 100  # 이보다 길면 제목이 아니라 큰 글씨 본문
+TITLE_SEARCH_LINES = 8  # 제목을 찾을 앞쪽 줄 수 (머리글 아래에 있을 수 있다)
+
+
+@dataclass(frozen=True)
+class Title:
+    """알아본 제목. offset은 제목 앞 글의 글자 수(공백 제외)로, 글에서 제목 줄을 이 자리에서만
+    찾는다 (앞쪽 본문·글상자에 같은 글이 있어도 그 줄을 제목으로 바꾸지 않게)"""
+
+    text: str
+    offset: int = 0
+
+
+@dataclass(frozen=True)
+class Run:
+    """글자 크기가 같은 글 조각 (PDF는 그리기 단위, 한글 문서는 문단)"""
+
+    text: str
+    size: float
+
+
+def find_title(runs: list[Run], sep: str = "") -> Title | None:
+    """가장 큰 글자가 본문(글자 수가 가장 많은 크기)의 TITLE_SCALE배 이상이면, 그 크기로 처음
+    이어진 조각들. 아니면 None. 크기가 0인 조각(크기를 모름, 머리글)은 크기 후보에서 빼지만
+    글에는 있으므로 제목 앞의 같은 글로는 센다"""
+    shown = [r for r in runs if r.text.strip()]
+    sized = [r for r in shown if r.size > 0]
+    if not sized:
+        return None
+    weight: Counter[float] = Counter()
+    for r in sized:
+        weight[r.size] += len(r.text)
+    body = max(weight, key=lambda size: (weight[size], -size))
+    top = max(weight)
+    if top < body * TITLE_SCALE:
+        return None
+    start = next(i for i, r in enumerate(shown) if r.size == top)
+    parts = takewhile(lambda r: r.size == top, shown[start:])
+    title = " ".join(sep.join(r.text for r in parts).split())
+    if len(title) > TITLE_MAX_CHARS:
+        return None
+    return Title(title, sum(len(_squash(r.text)) for r in shown[:start]))
+
+
+def mark_title(text: str, title: Title) -> str:
+    """앞쪽 줄에서 제목을 이루는 줄들(공백을 빼고 비교)을 찾아 빼고 맨 앞에 "# 제목"을 둔다.
+    제목 조각은 글을 낸 순서대로 모은 것이라, 앞 글의 글자 수(title.offset)가 같은 자리에서
+    시작하는 줄들만 제목 줄이다. 못 찾으면 그대로 (엉뚱한 글에 제목을 붙이지 않는다)"""
+    target = _squash(title.text)
+    lines = text.splitlines()
+    filled = [i for i, line in enumerate(lines) if line.strip()][:TITLE_SEARCH_LINES]
+    seen = 0  # filled[n] 앞 글의 글자 수 (공백 제외)
+    for n, start in enumerate(filled):
+        if seen == title.offset:
+            joined = ""
+            for end in filled[n:]:
+                joined += _squash(lines[end])
+                if joined == target:
+                    after = end + 1
+                    # 가운데 줄을 빼면 앞뒤 빈 줄이 겹친다
+                    if 0 < start and after < len(lines) and not lines[start - 1].strip():
+                        after += not lines[after].strip()
+                    rest = lines[:start] + lines[after:]
+                    return f"# {title.text}\n" + "\n".join(rest).strip()
+                if not target.startswith(joined):
+                    break
+        seen += len(_squash(lines[start]))
+        if seen > title.offset:
+            break
+    return text
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
 
 
 EDGE_LINES = 2  # 쪽 위·아래에서 머리글·바닥글로 볼 줄 수
 RUNNING_SHARE = 0.6  # 이만큼의 쪽 가장자리에 같은 줄이 나오면 머리글·바닥글
 
 
-def _strip_running(pages: list[Page]) -> list[Page]:
+def _strip_running(pages: list[Page], running: set[str]) -> list[Page]:
     """쪽마다 위·아래 가장자리에 되풀이되는 줄(머리글·바닥글·쪽 번호)을 처음 한 번만 남기고 뺀다.
 
     숫자를 #로 바꾸고 공백을 빼서 줄을 묶되, 숫자는 쪽마다 같거나 쪽 번호와 같은 간격으로
     늘어나야(쪽 번호) 되풀이로 본다. "대외비 - 3 -"는 머리글이고, 쪽마다 둘째 줄에 있는
     "기본급: 3000000원"·"기본급: 4000000원"은 서로 다른 본문이라 남는다.
     가장자리에서만 빼고 본문 가운데의 같은 줄은 남긴다. 처음 나온 것을 남기는 것은 쪽마다
-    되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다"""
+    되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다.
+    running은 _running이 찾은 되풀이 줄"""
+    if not running:
+        return pages
+    seen: set[str] = set()
+    stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
+    return [p for p in stripped if p.text]
+
+
+def _running(pages: list[Page]) -> set[str]:
+    """쪽 가장자리에 RUNNING_SHARE 이상의 쪽에서 되풀이되는 줄들(_line_key 꼴)"""
     found: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)  # 줄 → 쪽 → 그 줄의 숫자
     for page in pages:
         lines = page.text.splitlines()
         for i in _edges(lines):
             found[_line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
     least = max(2, len(pages) * RUNNING_SHARE)
-    running = {key for key, at in found.items() if len(at) >= least and _paged(at)}
-    if not running:
-        return pages
-    seen: set[str] = set()
-    stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
-    return [p for p in stripped if p.text]
+    return {key for key, at in found.items() if len(at) >= least and _paged(at)}
 
 
 def _numbers(line: str) -> tuple[int, ...]:
@@ -190,9 +324,13 @@ def _line_key(line: str) -> str:
 
 
 def _edges(lines: list[str]) -> list[int]:
-    """비어 있지 않은 줄 중 위·아래 EDGE_LINES개의 위치 (짧은 쪽에서도 겹치지 않게)"""
-    filled = [i for i, line in enumerate(lines) if line.strip()]
-    return filled[:EDGE_LINES] + filled[EDGE_LINES:][-EDGE_LINES:]
+    """비어 있지 않은 줄 중 위·아래 EDGE_LINES개의 위치"""
+    return _ends([i for i, line in enumerate(lines) if line.strip()])
+
+
+def _ends[T](items: list[T]) -> list[T]:
+    """위·아래 EDGE_LINES개 (짧은 쪽에서도 겹치지 않게)"""
+    return items[:EDGE_LINES] + items[EDGE_LINES:][-EDGE_LINES:]
 
 
 def _edge_keys(text: str) -> list[str]:

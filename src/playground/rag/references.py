@@ -5,7 +5,9 @@
 가리킨 문서 안에서 질문과 가장 가까운 청크를 찾아 참조 청크 바로 뒤에 넣는다.
 
 문서 이름은 색인된 문서의 제목(첫 줄 "# 제목")에서 얻고, 본문에 "제목 문서"가 나오면
-참조로 본다. 문서 내용이 가리키는 것은 색인 안의 다른 문서뿐이라 검색 범위는 넓어지지 않는다.
+참조로 본다. 띄어쓰기는 보지 않는다: PDF에서 뽑은 글은 낱말 사이 공백이 빠지기도 해서
+("출장규정문서") 제목과 참조가 서로 다르게 띄어 쓰여 있어도 같은 것으로 본다.
+문서 내용이 가리키는 것은 색인 안의 다른 문서뿐이라 검색 범위는 넓어지지 않는다.
 """
 
 from __future__ import annotations
@@ -34,17 +36,26 @@ def doc_title(text: str) -> str:
     return _TRAILING_NOTE.sub("", first[2:]).strip()
 
 
+def title_key(title: str) -> str:
+    """제목을 비교할 때 쓰는 꼴. 띄어쓰기를 뺀다 ("출장 규정" = "출장규정")"""
+    return "".join(title.split())
+
+
 def referenced_titles(text: str, titles: Sequence[str]) -> list[str]:
     """text가 "제목 문서"로 가리키는 제목들. 본문에 나온 순서대로, 중복 없이.
+    띄어쓰기는 보지 않는다.
 
     짧은 제목이 긴 제목의 끝부분이면(예: "근무 규정"과 "사내 근무 규정") 긴 쪽만 센다.
     """
+    flat = title_key(text)
     found: dict[int, str] = {}
-    for t in sorted({t for t in titles if t}, key=len, reverse=True):
-        for m in re.finditer(re.escape(f"{t} 문서"), text):
+    keys = {title_key(t): t for t in titles if title_key(t)}
+    for key in sorted(keys, key=len, reverse=True):
+        t = keys[key]
+        for m in re.finditer(re.escape(f"{key}문서"), flat):
             start = m.start()
             # 이미 더 긴 제목으로 잡힌 자리 안이면 건너뛴다
-            if any(s <= start < s + len(found[s]) for s in found):
+            if any(s <= start < s + len(title_key(found[s])) for s in found):
                 continue
             found[start] = t
     out: list[str] = []

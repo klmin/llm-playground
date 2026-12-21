@@ -10,7 +10,11 @@ HWPX (KS X 6101, OWPML)
     zip 안의 Contents/section0.xml..에 문단(p) → 글(run/t), 표(tbl) → 행(tr) → 칸(tc) → subList
 
 - 머리말·꼬리말은 쪽마다 반복되는 글이라 뺀다
-- 문단 모양(개요 수준)은 읽지 않는다. 제목을 "# "로 바꾸는 것은 DOCX만 한다
+- 제목: 첫 구역 앞쪽 본문 문단의 글자 크기(글자 모양)를 보고 본문보다 확실히 큰 문단을 "# 제목"으로
+  (readers.find_title, PDF와 같은 규칙). 참조 따라가기가 문서 이름을 알아보는 데 쓴다.
+  낸 블록을 그대로 조각으로 남겨(_Output) 글 순서와 조각 순서가 같다.
+  HWP는 DocInfo의 글자 모양(CHAR_SHAPE)과 문단의 글자 모양 위치(PARA_CHAR_SHAPE),
+  HWPX는 header.xml의 charPr과 run의 charPrIDRef. 문단 모양(개요 수준)은 읽지 않는다
 - 배포용 문서(본문을 암호화해 ViewText에 둔 것), 암호 문서, 압축이 중간에 끊긴 본문은 Unreadable
 - 레코드를 트리로 모으지 않고 순서대로 한 번 지나며 글을 낸다(_Walker). 빈 레코드 수십만 개짜리
   본문도 메모리에 쌓이지 않는다
@@ -25,15 +29,26 @@ import sys
 import zipfile
 import zlib
 from array import array
+from bisect import bisect_left
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from playground.rag.chunking import Page
-from playground.rag.readers import Blocks, Limits, Unreadable, check_unzipped
+from playground.rag.readers import (
+    Blocks,
+    Limits,
+    Run,
+    Unreadable,
+    check_unzipped,
+    find_title,
+    mark_title,
+)
 
 # 레코드 태그 (HWPTAG_BEGIN = 0x10 기준)
 PARA_HEADER, PARA_TEXT, CTRL_HEADER, LIST_HEADER, TABLE = 0x42, 0x43, 0x47, 0x48, 0x4D
+CHAR_SHAPE, PARA_CHAR_SHAPE = 0x15, 0x44  # DocInfo의 글자 모양, 문단의 글자 모양 위치
 
 # FileHeader 속성 비트
 COMPRESSED, PASSWORD, DISTRIBUTION = 1, 2, 4
@@ -43,8 +58,37 @@ _CHAR_CONTROLS = {0, 10, 13, *range(24, 32)}
 _SKIPPED_CONTROLS = {b"head", b"foot"}  # 머리말·꼬리말
 _BREAKS = {"lineBreak": "\n", "tab": " "}  # HWPX 글 속의 빈 요소
 
-Out = Callable[[str], None]
+Out = Callable[[str], object]
 _TOO_BIG = "풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다)"
+TITLE_BLOCKS = 20  # 제목·본문 크기를 볼 첫 구역 앞쪽 블록(글이 있는 문단·표 행) 수
+
+
+class _Output:
+    """본문 블록을 내면서 첫 구역 앞쪽 TITLE_BLOCKS개를 제목 알아보기용 조각(Run)으로 남긴다.
+    낸 블록을 그대로 남기므로 조각 순서가 글의 순서와 같다(제목 앞의 같은 글을 정확히 센다).
+    크기는 개체 밖 본문 문단만 주고, 표·글상자·캡션의 글은 크기 0(제목 후보가 아님)이다"""
+
+    def __init__(self, blocks: Blocks) -> None:
+        self.blocks = blocks
+        self.runs: list[Run] = []
+        self.collecting = True
+
+    def add(self, text: str, size: float = 0.0) -> int | None:
+        """블록을 내고, 남겼으면 그 조각의 번호"""
+        self.blocks.add(text)
+        if not self.collecting or len(self.runs) >= TITLE_BLOCKS:
+            return None
+        self.runs.append(Run(text, size))
+        return len(self.runs) - 1
+
+    def resize(self, index: int, size: float) -> None:
+        self.runs[index] = Run(self.runs[index].text, size)
+
+    def titled(self) -> Page:
+        """앞쪽 조각 중 글자가 본문보다 확실히 큰 문단이 있으면 그것을 "# 제목"으로"""
+        page = self.blocks.page()
+        title = find_title(self.runs, sep=" ")
+        return Page(mark_title(page.text, title)) if title else page
 
 
 def read_hwp(path: Path, limits: Limits) -> list[Page]:
@@ -66,20 +110,51 @@ def read_hwp(path: Path, limits: Limits) -> list[Page]:
         if not sections:
             raise Unreadable("본문(BodyText)이 없습니다")
         unzipped = 0
-        for name in sections:
+
+        def stream(name: str) -> bytes:
+            nonlocal unzipped
             budget = limits.max_unzipped - unzipped
             if flags & COMPRESSED:
                 data = _inflate(ole.openstream(name).read(), budget)
-            else:  # 압축하지 않은 본문은 읽기 전에 스트림 크기로 본다
+            else:  # 압축하지 않은 스트림은 읽기 전에 크기로 본다
                 if ole.get_size(name) > budget:
                     raise Unreadable(_TOO_BIG)
                 data = ole.openstream(name).read()
             unzipped += len(data)
-            walker = _Walker(blocks)
-            for record in _records(data):
+            return data
+
+        sizes = _char_sizes(stream("DocInfo")) if ole.exists("DocInfo") else []
+        output = _Output(blocks)
+        for name in sections:
+            walker = _Walker(blocks, output, sizes)
+            for record in _records(stream(name)):
                 walker.feed(*record)
             walker.finish()
-    return [blocks.page()]
+            output.collecting = False  # 제목은 첫 구역에서만 찾는다
+    return [output.titled()]
+
+
+def _char_sizes(info: bytes) -> list[float]:
+    """DocInfo의 글자 모양 번호(순서) → 기준 크기(pt). 글자 모양 레코드에서 글꼴 번호(2×7)·
+    장평·자간·상대 크기·글자 위치(1×7씩) 뒤 42바이트째에 기준 크기(1/100pt)가 있다"""
+    return [
+        struct.unpack_from("<i", data, 42)[0] / 100 if len(data) >= 46 else 0.0
+        for tag, _, data in _records(info)
+        if tag == CHAR_SHAPE
+    ]
+
+
+def _shape_size(record: bytes, shown: list[int], sizes: list[float]) -> float:
+    """문단의 글자 모양 위치(PARA_CHAR_SHAPE: (시작 위치, 글자 모양 번호) 쌍)로 본 문단 크기:
+    글자를 가장 많이 차지한 글자 모양의 크기. 위치는 개체 자리(8칸) 같은 제어 문자까지 센
+    칸이라, 구간마다 실제로 남는 글자(shown: 남는 글자의 원래 위치) 수로 무게를 단다"""
+    pairs = list(struct.iter_unpack("<II", record[: len(record) // 8 * 8]))
+    ends = [start for start, _ in pairs[1:]] + [1 << 32]
+    weight: Counter[float] = Counter()
+    for (start, shape), end in zip(pairs, ends, strict=True):
+        count = bisect_left(shown, end) - bisect_left(shown, start)
+        weight[sizes[shape] if shape < len(sizes) else 0.0] += max(count, 0)
+    return max(weight, key=weight.__getitem__) if weight else 0.0
 
 
 def _sections(streams: list[list[str]]) -> list[str]:
@@ -142,11 +217,15 @@ class _Walker:
     레코드는 부모 바로 뒤에 깊이 + 1로 온다. 표의 칸(LIST_HEADER)과 그 칸의 문단은 표 개체보다
     한 단계 깊은 같은 깊이로 이어지고, 칸 머리에 행 번호가 있다"""
 
-    def __init__(self, blocks: Blocks) -> None:
+    def __init__(self, blocks: Blocks, output: _Output, sizes: list[float]) -> None:
         # 표 칸의 글은 행을 다 모은 뒤에 블록이 되므로 모으는 동안 blocks.hold로 센다.
         # 칸마다 구분자(" | ") 3자를 세어 빈 칸만 아주 많은 표도 상한에 걸린다
         self.blocks = blocks
+        self.output = output
+        self.sizes = sizes
         self.stack: list[_Control] = []
+        # 글자 모양을 기다리는 본문 문단: (남긴 조각 번호, 남는 글자의 원래 위치)
+        self.pending: tuple[int, list[int]] | None = None
 
     def feed(self, tag: int, level: int, data: bytes) -> None:
         while self.stack and self.stack[-1].level >= level:
@@ -154,13 +233,22 @@ class _Walker:
         if any(c.skip for c in self.stack):
             return
         inner = self.stack[-1] if self.stack else None
-        if tag == PARA_TEXT:
+        # 개체 밖 본문 문단은 깊이 0, 그 글·글자 모양은 깊이 1이다 (글상자 같은 개체는
+        # stack에 올리지 않으므로 깊이로 가린다)
+        if tag == PARA_HEADER and level == 0:
+            self.pending = None  # 빈 문단은 PARA_TEXT 없이 글자 모양만 있다
+        elif tag == PARA_TEXT:
             room = self.blocks.room()
             text, whole = _para_text(data, room)
             if not whole:  # 문단 하나가 남은 글자 수보다 길다 → 상한 초과로 거절
                 self.blocks.check(room + 1)
-            if text := _clean(text):
-                self._emit(text)
+            if (text := _clean(text)) and (index := self._emit(text)) is not None:
+                if level == 1:  # 개체 밖 본문 문단: 크기는 뒤따르는 글자 모양으로
+                    self.pending = index, [pos for pos, _ in _visible(_units(data))]
+        elif tag == PARA_CHAR_SHAPE and level == 1 and self.pending:
+            index, shown = self.pending
+            self.output.resize(index, _shape_size(data, shown, self.sizes))
+            self.pending = None
         elif tag == CTRL_HEADER:
             name = data[:4][::-1]  # 개체 이름은 거꾸로 저장된다 (b" lbt" → b"tbl ")
             if name == b"tbl ":
@@ -181,14 +269,15 @@ class _Walker:
         while self.stack:
             self._close(self.stack.pop())
 
-    def _emit(self, text: str) -> None:
-        """가장 안쪽 표의 칸에 넣는다. 표 밖이거나 캡션이면 바깥으로 (캡션은 표 앞의 글)"""
+    def _emit(self, text: str) -> int | None:
+        """가장 안쪽 표의 칸에 넣는다. 표 밖이거나 캡션이면 바깥으로 (캡션은 표 앞의 글).
+        바깥으로 내서 제목 알아보기용으로 남겼으면 그 번호"""
         for control in reversed(self.stack):
             if control.table and control.parts is not None:
                 self.blocks.hold(len(text) + 1)
                 control.parts.append(text)
-                return
-        self.blocks.add(text)
+                return None
+        return self.output.add(text)
 
     def _close(self, control: _Control) -> None:
         if control.table:
@@ -207,25 +296,41 @@ def _end_cell(table: _Control) -> None:
 def _para_text(data: bytes, limit: int) -> tuple[str, bool]:
     """UTF-16LE 문단 글에서 제어 문자를 뺀다. 남길 글이 limit칸을 넘으면 거기서 멈추고
     (글, False)를 돌려준다. 2바이트 배열로 다뤄 큰 문단도 크기의 몇 배만 쓴다"""
+    kept = array("H")
+    for _, unit in _visible(_units(data)):
+        if len(kept) > max(limit, 0):
+            return _decode(kept), False
+        kept.append(unit)
+    return _decode(kept), True
+
+
+def _units(data: bytes) -> array:
     units = array("H")
     units.frombytes(data[: len(data) // 2 * 2])
     if sys.byteorder == "big":
         units.byteswap()
-    kept = array("H")
+    return units
+
+
+def _visible(units: array) -> Iterator[tuple[int, int]]:
+    """글로 남는 칸마다 (원래 위치, 남길 글자). 글자 모양 위치(PARA_CHAR_SHAPE)는 원래 위치로
+    센다. 제어 문자는 빼고(개체 자리는 8칸), 탭·빈칸 제어는 공백, 줄 바꿈은 줄 바꿈으로"""
     i = 0
-    while i < len(units) and len(kept) <= max(limit, 0):
+    while i < len(units):
         unit = units[i]
         if unit >= 32:
-            kept.append(unit)
+            yield i, unit
         elif unit == 9:  # 탭은 8칸짜리 제어지만 글로는 공백이다
-            kept.append(0x20)
+            yield i, 0x20
         elif unit in (10, 30, 31):  # 줄 바꿈, 묶음 빈칸, 고정폭 빈칸
-            kept.append(0x0A if unit == 10 else 0x20)
+            yield i, 0x0A if unit == 10 else 0x20
         i += 1 if unit >= 32 or unit in _CHAR_CONTROLS else 8
-    whole = i >= len(units)
+
+
+def _decode(kept: array) -> str:
     if sys.byteorder == "big":
         kept.byteswap()
-    return kept.tobytes().decode("utf-16-le", errors="replace"), whole
+    return kept.tobytes().decode("utf-16-le", errors="replace")
 
 
 def read_hwpx(path: Path, limits: Limits) -> list[Page]:
@@ -244,10 +349,27 @@ def read_hwpx(path: Path, limits: Limits) -> list[Page]:
             raise Unreadable("본문(section)이 없습니다")
         # 엔티티를 펼치지 않고(billion laughs) 외부 문서를 가져오지 않는다
         parser = etree.XMLParser(resolve_entities=False, no_network=True)
-        reader = _Hwpx(blocks)
+        sizes: dict[str, float] = {}
+        if "Contents/header.xml" in archive.namelist():
+            sizes = _hwpx_sizes(etree.fromstring(archive.read("Contents/header.xml"), parser))
+        output = _Output(blocks)
+        reader = _Hwpx(blocks, output, sizes)
         for name in sections:
-            reader.paragraphs(etree.fromstring(archive.read(name), parser), blocks.add)
-    return [blocks.page()]
+            reader.paragraphs(etree.fromstring(archive.read(name), parser))
+            output.collecting = False  # 제목은 첫 구역에서만 찾는다
+    return [output.titled()]
+
+
+def _hwpx_sizes(head) -> dict[str, float]:
+    """header.xml의 글자 모양 번호(charPr id) → 기준 크기(height, 1/100pt)"""
+    sizes: dict[str, float] = {}
+    for shape in head.iter():
+        if _local(shape) == "charPr" and (key := shape.get("id")) is not None:
+            try:
+                sizes[key] = float(shape.get("height", "")) / 100
+            except ValueError:
+                sizes[key] = 0.0
+    return sizes
 
 
 def _local(element) -> str:
@@ -259,30 +381,40 @@ class _Hwpx:
     """구역 XML의 문단을 본문 순서대로 낸다. 칸·문단의 글은 다 모은 뒤에 블록이 되므로
     모으는 동안 blocks.hold로 세어 큰 칸·문단 하나도 상한에서 멈춘다 (HWP의 _Walker와 같다)"""
 
-    def __init__(self, blocks: Blocks) -> None:
+    def __init__(self, blocks: Blocks, output: _Output, sizes: dict[str, float]) -> None:
         self.blocks = blocks
+        self.output = output
+        self.sizes = sizes
 
-    def paragraphs(self, parent, out: Out) -> None:
-        """parent 바로 아래 문단들. 문단의 글을 먼저 내고 그 안의 표·개체를 뒤에 낸다"""
+    def paragraphs(self, parent, out: Out | None = None) -> None:
+        """parent 바로 아래 문단들. 문단의 글을 먼저 내고 그 안의 표·개체를 뒤에 낸다.
+        out이 없으면 구역 바로 아래 본문 문단이라 글자 크기(글자를 가장 많이 차지한 글자
+        모양의 크기)와 함께 낸다"""
         for p in parent:
             if _local(p) != "p":
                 continue
             text: list[str] = []
+            weight: Counter[float] = Counter()
             objects = []
             with self.blocks.holding():
                 for run in p:
                     if _local(run) != "run":
                         continue
+                    size = self.sizes.get(run.get("charPrIDRef", ""), 0.0)
                     for item in run:
                         if _local(item) == "t":
                             text.append(piece := _hwpx_text(item))
+                            weight[size] += len(piece)
                             self.blocks.hold(len(piece))
                         else:  # 표·글상자·각주·머리말 등. 글이 없는 설정(secPr 등)은 지나간다
                             objects.append(item)
             if joined := _clean("".join(text)):
-                out(joined)
+                if out:
+                    out(joined)
+                else:
+                    self.output.add(joined, max(weight, key=weight.__getitem__))
             for item in objects:
-                self.object(item, out)
+                self.object(item, out or self.output.add)
 
     def object(self, element, out: Out) -> None:
         name = _local(element)

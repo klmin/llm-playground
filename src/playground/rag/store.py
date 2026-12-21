@@ -236,11 +236,11 @@ def _follow_references(
     # 볼 수 없는 문서도 넣어 참조가 원래 가리키는 문서를 정한 뒤에 권한을 본다. 먼저 빼면 같은
     # 제목의 다른 폴더 문서로 대상이 바뀌어 엉뚱한 규정을 근거로 넣는다
     first = col.get(where={"index": 0}, include=["documents", "metadatas"])
-    # 폴더가 다르면 제목이 같은 문서가 여럿일 수 있어 제목마다 목록으로 모은다
+    # 폴더가 다르면 제목이 같은 문서가 여럿일 수 있어 제목마다 목록으로 모은다.
+    # 띄어쓰기만 다른 제목("출장 규정"과 PDF에서 뽑은 "출장규정")은 같은 제목이다
     places: dict[str, list[dict]] = defaultdict(list)
     for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
-        title = references.doc_title(doc)
-        if title:
+        if title := references.title_key(references.doc_title(doc)):
             places[title].append(meta)
     by_path = {_display_path(m): m for metas in places.values() for m in metas}
 
