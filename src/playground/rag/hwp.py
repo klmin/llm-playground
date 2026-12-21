@@ -28,6 +28,7 @@ import sys
 import zipfile
 import zlib
 from array import array
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -125,21 +126,26 @@ def _char_sizes(info: bytes) -> list[float]:
 
 def _hwp_runs(data: bytes, sizes: list[float]) -> list[Run]:
     """구역 앞쪽 본문 문단(개체 밖, 깊이 0)마다 글과 그 문단에서 글자를 가장 많이 차지한 크기.
-    문단의 글자 모양은 (시작 위치, 글자 모양 번호) 쌍으로 PARA_TEXT 뒤에 온다"""
+    문단의 글자 모양은 (시작 위치, 글자 모양 번호) 쌍으로 PARA_TEXT 뒤에 온다. 위치는 개체
+    자리(8칸) 같은 제어 문자까지 센 칸이라, 구간마다 실제로 남는 글자 수로 무게를 단다"""
     runs: list[Run] = []
-    text, units = "", 0
+    text, shown = "", []  # 문단 글, 남는 글자의 원래 위치
     for tag, level, record in _records(data):
         if len(runs) == TITLE_PARAGRAPHS:
             break
         if tag == PARA_HEADER and level == 0:
-            text, units = "", 0  # 빈 문단은 PARA_TEXT 없이 글자 모양만 있다
+            text, shown = "", []  # 빈 문단은 PARA_TEXT 없이 글자 모양만 있다
         elif tag == PARA_TEXT and level == 1:
-            text, units = _clean(_para_text(record, len(record))[0]), len(record) // 2
+            visible = list(_visible(_units(record)))
+            shown = [pos for pos, _ in visible]
+            text = _clean(_decode(array("H", (unit for _, unit in visible))))
         elif tag == PARA_CHAR_SHAPE and level == 1 and text:
             pairs = list(struct.iter_unpack("<II", record[: len(record) // 8 * 8]))
+            ends = [start for start, _ in pairs[1:]] + [1 << 32]
             weight: Counter[float] = Counter()
-            for (start, shape), (end, _) in zip(pairs, [*pairs[1:], (units, 0)], strict=True):
-                weight[sizes[shape] if shape < len(sizes) else 0.0] += max(end - start, 0)
+            for (start, shape), end in zip(pairs, ends, strict=True):
+                count = bisect_left(shown, end) - bisect_left(shown, start)
+                weight[sizes[shape] if shape < len(sizes) else 0.0] += max(count, 0)
             if weight:
                 runs.append(Run(text, max(weight, key=weight.__getitem__)))
     return runs
@@ -270,25 +276,41 @@ def _end_cell(table: _Control) -> None:
 def _para_text(data: bytes, limit: int) -> tuple[str, bool]:
     """UTF-16LE 문단 글에서 제어 문자를 뺀다. 남길 글이 limit칸을 넘으면 거기서 멈추고
     (글, False)를 돌려준다. 2바이트 배열로 다뤄 큰 문단도 크기의 몇 배만 쓴다"""
+    kept = array("H")
+    for _, unit in _visible(_units(data)):
+        if len(kept) > max(limit, 0):
+            return _decode(kept), False
+        kept.append(unit)
+    return _decode(kept), True
+
+
+def _units(data: bytes) -> array:
     units = array("H")
     units.frombytes(data[: len(data) // 2 * 2])
     if sys.byteorder == "big":
         units.byteswap()
-    kept = array("H")
+    return units
+
+
+def _visible(units: array) -> Iterator[tuple[int, int]]:
+    """글로 남는 칸마다 (원래 위치, 남길 글자). 글자 모양 위치(PARA_CHAR_SHAPE)는 원래 위치로
+    센다. 제어 문자는 빼고(개체 자리는 8칸), 탭·빈칸 제어는 공백, 줄 바꿈은 줄 바꿈으로"""
     i = 0
-    while i < len(units) and len(kept) <= max(limit, 0):
+    while i < len(units):
         unit = units[i]
         if unit >= 32:
-            kept.append(unit)
+            yield i, unit
         elif unit == 9:  # 탭은 8칸짜리 제어지만 글로는 공백이다
-            kept.append(0x20)
+            yield i, 0x20
         elif unit in (10, 30, 31):  # 줄 바꿈, 묶음 빈칸, 고정폭 빈칸
-            kept.append(0x0A if unit == 10 else 0x20)
+            yield i, 0x0A if unit == 10 else 0x20
         i += 1 if unit >= 32 or unit in _CHAR_CONTROLS else 8
-    whole = i >= len(units)
+
+
+def _decode(kept: array) -> str:
     if sys.byteorder == "big":
         kept.byteswap()
-    return kept.tobytes().decode("utf-16-le", errors="replace"), whole
+    return kept.tobytes().decode("utf-16-le", errors="replace")
 
 
 def read_hwpx(path: Path, limits: Limits) -> list[Page]:

@@ -255,6 +255,14 @@ def test_HWP_문단의_크기는_글자를_가장_많이_차지한_글자_모양
     assert text_of(path) == f"# 규정\n큰{BODY.strip()}"
 
 
+def test_HWP_문단_크기는_개체_자리_제어_코드가_아닌_남는_글자로_단다(tmp_path):
+    # 첫 8칸(개체 자리)만 20pt이고 보이는 글은 모두 10pt다
+    first = para(0, control_char(11) + "안내 문구", shapes=[(0, 1), (8, 0)])
+    body = first + para(0, BODY, shapes=[(0, 0)])
+    path = write_hwp(tmp_path / "a.hwp", [body], info=doc_info(1000, 2000))
+    assert text_of(path) == f"안내 문구\n\n{BODY.strip()}"
+
+
 def test_HWP_개체_안의_문단은_제목으로_보지_않는다(tmp_path):
     big = para(2, "글상자 큰 글자", shapes=[(0, 1)])
     box = para(0, control_char(11), control(1, b"gso ", big), shapes=[(0, 0)])

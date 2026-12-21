@@ -134,10 +134,10 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         raise Unreadable("암호가 걸린 PDF입니다")
     _check("쪽이 너무 많습니다", len(pdf.pages), limits.max_pages, lambda n: f"{n:,}쪽")
     pages: list[Page] = []
-    runs: list[Run] = []  # 첫 쪽의 글자 크기 (제목 알아보기)
+    drawn: list[Drawn] = []  # 첫 쪽의 글 조각과 크기·높이 (제목 알아보기)
     total = 0
     for n, page in enumerate(pdf.pages, start=1):
-        visitor = _size_visitor(runs) if n == 1 else None
+        visitor = _size_visitor(drawn) if n == 1 else None
         text = _tidy(page.extract_text(visitor_text=visitor) or "")
         total += len(text)
         _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
@@ -148,44 +148,62 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
     running = _running(pages)
     pages = _strip_running(pages, running)
     # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
-    runs = _drop_running(runs, running)
+    runs = _hide_running(drawn, running)
     if pages and pages[0].number == 1 and (title := find_title(runs)):
         pages[0] = Page(mark_title(pages[0].text, title), 1)
     return pages
 
 
-def _size_visitor(runs: list[Run]) -> Callable[..., None]:
+@dataclass(frozen=True)
+class Drawn:
+    """PDF 첫 쪽에 그린 글 조각과 그 높이 (머리글·바닥글 자리를 가린다)"""
+
+    run: Run
+    height: float
+
+
+def _size_visitor(drawn: list[Drawn]) -> Callable[..., None]:
     def visit(text: str, cm: list[float], tm: list[float], font: object, size: float) -> None:
         # 실제 크기 = 글꼴 크기 × 글자 공간의 세로 단위 벡터 (0, 1)을 글자 행렬과 현재 변환
         # 행렬로 차례로 옮긴 길이. 회전·비균등 배율이 섞이면 두 배율을 따로 곱하면 틀린다
         x, y = tm[2], tm[3]
         scale = math.hypot(x * cm[0] + y * cm[2], x * cm[1] + y * cm[3])
+        # 쪽에서의 높이 = 글자 원점 (tm[4], tm[5])을 변환 행렬로 옮긴 세로 좌표
+        height = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
         if text.strip():
-            runs.append(Run(text, round(size * scale, 1)))
+            drawn.append(Drawn(Run(text, round(size * scale, 1)), round(height, 1)))
 
     return visit
 
 
-def _drop_running(runs: list[Run], running: set[str]) -> list[Run]:
-    """머리글·바닥글 줄을 이루는 글 조각들을 뺀다. 줄 하나가 글꼴이 바뀌는 자리에서 여러
-    조각으로 그려지기도 해서, 이어진 조각을 붙인 것이 되풀이 줄과 똑같을 때만 뺀다
-    (머리글 "사내 규정집"의 일부와 같은 제목 조각 "규정"은 남긴다)"""
-    kept: list[Run] = []
+def _hide_running(drawn: list[Drawn], running: set[str]) -> list[Run]:
+    """쪽 위·아래 가장자리(높이로 줄을 나눠 EDGE_LINES줄씩)에서 머리글·바닥글 줄을 이루는
+    조각들의 크기를 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는 남아 제목 앞의 같은 글로
+    센다). 줄 하나가 글꼴이 바뀌는 자리에서 여러 조각으로 그려지기도 해서, 이어진
+    조각을 붙인 것이 되풀이 줄과 똑같을 때만 뺀다. 머리글 안의 낱말과 같은 제목 조각
+    ("사내 규정집"의 "규정"), 머리글과 같은 글이라도 가장자리가 아닌 자리의 제목은 남긴다"""
+    edge = set(_ends(sorted({d.height for d in drawn})))  # 위·아래 끝 줄의 높이
+    runs: list[Run] = []
     i = 0
-    while i < len(runs):
-        if end := _running_end(runs, i, running):
+    while i < len(drawn):
+        if end := _running_end(drawn, i, running, edge):
+            runs += [Run(d.run.text, 0) for d in drawn[i:end]]
             i = end
         else:
-            kept.append(runs[i])
+            runs.append(drawn[i].run)
             i += 1
-    return kept
+    return runs
 
 
-def _running_end(runs: list[Run], start: int, running: set[str]) -> int | None:
-    """runs[start:end]를 붙인 글이 되풀이 줄 하나와 같으면 end"""
+def _running_end(
+    drawn: list[Drawn], start: int, running: set[str], edge: set[float]
+) -> int | None:
+    """가장자리에 그린 drawn[start:end]를 붙인 글이 되풀이 줄 하나와 같으면 end"""
     text = ""
-    for end in range(start + 1, len(runs) + 1):
-        text += runs[end - 1].text
+    for end in range(start + 1, len(drawn) + 1):
+        if drawn[end - 1].height not in edge:
+            return None
+        text += drawn[end - 1].run.text
         key = _line_key(text)
         if key in running:  # 되풀이 줄은 빈 줄이 아니다
             return end
@@ -222,8 +240,10 @@ class Run:
 
 def find_title(runs: list[Run], sep: str = "") -> Title | None:
     """가장 큰 글자가 본문(글자 수가 가장 많은 크기)의 TITLE_SCALE배 이상이면, 그 크기로 처음
-    이어진 조각들. 아니면 None"""
-    sized = [r for r in runs if r.text.strip() and r.size > 0]
+    이어진 조각들. 아니면 None. 크기가 0인 조각(크기를 모름, 머리글)은 크기 후보에서 빼지만
+    글에는 있으므로 제목 앞의 같은 글로는 센다"""
+    shown = [r for r in runs if r.text.strip()]
+    sized = [r for r in shown if r.size > 0]
     if not sized:
         return None
     weight: Counter[float] = Counter()
@@ -233,15 +253,15 @@ def find_title(runs: list[Run], sep: str = "") -> Title | None:
     top = max(weight)
     if top < body * TITLE_SCALE:
         return None
-    start = next(i for i, r in enumerate(sized) if r.size == top)
-    parts = takewhile(lambda r: r.size == top, sized[start:])
+    start = next(i for i, r in enumerate(shown) if r.size == top)
+    parts = takewhile(lambda r: r.size == top, shown[start:])
     title = " ".join(sep.join(r.text for r in parts).split())
     if len(title) > TITLE_MAX_CHARS:
         return None
     # 앞쪽에서 조각 전체가 제목과 같은 것만 센다. mark_title이 줄 전체로 맞추므로,
     # "출장 규정 안내"처럼 제목을 품은 긴 글은 세지 않는다
     key = "".join(title.split())
-    return Title(title, sum("".join(r.text.split()) == key for r in sized[:start]))
+    return Title(title, sum("".join(r.text.split()) == key for r in shown[:start]))
 
 
 def mark_title(text: str, title: Title) -> str:
@@ -322,9 +342,13 @@ def _line_key(line: str) -> str:
 
 
 def _edges(lines: list[str]) -> list[int]:
-    """비어 있지 않은 줄 중 위·아래 EDGE_LINES개의 위치 (짧은 쪽에서도 겹치지 않게)"""
-    filled = [i for i, line in enumerate(lines) if line.strip()]
-    return filled[:EDGE_LINES] + filled[EDGE_LINES:][-EDGE_LINES:]
+    """비어 있지 않은 줄 중 위·아래 EDGE_LINES개의 위치"""
+    return _ends([i for i, line in enumerate(lines) if line.strip()])
+
+
+def _ends[T](items: list[T]) -> list[T]:
+    """위·아래 EDGE_LINES개 (짧은 쪽에서도 겹치지 않게)"""
+    return items[:EDGE_LINES] + items[EDGE_LINES:][-EDGE_LINES:]
 
 
 def _edge_keys(text: str) -> list[str]:

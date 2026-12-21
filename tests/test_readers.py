@@ -81,12 +81,26 @@ def test_PDF_글자_크기는_글꼴_크기에_글자_행렬과_변환_행렬의
 
 
 def test_PDF_회전된_글자도_두_행렬을_합성한_세로_배율로_크기를_잰다():
-    runs: list[readers.Run] = []
-    visit = readers._size_visitor(runs)
+    drawn: list[readers.Drawn] = []
+    visit = readers._size_visitor(drawn)
     # 글자 행렬이 90도 돌아 세로 벡터가 (-1, 0)이 되면 변환 행렬의 세로 2배는 닿지 않는다
     visit("회전", [1, 0, 0, 2, 0, 0], [0, 1, -1, 0, 0, 0], None, 10)
-    visit("확대", [2, 0, 0, 2, 0, 0], [10, 0, 0, 10, 0, 0], None, 1)
-    assert [r.size for r in runs] == [10.0, 20.0]
+    visit("확대", [2, 0, 0, 2, 0, 5], [10, 0, 0, 10, 0, 100], None, 1)
+    assert [d.run.size for d in drawn] == [10.0, 20.0]
+    assert [d.height for d in drawn] == [0.0, 205.0]  # 원점 높이 100 × 2 + 5
+
+
+def test_PDF_머리글과_같은_글이라도_가장자리가_아닌_큰_글자는_제목이다(tmp_path):
+    header = "BT /F1 9 Tf 20 280 Td (Travel Policy) Tj ET "
+    lines = "".join(f"BT /F1 10 Tf 20 {y} Td (Line about {w}.) Tj ET " for y, w in [
+        (150, "hotels"), (136, "trains"), (122, "meals")
+    ])
+    first = header + "BT /F1 10 Tf 20 260 Td (Draft) Tj ET "
+    first += "BT /F1 18 Tf 20 230 Td (Travel Policy) Tj ET " + lines
+    rest = [header + f"BT /F1 10 Tf 20 150 Td (Page {w}.) Tj ET " for w in ("two", "three")]
+    text = read(write_text_pdf(tmp_path / "a.pdf", first, *rest))[0].text
+    # 첫 줄의 머리글은 남고 넷째 줄의 제목이 "# 제목"이 된다
+    assert text.startswith("# Travel Policy\nTravel Policy\nDraft\nLine about hotels.")
 
 
 def test_PDF_쪽마다_되풀이되는_머리글은_제목보다_커도_제목이_아니다(tmp_path):
@@ -103,17 +117,28 @@ def test_PDF_쪽마다_되풀이되는_머리글은_제목보다_커도_제목�
 Run, Title = readers.Run, readers.Title
 
 
-def test_머리글_조각은_이어_붙여_줄과_똑같을_때만_뺀다():
+def test_머리글_조각은_가장자리에서_이어_붙여_줄과_똑같을_때만_크기_후보에서_뺀다():
     running = {"사내규정집·인사총무팀", "대외비-#-"}
-    runs = [
-        Run("사내 규정집 ", 9),
-        Run("· 인사총무팀", 9),
-        Run("규정", 18),  # 머리글 안에 있는 글이지만 머리글 줄은 아니다
-        Run("대외비 - 3 -", 9),
-        Run("사내 규정집", 9),  # 머리글 앞부분만
+    D = readers.Drawn
+    drawn = [
+        D(Run("사내 규정집 ", 9), 280),
+        D(Run("· 인사총무팀", 9), 280),
+        D(Run("초안", 10), 260),
+        D(Run("사내 규정집 · 인사총무팀", 18), 240),  # 머리글과 같은 글이지만 가장자리가 아니다
+        D(Run("규정", 18), 220),  # 머리글 안에 있는 글이지만 머리글 줄은 아니다
+        D(Run("사내 규정집", 9), 40),  # 머리글 앞부분만
+        D(Run("대외비 - 3 -", 9), 20),
     ]
-    assert readers._drop_running(runs, running) == [Run("규정", 18), Run("사내 규정집", 9)]
-    assert readers._drop_running(runs, set()) == runs
+    assert readers._hide_running(drawn, running) == [
+        Run("사내 규정집 ", 0),
+        Run("· 인사총무팀", 0),
+        Run("초안", 10),
+        Run("사내 규정집 · 인사총무팀", 18),
+        Run("규정", 18),
+        Run("사내 규정집", 9),
+        Run("대외비 - 3 -", 0),
+    ]
+    assert readers._hide_running(drawn, set()) == [d.run for d in drawn]
 
 
 def test_제목은_본문보다_확실히_큰_글자로_처음_이어진_조각이다():
@@ -163,6 +188,9 @@ def test_앞쪽_본문에_제목과_같은_글이_있으면_그만큼_건너뛴_
     far = "적용 대상\n" + "본문\n" * readers.TITLE_SEARCH_LINES + "적용 대상"
     assert readers.mark_title(far, title) == far
 
+    # 크기를 모르는 조각(머리글 등)도 글에는 있으므로 센다
+    unknown = [Run("적용 대상", 0), Run("본문 " * 20, 10), Run("적용 대상", 20)]
+    assert readers.find_title(unknown) == Title("적용 대상", earlier=1)
     # 제목을 품은 긴 글은 같은 글이 아니다 (줄 전체로 맞춘다)
     runs = [Run("출장 규정 안내", 10), Run("출장 규정", 20), Run("본문 " * 20, 10)]
     runs.append(Run("출장 규정", 10))
