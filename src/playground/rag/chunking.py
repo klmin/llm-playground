@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import accumulate
 
 # 청크를 자를 때 이 순서로 자연스러운 경계를 찾는다
 _SEPARATORS = ("\n\n", "\n", ". ", " ")
+
+# 쪽을 이을 때 사이에 넣는 글. 쪽 끝은 대개 문단 끝이 아니라 줄 끝이라 줄바꿈 하나로 잇는다
+# (문단 경계 "\n\n"으로 이으면 청크가 다시 쪽 경계에서 잘리기 쉽다)
+PAGE_BREAK = "\n"
 
 
 @dataclass(frozen=True)
@@ -22,7 +28,8 @@ class Chunk:
     text: str
     source: str
     index: int
-    page: int | None = None  # 이 청크가 나온 쪽 (인용을 "문서 p.3"처럼 보여 준다)
+    page: int | None = None  # 이 청크가 시작한 쪽 (인용을 "문서 p.3"처럼 보여 준다)
+    last_page: int | None = None  # 이 청크가 끝난 쪽 (쪽을 넘으면 "문서 p.3-4")
 
     @property
     def id(self) -> str:
@@ -35,29 +42,35 @@ def split_text(text: str, size: int = 400, overlap: int = 80) -> list[str]:
     이웃한 조각은 overlap 글자 정도 겹친다. 경계에 걸친 문장이 양쪽 조각에 모두 들어가
     검색에서 빠지지 않게 하려는 것. 끝부분(마지막 20%)에서 문단·줄·문장·공백 경계를 찾아 자른다.
     """
+    return [text[a:b] for a, b in _spans(text, size, overlap)]
+
+
+def _spans(text: str, size: int, overlap: int) -> list[tuple[int, int]]:
+    """split_text가 자르는 자리 (text 안의 [시작, 끝), 앞뒤 공백을 뺀 자리)"""
     if size <= 0:
         raise ValueError("size는 1 이상이어야 합니다")
     if not 0 <= overlap < size:
         raise ValueError("overlap은 0 이상, size 미만이어야 합니다")
 
-    text = text.strip()
-    chunks: list[str] = []
-    start = 0
-    n = len(text)
+    first = len(text) - len(text.lstrip())
+    n = len(text.rstrip())
+    spans: list[tuple[int, int]] = []
+    start = first
     while start < n:
         end = min(start + size, n)
         if end < n:
             cut = _find_break(text, start + size - size // 5, end)
             if cut is not None:
                 end = cut
-        piece = text[start:end].strip()
-        if piece:
-            chunks.append(piece)
+        piece = text[start:end]
+        if piece.strip():
+            a = start + len(piece) - len(piece.lstrip())
+            spans.append((a, a + len(piece.strip())))
         if end >= n:
             break
         # 항상 앞으로 나아가게 한다 (overlap이 커도 무한 루프에 빠지지 않게)
         start = max(end - overlap, start + 1)
-    return chunks
+    return spans
 
 
 def chunk_document(text: str, source: str, size: int = 400, overlap: int = 80) -> list[Chunk]:
@@ -67,10 +80,20 @@ def chunk_document(text: str, source: str, size: int = 400, overlap: int = 80) -
 def chunk_pages(
     pages: Iterable[Page], source: str, size: int = 400, overlap: int = 80
 ) -> list[Chunk]:
-    """쪽마다 쪼개 청크가 쪽을 넘지 않게 한다. 청크 번호는 문서 전체에서 이어 센다
-    (이웃 청크를 이어 붙일 때 쪽이 바뀌어도 순서가 맞게)"""
-    pieces = [(t, page.number) for page in pages for t in split_text(page.text, size, overlap)]
-    return [Chunk(t, source, i, n) for i, (t, n) in enumerate(pieces)]
+    """쪽을 PAGE_BREAK로 이어 한 흐름으로 쪼갠다. 쪽마다 따로 쪼개면 쪽 경계에서 한 주제가
+    갈리고 쪽 끝마다 짧은 청크가 남는다(작은 종이의 PDF). 청크에는 시작·끝 쪽을 남긴다"""
+    pages = list(pages)
+    text = PAGE_BREAK.join(page.text for page in pages)
+    # 이은 글에서 쪽마다 시작하는 자리
+    starts = list(accumulate((len(p.text) + len(PAGE_BREAK) for p in pages[:-1]), initial=0))
+
+    def page_at(offset: int) -> int | None:
+        return pages[bisect_right(starts, offset) - 1].number
+
+    spans = _spans(text, size, overlap)
+    return [
+        Chunk(text[a:b], source, i, page_at(a), page_at(b - 1)) for i, (a, b) in enumerate(spans)
+    ]
 
 
 def _find_break(text: str, lo: int, hi: int) -> int | None:
