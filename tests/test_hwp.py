@@ -283,6 +283,10 @@ def test_HWP_앞쪽_본문에_같은_글이_있으면_뒤쪽의_큰_글자만_�
     path = write_hwp(tmp_path / "a.hwp", [near], info=doc_info(1000, 2000))
     assert text_of(path) == f"# 적용 대상\n적용 대상\n\n{BODY.strip()}"
     # 큰 글자 문단이 앞쪽 8줄 밖이면 제목을 달지 않는다 (앞쪽 본문을 지우지 않는다)
+    longer = para(0, "적용 대상 안내", shapes=[(0, 0)])
+    body = longer + big + para(0, BODY, shapes=[(0, 0)]) + small
+    path = write_hwp(tmp_path / "c.hwp", [body], info=doc_info(1000, 2000))
+    assert text_of(path) == f"# 적용 대상\n적용 대상 안내\n\n{BODY.strip()}\n\n적용 대상"
     far = small + para(0, BODY, shapes=[(0, 0)]) * 9 + big
     path = write_hwp(tmp_path / "b.hwp", [far], info=doc_info(1000, 2000))
     assert text_of(path).startswith("적용 대상\n\n본문")

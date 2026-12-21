@@ -205,7 +205,7 @@ TITLE_SEARCH_LINES = 8  # 제목을 찾을 앞쪽 줄 수 (머리글 아래에 �
 
 @dataclass(frozen=True)
 class Title:
-    """알아본 제목. earlier는 제목 조각 앞의 (작은 글자) 글에 같은 글이 나온 횟수로,
+    """알아본 제목. earlier는 제목 조각 앞에 제목과 똑같은 (작은 글자) 조각이 나온 횟수로,
     글에서 제목 줄을 찾을 때 그만큼 건너뛴다 (앞쪽 본문의 같은 글을 제목으로 바꾸지 않게)"""
 
     text: str
@@ -238,8 +238,10 @@ def find_title(runs: list[Run], sep: str = "") -> Title | None:
     title = " ".join(sep.join(r.text for r in parts).split())
     if len(title) > TITLE_MAX_CHARS:
         return None
-    before = "".join("".join(r.text.split()) for r in sized[:start])
-    return Title(title, before.count("".join(title.split())))
+    # 앞쪽에서 조각 전체가 제목과 같은 것만 센다. mark_title이 줄 전체로 맞추므로,
+    # "출장 규정 안내"처럼 제목을 품은 긴 글은 세지 않는다
+    key = "".join(title.split())
+    return Title(title, sum("".join(r.text.split()) == key for r in sized[:start]))
 
 
 def mark_title(text: str, title: Title) -> str:
@@ -256,7 +258,11 @@ def mark_title(text: str, title: Title) -> str:
             joined += "".join(lines[end].split())
             if joined == target:
                 if skip == 0:
-                    rest = lines[:start] + lines[end + 1 :]
+                    after = end + 1
+                    # 가운데 줄을 빼면 앞뒤 빈 줄이 겹친다
+                    if 0 < start and after < len(lines) and not lines[start - 1].strip():
+                        after += not lines[after].strip()
+                    rest = lines[:start] + lines[after:]
                     return f"# {title.text}\n" + "\n".join(rest).strip()
                 skip -= 1
                 break

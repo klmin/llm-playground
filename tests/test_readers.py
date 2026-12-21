@@ -163,6 +163,14 @@ def test_앞쪽_본문에_제목과_같은_글이_있으면_그만큼_건너뛴_
     far = "적용 대상\n" + "본문\n" * readers.TITLE_SEARCH_LINES + "적용 대상"
     assert readers.mark_title(far, title) == far
 
+    # 제목을 품은 긴 글은 같은 글이 아니다 (줄 전체로 맞춘다)
+    runs = [Run("출장 규정 안내", 10), Run("출장 규정", 20), Run("본문 " * 20, 10)]
+    runs.append(Run("출장 규정", 10))
+    title = readers.find_title(runs)
+    assert title == Title("출장 규정", earlier=0)
+    text = "출장 규정 안내\n출장 규정\n본문\n출장 규정"
+    assert readers.mark_title(text, title) == "# 출장 규정\n출장 규정 안내\n본문\n출장 규정"
+
 
 def test_제목_줄을_찾지_못하면_글을_그대로_둔다():
     text = "출장 규정 안내\n본문"
