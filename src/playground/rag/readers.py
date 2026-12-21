@@ -35,7 +35,7 @@ import logging
 import os
 import re
 import zipfile
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -151,17 +151,38 @@ RUNNING_SHARE = 0.6  # 이만큼의 쪽 가장자리에 같은 줄이 나오면 
 def _strip_running(pages: list[Page]) -> list[Page]:
     """쪽마다 위·아래 가장자리에 되풀이되는 줄(머리글·바닥글·쪽 번호)을 처음 한 번만 남기고 뺀다.
 
-    숫자를 #로 바꾸고 공백을 빼서 비교하므로 "대외비 - 3 -"처럼 쪽 번호만 다른 줄도 같은 줄이다.
+    숫자를 #로 바꾸고 공백을 빼서 줄을 묶되, 숫자는 쪽마다 같거나 쪽 번호와 같은 간격으로
+    늘어나야(쪽 번호) 되풀이로 본다. "대외비 - 3 -"는 머리글이고, 쪽마다 둘째 줄에 있는
+    "기본급: 3000000원"·"기본급: 4000000원"은 서로 다른 본문이라 남는다.
     가장자리에서만 빼고 본문 가운데의 같은 줄은 남긴다. 처음 나온 것을 남기는 것은 쪽마다
     되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다"""
-    counts = Counter(key for p in pages for key in set(_edge_keys(p.text)))
+    found: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)  # 줄 → 쪽 → 그 줄의 숫자
+    for page in pages:
+        lines = page.text.splitlines()
+        for i in _edges(lines):
+            found[_line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
     least = max(2, len(pages) * RUNNING_SHARE)
-    running = {key for key, count in counts.items() if count >= least}
+    running = {key for key, at in found.items() if len(at) >= least and _paged(at)}
     if not running:
         return pages
     seen: set[str] = set()
     stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
     return [p for p in stripped if p.text]
+
+
+def _numbers(line: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", line))
+
+
+def _paged(at: dict[int, tuple[int, ...]]) -> bool:
+    """자리마다 숫자가 모든 쪽에서 같거나(전체 쪽 수, 연도), 쪽 번호와 차이가 같다(쪽 번호.
+    표지가 있으면 1만큼 어긋날 수 있다)"""
+    rows = list(at.items())
+    return all(
+        len({numbers[j] for _, numbers in rows}) == 1
+        or len({numbers[j] - page for page, numbers in rows}) == 1
+        for j in range(len(rows[0][1]))
+    )
 
 
 def _line_key(line: str) -> str:
