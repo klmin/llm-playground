@@ -1,7 +1,8 @@
 """파일을 색인할 글로 읽는다. 형식마다 읽는 함수 하나를 READERS에 둔다.
 
     .md .txt   그대로 (UTF-8)
-    .pdf       쪽마다 글자 층을 뽑는다 (pypdf). 쪽 번호를 청크에 남겨 "문서 p.3"으로 인용한다
+    .pdf       쪽마다 글자 층을 뽑는다 (pypdf). 쪽 번호를 청크에 남겨 "문서 p.3"으로 인용한다.
+               쪽마다 되풀이되는 머리글·바닥글은 처음 한 번만 남긴다 (_strip_running)
     .docx      본문 순서대로 문단과 표를 읽는다 (python-docx). 제목 스타일은 "# 제목"으로 바꿔
                참조 따라가기(references.doc_title)가 문서 이름을 알아보게 한다
     .hwp .hwpx 한글 문서. 본문 순서대로 문단과 표를 읽는다 (rag/hwp.py, olefile·lxml)
@@ -34,6 +35,7 @@ import logging
 import os
 import re
 import zipfile
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -139,7 +141,75 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
             pages.append(Page(text, n))
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
-    return pages
+    return _strip_running(pages)
+
+
+EDGE_LINES = 2  # 쪽 위·아래에서 머리글·바닥글로 볼 줄 수
+RUNNING_SHARE = 0.6  # 이만큼의 쪽 가장자리에 같은 줄이 나오면 머리글·바닥글
+
+
+def _strip_running(pages: list[Page]) -> list[Page]:
+    """쪽마다 위·아래 가장자리에 되풀이되는 줄(머리글·바닥글·쪽 번호)을 처음 한 번만 남기고 뺀다.
+
+    숫자를 #로 바꾸고 공백을 빼서 줄을 묶되, 숫자는 쪽마다 같거나 쪽 번호와 같은 간격으로
+    늘어나야(쪽 번호) 되풀이로 본다. "대외비 - 3 -"는 머리글이고, 쪽마다 둘째 줄에 있는
+    "기본급: 3000000원"·"기본급: 4000000원"은 서로 다른 본문이라 남는다.
+    가장자리에서만 빼고 본문 가운데의 같은 줄은 남긴다. 처음 나온 것을 남기는 것은 쪽마다
+    되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다"""
+    found: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)  # 줄 → 쪽 → 그 줄의 숫자
+    for page in pages:
+        lines = page.text.splitlines()
+        for i in _edges(lines):
+            found[_line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
+    least = max(2, len(pages) * RUNNING_SHARE)
+    running = {key for key, at in found.items() if len(at) >= least and _paged(at)}
+    if not running:
+        return pages
+    seen: set[str] = set()
+    stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
+    return [p for p in stripped if p.text]
+
+
+def _numbers(line: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", line))
+
+
+def _paged(at: dict[int, tuple[int, ...]]) -> bool:
+    """자리마다 숫자가 모든 쪽에서 같거나(전체 쪽 수, 연도), 쪽 번호와 차이가 같다(쪽 번호.
+    표지가 있으면 1만큼 어긋날 수 있다)"""
+    rows = list(at.items())
+    return all(
+        len({numbers[j] for _, numbers in rows}) == 1
+        or len({numbers[j] - page for page, numbers in rows}) == 1
+        for j in range(len(rows[0][1]))
+    )
+
+
+def _line_key(line: str) -> str:
+    return re.sub(r"\d+", "#", "".join(line.split()))
+
+
+def _edges(lines: list[str]) -> list[int]:
+    """비어 있지 않은 줄 중 위·아래 EDGE_LINES개의 위치 (짧은 쪽에서도 겹치지 않게)"""
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    return filled[:EDGE_LINES] + filled[EDGE_LINES:][-EDGE_LINES:]
+
+
+def _edge_keys(text: str) -> list[str]:
+    lines = text.splitlines()
+    return [_line_key(lines[i]) for i in _edges(lines)]
+
+
+def _strip_edges(text: str, running: set[str], seen: set[str]) -> str:
+    lines = text.splitlines()
+    drop = set()
+    for i in _edges(lines):
+        key = _line_key(lines[i])
+        if key in running:
+            if key in seen:
+                drop.add(i)
+            seen.add(key)
+    return "\n".join(line for i, line in enumerate(lines) if i not in drop).strip()
 
 
 class Blocks:
