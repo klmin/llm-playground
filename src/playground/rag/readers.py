@@ -40,7 +40,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import takewhile
+from itertools import groupby, takewhile
 from pathlib import Path
 
 from playground.rag.chunking import Page
@@ -177,39 +177,19 @@ def _size_visitor(drawn: list[Drawn]) -> Callable[..., None]:
 
 
 def _hide_running(drawn: list[Drawn], running: set[str]) -> list[Run]:
-    """쪽 위·아래 가장자리(높이로 줄을 나눠 EDGE_LINES줄씩)에서 머리글·바닥글 줄을 이루는
-    조각들의 크기를 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는 남아 제목 앞의 같은 글로
-    센다). 줄 하나가 글꼴이 바뀌는 자리에서 여러 조각으로 그려지기도 해서, 이어진
-    조각을 붙인 것이 되풀이 줄과 똑같을 때만 뺀다. 머리글 안의 낱말과 같은 제목 조각
-    ("사내 규정집"의 "규정"), 머리글과 같은 글이라도 가장자리가 아닌 자리의 제목은 남긴다"""
+    """첫 쪽 위·아래 가장자리 줄(높이가 같은 이어진 조각들, EDGE_LINES줄씩) 중 줄 전체가
+    머리글·바닥글 줄과 같은 것의 조각들을 크기 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는
+    남아 제목 자리를 셀 때 들어간다). 줄 하나가 글꼴이 바뀌는 자리에서 여러 조각으로 그려지기도
+    해서 줄로 모아 본다. 머리글 안의 낱말이나 머리글로 시작하는 제목("회사" / "회사 규정"),
+    머리글과 같은 글이라도 가장자리가 아닌 자리의 제목은 남는다"""
     edge = set(_ends(sorted({d.height for d in drawn})))  # 위·아래 끝 줄의 높이
     runs: list[Run] = []
-    i = 0
-    while i < len(drawn):
-        if end := _running_end(drawn, i, running, edge):
-            runs += [Run(d.run.text, 0) for d in drawn[i:end]]
-            i = end
-        else:
-            runs.append(drawn[i].run)
-            i += 1
+    for height, group in groupby(drawn, key=lambda d: d.height):
+        line = [d.run for d in group]
+        if height in edge and _line_key("".join(r.text for r in line)) in running:
+            line = [Run(r.text, 0) for r in line]
+        runs += line
     return runs
-
-
-def _running_end(
-    drawn: list[Drawn], start: int, running: set[str], edge: set[float]
-) -> int | None:
-    """가장자리에 그린 drawn[start:end]를 붙인 글이 되풀이 줄 하나와 같으면 end"""
-    text = ""
-    for end in range(start + 1, len(drawn) + 1):
-        if drawn[end - 1].height not in edge:
-            return None
-        text += drawn[end - 1].run.text
-        key = _line_key(text)
-        if key in running:  # 되풀이 줄은 빈 줄이 아니다
-            return end
-        if not any(line.startswith(key) for line in running):
-            return None
-    return None
 
 
 # 제목 알아보기: 글자 크기가 본문보다 확실히 큰 앞쪽 글을 제목으로 보고 첫 줄을 "# 제목"으로

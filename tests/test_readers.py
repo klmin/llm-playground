@@ -139,6 +139,16 @@ def test_머리글_조각은_가장자리에서_이어_붙여_줄과_똑같을_�
         Run("대외비 - 3 -", 0),
     ]
     assert readers._hide_running(drawn, set()) == [d.run for d in drawn]
+    # 머리글로 시작하는 제목 줄은 줄 전체가 머리글이 아니다
+    drawn = [
+        D(Run("Company", 24), 280),
+        D(Run("Company", 18), 250),
+        D(Run(" Policy", 18), 250),
+        D(Run("본문 " * 20, 10), 200),
+    ]
+    runs = readers._hide_running(drawn, {"Company"})
+    assert runs[0] == Run("Company", 0) and runs[1:] == [d.run for d in drawn[1:]]
+    assert readers.find_title(runs) == Title("Company Policy", offset=len("Company"))
 
 
 def test_제목은_본문보다_확실히_큰_글자로_처음_이어진_조각이다():
