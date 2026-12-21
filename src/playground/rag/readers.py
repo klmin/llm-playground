@@ -2,7 +2,8 @@
 
     .md .txt   그대로 (UTF-8)
     .pdf       쪽마다 글자 층을 뽑는다 (pypdf). 쪽 번호를 청크에 남겨 "문서 p.3"으로 인용한다.
-               쪽마다 되풀이되는 머리글·바닥글은 처음 한 번만 남긴다 (_strip_running)
+               쪽마다 되풀이되는 머리글·바닥글은 처음 한 번만 남긴다 (_strip_running).
+               글자 간격과 그린 자리로 띄어쓰기를 살린다 (WORD_SPACE, _in_reading_order)
     .docx      본문 순서대로 문단과 표를 읽는다 (python-docx). 제목 스타일은 "# 제목"으로 바꿔
                참조 따라가기(references.doc_title)가 문서 이름을 알아보게 한다
     .hwp .hwpx 한글 문서. 본문 순서대로 문단과 표를 읽는다 (rag/hwp.py, olefile·lxml)
@@ -134,46 +135,100 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         raise Unreadable("암호가 걸린 PDF입니다")
     _check("쪽이 너무 많습니다", len(pdf.pages), limits.max_pages, lambda n: f"{n:,}쪽")
     pages: list[Page] = []
-    drawn: list[Drawn] = []  # 첫 쪽의 글 조각과 크기·높이 (제목 알아보기)
+    first: list[Drawn] = []  # 첫 쪽의 글 조각과 크기·자리 (제목 알아보기)
     total = 0
     for n, page in enumerate(pdf.pages, start=1):
-        visitor = _size_visitor(drawn) if n == 1 else None
-        text = _tidy(page.extract_text(visitor_text=visitor) or "")
+        drawn: list[Drawn] = []
+        page.extract_text(space_width=WORD_SPACE, visitor_text=_drawn_visitor(drawn))
+        drawn = _in_reading_order(drawn)
+        text = _tidy(_join(drawn))
         total += len(text)
         _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
         if text:
             pages.append(Page(text, n))
+        if n == 1:
+            first = [d for d in drawn if d.run.text.strip()]
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
     running = _running(pages)
     pages = _strip_running(pages, running)
     # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
-    runs = _hide_running(drawn, running)
+    runs = _hide_running(first, running)
     if pages and pages[0].number == 1 and (title := find_title(runs)):
         pages[0] = Page(mark_title(pages[0].text, title), 1)
     return pages
 
 
+# 띄어쓰기: pypdf는 TJ 배열의 간격이 글꼴 공백 폭의 0.475배 이상이면 공백을 넣는데, 공백 폭을
+# 문자 코드 32의 글자 폭으로 잡는다. LibreOffice가 넣는 서브셋 글꼴은 코드 32가 한글 글자(폭
+# 1000)라 문턱이 475가 되어 낱말 사이 간격(공백 글자 폭, 약 317)을 놓치고 "모든직원은"처럼 붙인다.
+# 그래서 모든 글꼴의 공백 폭을 pypdf가 처음에 쓰는 250(문턱 119, 라틴 글꼴의 공백 폭 250~278과
+# 비슷)으로 정한다. 대가로 코드 32인 글자도 폭이 250으로 잡혀 덩이 끝 위치가 짧아지고, 다음
+# 덩이(따로 그린 문장부호·숫자) 앞에 공백이 생긴다. 문장부호 앞의 것은 _join이 뺀다
+WORD_SPACE = 250
+
+
 @dataclass(frozen=True)
 class Drawn:
-    """PDF 첫 쪽에 그린 글 조각과 그 높이 (머리글·바닥글 자리를 가린다)"""
+    """PDF 쪽에 그린 글 조각과 그 자리 (x: 시작 가로 위치, height: 기준선 높이)"""
 
     run: Run
     height: float
+    x: float = 0.0
 
 
-def _size_visitor(drawn: list[Drawn]) -> Callable[..., None]:
+def _drawn_visitor(drawn: list[Drawn]) -> Callable[..., None]:
+    """pypdf가 글을 내보낼 때마다 그 조각과 크기·자리를 drawn에 모은다. 모두 이어 붙이면
+    extract_text가 돌려주는 글과 같다"""
+
     def visit(text: str, cm: list[float], tm: list[float], font: object, size: float) -> None:
         # 실제 크기 = 글꼴 크기 × 글자 공간의 세로 단위 벡터 (0, 1)을 글자 행렬과 현재 변환
         # 행렬로 차례로 옮긴 길이. 회전·비균등 배율이 섞이면 두 배율을 따로 곱하면 틀린다
         x, y = tm[2], tm[3]
         scale = math.hypot(x * cm[0] + y * cm[2], x * cm[1] + y * cm[3])
-        # 쪽에서의 높이 = 글자 원점 (tm[4], tm[5])을 변환 행렬로 옮긴 세로 좌표
+        # 쪽에서의 자리 = 글자 원점 (tm[4], tm[5])을 변환 행렬로 옮긴 좌표
+        left = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
         height = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
-        if text.strip():
-            drawn.append(Drawn(Run(text, round(size * scale, 1)), round(height, 1)))
+        if text:
+            drawn.append(Drawn(Run(text, round(size * scale, 1)), round(height, 1), round(left, 1)))
 
     return visit
+
+
+def _in_reading_order(drawn: list[Drawn]) -> list[Drawn]:
+    """읽는 순서 밖에서 그린 공백 조각을 뺀다. LibreOffice는 한 줄의 공백 글자를 따로 모아 오른쪽
+    자리에 먼저 그리고 줄 앞으로 돌아가 글자를 그려서, 그린 순서대로 이으면 공백이 줄 앞이나 숫자
+    뒤("1   년에")에 몰린다. 낱말 사이는 TJ 간격으로 이미 띄웠으므로(WORD_SPACE), 같은 줄의 다음
+    글이 그보다 왼쪽에서 시작하는 공백 조각만 뺀다. 차례대로 그린 공백은 남는다. pypdf는 한 BT
+    안의 Tj가 나아간 거리를 조각 자리에 더하지 않아, 차례대로 그린 공백과 다음 글이 같은 자리로
+    오기도 한다"""
+    kept: list[Drawn] = []
+    after: Drawn | None = None  # 뒤에 오는 첫 글 조각
+    for d in reversed(drawn):
+        if d.run.text.strip():
+            after = d
+        elif "\n" not in d.run.text and after and after.height == d.height and after.x < d.x:
+            continue
+        kept.append(d)
+    return kept[::-1]
+
+
+def _join(drawn: list[Drawn]) -> str:
+    """조각을 잇되, 한글 뒤에 따로 그린 닫는 문장부호 조각 앞의 공백은 뺀다. 이 공백은 원문이
+    아니라 WORD_SPACE의 대가로 앞 조각의 끝을 짧게 잡아 생긴다("아니다 ."). 한 조각 안의 공백이나
+    한글 뒤가 아닌 자리("cd ..")는 원문일 수 있어 그대로 둔다"""
+    parts: list[str] = []
+    for d in drawn:
+        text = d.run.text
+        if CLOSING.fullmatch(text.strip(" ")) and parts and HANGUL_END.search(parts[-1]):
+            parts[-1] = parts[-1].rstrip(" ")
+            text = text.lstrip(" ")
+        parts.append(text)
+    return "".join(parts)
+
+
+CLOSING = re.compile(r"[.,:;!?)\]}]+")
+HANGUL_END = re.compile(r"[가-힣] *$")
 
 
 def _hide_running(drawn: list[Drawn], running: set[str]) -> list[Run]:
