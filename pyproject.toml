@@ -31,6 +31,7 @@ local-embed = ["sentence-transformers>=3", "torch"]  # torch는 아래 CPU 빌�
 
 [project.scripts]
 rag-ingest = "playground.rag.ingest:main"
+rag-check = "playground.rag.check:main"
 rag-ask = "playground.rag.ask:main"
 rag-eval = "playground.rag.eval:main"
 rag-acl-eval = "playground.rag.acl_eval:main"
