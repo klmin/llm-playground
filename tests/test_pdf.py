@@ -89,6 +89,29 @@ def test_줄의_크기는_가장_많은_글자의_크기이고_공백만_있는_
     assert to_lines([]) == []
 
 
+@pytest.mark.parametrize(
+    ("shown", "expected"),
+    [
+        ("םולש", "שלום"),
+        ("abc 12 םולש", "שלום abc 12"),  # 오른쪽부터 읽는 줄 안의 라틴 글자·숫자
+        ("!םלוע ,םולש", "שלום, עולם!"),
+        ("the word םלוע 12 םולש here.", "the word שלום 12 עולם here."),  # 왼쪽부터
+        ("first םולש second םלוע", "first שלום second עולם"),
+        ("45 رفسلا", "السفر 45"),  # 아랍어
+        ("abc 12, 34", "abc 12, 34"),
+    ],
+)
+def test_오른쪽에서_왼쪽으로_쓴_글은_읽는_차례로_되돌린다(shown, expected):
+    assert texts(glyphs(shown)) == [expected]
+
+
+def test_글자_위에_겹쳐_그린_부호는_그_글자를_따라간다():
+    # 보이는 차례 "ב", "ש" + 모음 부호. 부호는 줄의 방향을 돌려도 "ש" 뒤에 남는다
+    base = glyphs("בש")
+    mark = Glyph("\u05b8", base[1].start + 1, base[1].start + 2, 100, 10)
+    assert texts([*base, mark]) == ["ש\u05b8ב"]
+
+
 def test_방향이_다른_글은_같은_줄로_묶지_않는다():
     turned = [replace(g, direction=(0.0, 1.0)) for g in glyphs("옆글", x=50)]
     assert texts(glyphs("본문") + turned) == ["본문", "옆글"]
@@ -253,6 +276,8 @@ def test_필터를_씌운_스트림을_푼다(tmp_path, data, filters):
         (zlib.compress(BLANKS)[:-4] + b"abcd", ["FlateDecode"]),
         (b"\0\0" + zlib.compress(BLANKS)[2:], ["FlateDecode"]),  # 머리가 깨졌다
         (b"\x81 " * (MB // 64), ["RunLengthDecode"]),
+        (b"z" * (MB // 2) + b"~>", ["ASCII85Decode"]),  # z 하나가 0 네 바이트다
+        (BLANKS[: 2 * MB], []),  # 필터가 없어도 읽는 크기다
     ],
 )
 def test_풀면_상한을_넘는_스트림은_다_풀지_않고_건너뛴다(tmp_path, data, filters):
@@ -276,7 +301,19 @@ def test_LZW는_풀어_가며_크기를_재고_넘으면_멈춘다():
     assert full == len(pdf.PDFStream({"Filter": name}, data).get_data()) > 10_000
     assert 1000 < pdf._lzw_size(data, 1000) < 2000
     with pytest.raises(pdf.TooLarge):
-        pdf._Stream({"Filter": name}, data, None, pdf._Budget(full - 1)).get_data()
+        pdf._Stream({"Filter": name}, data, None, pdf._Budget(full - 1))._checked(name, data)
+
+
+def test_RunLength는_실제로_푸는_크기로_센다(tmp_path):
+    # 그대로 옮기는 구간은 거의 커지지 않는다. 입력 길이의 배수로 어림하면 정상 파일을 막는다
+    data = b"\x7f" + b" " * 128 + b"\xff "  # 128바이트 그대로 + 2번 되풀이
+    data = data * 100 + run_length(TEXT)
+    path = write_stream_pdf(tmp_path / "a.pdf", data, "RunLengthDecode")
+    assert read(path, Limits(max_unzipped=20_000))[0].text == "Travel policy"
+    size = 130 * 100 + len(TEXT)
+    name = next(iter(pdf.LITERALS_RUNLENGTH_DECODE))
+    assert pdf._run_length_size(data) == len(pdf.PDFStream({"Filter": name}, data).get_data())
+    assert pdf._run_length_size(data) == size
 
 
 def test_푼_크기는_파일의_모든_스트림을_더한다():
@@ -285,6 +322,13 @@ def test_푼_크기는_파일의_모든_스트림을_더한다():
     with pytest.raises(pdf.TooLarge):
         budget.spend(5)
     budget.spend(4)
+
+    flate = {"Filter": next(iter(pdf.LITERALS_FLATE_DECODE))}
+    budget = pdf._Budget(10)
+    streams = [pdf._Stream(flate, zlib.compress(b"123456"), None, budget) for _ in range(2)]
+    assert streams[0].get_data() == b"123456"
+    with pytest.raises(pdf.TooLarge):
+        streams[1].get_data()
 
 
 def test_쪽_하나의_글자_수가_상한을_넘으면_쪽을_다_읽지_않는다(tmp_path):

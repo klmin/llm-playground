@@ -29,6 +29,7 @@ from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
 from pdfminer.pdftypes import (
+    LITERALS_ASCII85_DECODE,
     LITERALS_FLATE_DECODE,
     LITERALS_LZW_DECODE,
     LITERALS_RUNLENGTH_DECODE,
@@ -179,6 +180,9 @@ def _line(group: list[Glyph]) -> list[Line]:
         if not glyph.text.strip():
             blank = True
             continue
+        if solid and unicodedata.category(glyph.text[0]) == "Mn":
+            parts[-1] += glyph.text  # 앞 글자 위에 겹쳐 그리는 부호
+            continue
         if solid:
             before = solid[-1]
             if _redrawn(before, glyph):
@@ -201,7 +205,7 @@ def _line(group: list[Glyph]) -> list[Line]:
     base = next(g for g in solid if round(g.size, 1) == size)
     return [
         Line(
-            text=" ".join("".join(parts).split()),
+            text=" ".join("".join(_logical(parts)).split()),
             size=size,
             height=round(base.baseline, 1),
             left=solid[0].start,
@@ -211,6 +215,49 @@ def _line(group: list[Glyph]) -> list[Line]:
             columns=columns,
         )
     ]
+
+
+def _logical(parts: list[str]) -> list[str]:
+    """왼쪽부터 보이는 차례의 글자들을 읽는 차례로. 히브리어·아랍어는 오른쪽에서 왼쪽으로 쓰되 그
+    안의 라틴 글자와 숫자는 왼쪽에서 오른쪽으로 쓴다. 글자가 많은 쪽을 줄의 방향으로 본다"""
+    sides = [_side(part) for part in parts]
+    if "R" not in sides:
+        return parts
+    if sides.count("R") >= sides.count("L"):
+        return _turn_runs(parts[::-1], sides[::-1], "L1", "R", lambda run: run[::-1])
+    return _turn_runs(parts, sides, "R", "L", _logical)
+
+
+def _turn_runs(
+    parts: list[str],
+    sides: list[str],
+    members: str,
+    others: str,
+    turn: Callable[[list[str]], list[str]],
+) -> list[str]:
+    """members로 시작하고 끝나며 사이에 others가 없는 가장 긴 구간마다 turn으로 바꾼다"""
+    turned: list[str] = []
+    start = 0
+    while start < len(parts):
+        end = start + 1
+        if sides[start] in members:
+            for at in range(start + 1, len(parts)):
+                if sides[at] in others:
+                    break
+                if sides[at] in members:
+                    end = at + 1
+            turned += turn(parts[start:end])
+        else:
+            turned.append(parts[start])
+        start = end
+    return turned
+
+
+def _side(part: str) -> str:
+    """글자를 쓰는 방향: R 오른쪽에서 왼쪽, L 왼쪽에서 오른쪽, 1 숫자,
+    -는 앞뒤를 따르는 글자(공백·문장부호)"""
+    kind = unicodedata.bidirectional(part[0])
+    return {"R": "R", "AL": "R", "L": "L", "EN": "1", "AN": "1"}.get(kind, "-")
 
 
 def _redrawn(before: Glyph, glyph: Glyph) -> bool:
@@ -283,9 +330,12 @@ class _Budget:
     def __init__(self, limit: int) -> None:
         self.left = limit
 
-    def spend(self, size: int) -> None:
+    def check(self, size: int) -> None:
         if size > self.left:
             raise TooLarge
+
+    def spend(self, size: int) -> None:
+        self.check(size)
         self.left -= size
 
 
@@ -313,23 +363,28 @@ class _Stream(PDFStream):
         data = self.rawdata
         if self.decipher:
             data = self.decipher(self.objid, self.genno, data, self.attrs)
-        for name, params in self.get_filters():
-            step = PDFStream({"Filter": name, "DecodeParms": params}, self._measured(name, data))
+        filters = self.get_filters()
+        for name, params in filters:
+            step = PDFStream({"Filter": name, "DecodeParms": params}, self._checked(name, data))
             data = step.get_data()
+            self._budget.spend(len(data))
+        if not filters:
+            self._budget.spend(len(data))
         self.data, self.rawdata = data, None
 
-    def _measured(self, name: object, data: bytes) -> bytes:
-        """data를 풀었을 때 크기를 상한에서 빼고, pdfminer가 풀 data를 돌려준다"""
+    def _checked(self, name: object, data: bytes) -> bytes:
+        """크게 불어날 수 있는 필터는 풀기 전에 상한을 넘는지 본다. pdfminer가 풀 data를 돌려준다"""
         limit = self._budget.left
         if name in LITERALS_FLATE_DECODE:
-            unpacked = _inflate(data, limit + 1)
-            self._budget.spend(len(unpacked))
-            return zlib.compress(unpacked, level=0)  # 뒤의 predictor는 pdfminer가 다룬다
+            # 넘치면 상한 + 1바이트에서 잘려 decode가 셀 때 걸린다. predictor는 pdfminer가 다룬다
+            return zlib.compress(_inflate(data, limit + 1), level=0)
         if name in LITERALS_LZW_DECODE:
-            self._budget.spend(_lzw_size(data, limit))
+            self._budget.check(_lzw_size(data, limit))
         elif name in LITERALS_RUNLENGTH_DECODE:
-            self._budget.spend(len(data) * 64)  # 두 바이트가 많아야 128바이트가 된다
-        return data  # 나머지 필터는 풀어도 커지지 않는다
+            self._budget.check(_run_length_size(data))
+        elif name in LITERALS_ASCII85_DECODE:
+            self._budget.check(data.count(b"z") * 4)  # z 하나가 0 네 바이트다
+        return data
 
 
 def _inflate(data: bytes, limit: int) -> bytes:
@@ -351,4 +406,16 @@ def _lzw_size(data: bytes, limit: int) -> int:
         size += len(chunk)
         if size > limit:
             break
+    return size
+
+
+def _run_length_size(data: bytes) -> int:
+    size = at = 0
+    while at < len(data) and (length := data[at]) != 128:  # 128은 끝
+        if length < 128:  # 뒤의 length + 1바이트를 그대로
+            size += length + 1
+            at += length + 2
+        else:  # 뒤의 1바이트를 257 - length번
+            size += 257 - length
+            at += 2
     return size
