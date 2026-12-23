@@ -72,6 +72,18 @@ def test_조금씩_내려가는_줄들을_한_줄로_묶지_않는다():
     assert "".join(line.text for line in grouped).count("글") == 4
 
 
+def test_같은_자리에서_높이만_올린_글자를_겹쳐_그린_것으로_보지_않는다(tmp_path):
+    # 분자와 분모가 같은 숫자인 식. 첨자만큼 조금 올린 글자는 같은 줄이다
+    at = "BT /F1 10 Tf 20 100 Td"
+    content = f"{at} (1) Tj ET {at} 20 Ts (1) Tj ET {at} 60 0 Td 0 Ts (m) Tj 4 Ts (2) Tj ET"
+    path = write_stream_pdf(tmp_path / "a.pdf", zlib.compress(content.encode()), "FlateDecode")
+    [lines] = pdf.Pdf(path, MB).pages(lambda count: None)
+    assert [(line.text, line.height) for line in lines] == [("1", 100), ("1", 120), ("m2", 100)]
+    # 돌려 쓴 글은 글자 행렬의 세로축으로 올린다
+    _, [raised] = draw(FakeFont(vertical=False), (0, 1, -1, 0, 50, 20), 10, ord("a"), 5)
+    assert (raised.start, raised.baseline) == (20, -45)
+
+
 def test_굵게_보이려고_겹쳐_그린_글자는_한_번만_남긴다():
     bold = glyphs("출장 규정") + glyphs("출장 규정", x=0.3)
     assert texts(bold) == ["출장 규정"]
@@ -139,8 +151,8 @@ class FakeFont:
 
 def draw(font: FakeFont, *args) -> tuple[float, list[Glyph]]:
     device = pdf._GlyphDevice(None, lambda count: None)
-    matrix, size, cid = args
-    advance = device.render_char(matrix, font, size, 1.0, 0, cid, None, None)
+    matrix, size, cid, *rise = args
+    advance = device.render_char(matrix, font, size, 1.0, *(rise or [0]), cid, None, None)
     return advance, device.take()
 
 

@@ -301,6 +301,7 @@ class _GlyphDevice(PDFTextDevice):
         self._total += len(text)
         self._count(self._total)
         a, b, c, d, x, y = matrix
+        x, y = x + c * rise, y + d * rise  # 위·아래 첨자로 올리고 내린 만큼 (Ts)
         # 글이 나아가는 방향: 가로쓰기는 글자 행렬의 가로축, 세로쓰기는 세로축의 아래쪽. 겹쳐 그리는
         # 부호는 폭이 0일 수 있어 방향을 폭이 아니라 글꼴 크기의 부호로 정한다
         vertical = font.is_vertical()
