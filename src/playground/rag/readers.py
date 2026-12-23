@@ -175,7 +175,7 @@ def _hide_running(lines: list[tuple[Line, str]], running: set[str]) -> list[Run]
     edge = set(_ends(sorted({line.height for line, _ in lines})))  # 위·아래 끝 줄의 높이
 
     def hidden(line: Line) -> bool:
-        return line.height in edge and _line_key(line.text) in running
+        return line.height in edge and line_key(line.text) in running
 
     return [Run(line.text + end, 0 if hidden(line) else line.size) for line, end in lines]
 
@@ -282,12 +282,12 @@ def _strip_running(pages: list[Page], running: set[str]) -> list[Page]:
 
 
 def _running(pages: list[Page]) -> set[str]:
-    """쪽 가장자리에 RUNNING_SHARE 이상의 쪽에서 되풀이되는 줄들(_line_key 꼴)"""
+    """쪽 가장자리에 RUNNING_SHARE 이상의 쪽에서 되풀이되는 줄들(line_key 꼴)"""
     found: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)  # 줄 → 쪽 → 그 줄의 숫자
     for page in pages:
         lines = page.text.splitlines()
         for i in _edges(lines):
-            found[_line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
+            found[line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
     least = max(2, len(pages) * RUNNING_SHARE)
     return {key for key, at in found.items() if len(at) >= least and _paged(at)}
 
@@ -307,7 +307,8 @@ def _paged(at: dict[int, tuple[int, ...]]) -> bool:
     )
 
 
-def _line_key(line: str) -> str:
+def line_key(line: str) -> str:
+    """쪽마다 되풀이되는 줄인지 볼 때 쓰는 꼴: 공백을 빼고 숫자를 #으로"""
     return re.sub(r"\d+", "#", "".join(line.split()))
 
 
@@ -323,14 +324,14 @@ def _ends[T](items: list[T]) -> list[T]:
 
 def _edge_keys(text: str) -> list[str]:
     lines = text.splitlines()
-    return [_line_key(lines[i]) for i in _edges(lines)]
+    return [line_key(lines[i]) for i in _edges(lines)]
 
 
 def _strip_edges(text: str, running: set[str], seen: set[str]) -> str:
     lines = text.splitlines()
     drop = set()
     for i in _edges(lines):
-        key = _line_key(lines[i])
+        key = line_key(lines[i])
         if key in running:
             if key in seen:
                 drop.add(i)
