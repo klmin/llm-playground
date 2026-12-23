@@ -1,0 +1,179 @@
+"""다른 프로세스에서 읽기: 시간 상한, 죽은 파서, 답의 짝 (모델·네트워크 없음)."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+from docx import Document
+
+from playground.rag import isolated, readers
+from playground.rag.isolated import read
+from playground.rag.readers import Limits, Unreadable
+from test_pdf import write_stream_pdf
+
+FIXTURES = Path(__file__).parent / "fixtures"
+TRAVEL_PDF = FIXTURES / "travel.pdf"
+
+
+@pytest.fixture
+def slow_pdf(tmp_path) -> Path:
+    """상한 안에서 몇 초 걸리는 PDF (글자 150만 개)"""
+    content = b"BT /F1 10 Tf (" + b"a" * 1_500_000 + b") Tj ET"
+    return write_stream_pdf(tmp_path / "slow.pdf", zlib.compress(content), "FlateDecode")
+
+
+def pid() -> int:
+    return isolated._parser._process.pid
+
+
+def test_같은_프로세스에서_읽은_것과_같고_자식은_다시_쓴다(tmp_path):
+    paths = [TRAVEL_PDF, FIXTURES / "handbook.pdf"]
+    assert [read(p) for p in paths[:1]] == [readers.read(p) for p in paths[:1]]
+    first = pid()
+    assert [read(p) for p in paths] == [readers.read(p) for p in paths]
+    doc = Document()
+    doc.add_paragraph("줄바꿈과 따옴표 \"'\\ 이모지 🙂")
+    doc.save(tmp_path / "가.docx")
+    assert read(tmp_path / "가.docx") == readers.read(tmp_path / "가.docx")
+    assert pid() == first != os.getpid()
+
+
+def test_상대_경로는_지금_폴더에서_찾는다(tmp_path, monkeypatch):
+    read(TRAVEL_PDF)  # 자식은 이미 다른 폴더에서 떠 있다
+    (tmp_path / "a.pdf").write_bytes(TRAVEL_PDF.read_bytes())
+    monkeypatch.chdir(tmp_path)
+    assert len(read(Path("a.pdf"))) == 2
+
+
+def test_시간이_넘으면_자식을_끝내고_다음_파일은_새_자식이_읽는다(slow_pdf):
+    read(TRAVEL_PDF)
+    before = pid()
+    start = time.monotonic()
+    with pytest.raises(Unreadable, match="너무 오래 걸립니다 \\(상한 0.3초\\)"):
+        read(slow_pdf, Limits(max_seconds=0.3))
+    assert time.monotonic() - start < 2
+    with pytest.raises(ProcessLookupError):
+        os.kill(before, 0)
+    assert len(read(TRAVEL_PDF)) == 2
+    assert pid() != before
+
+
+def test_파서가_죽으면_그_파일만_읽지_못한다(slow_pdf):
+    read(TRAVEL_PDF)
+    threading.Timer(0.3, os.kill, (pid(), signal.SIGKILL)).start()
+    with pytest.raises(Unreadable, match="비정상 종료했습니다 \\(종료 코드 -9\\)"):
+        read(slow_pdf)
+    assert len(read(TRAVEL_PDF)) == 2
+
+
+def test_쉬는_동안_죽은_자식은_새로_띄운다():
+    read(TRAVEL_PDF)
+    os.kill(pid(), signal.SIGKILL)
+    isolated._parser._process.wait()
+    assert len(read(TRAVEL_PDF)) == 2
+
+
+def test_답을_기다리다_멈추면_늦은_답을_다음_파일의_답으로_읽지_않는다(slow_pdf, monkeypatch):
+    read(TRAVEL_PDF)
+    process = isolated._parser._process
+
+    class Interrupted:
+        close = process.stdout.close
+
+        def readline(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(process, "stdout", Interrupted())
+    with pytest.raises(KeyboardInterrupt):
+        read(slow_pdf)
+    assert process.poll() is not None
+    assert read(TRAVEL_PDF) == readers.read(TRAVEL_PDF)
+
+
+def test_여러_스레드가_불러도_자기_파일의_답을_받는다(monkeypatch):
+    paths = [TRAVEL_PDF, FIXTURES / "handbook.pdf"] * 4
+    real, busy = isolated._Parser._exchange, threading.Lock()
+
+    def alone(*args):
+        assert busy.acquire(blocking=False), "답을 받기 전에 다른 요청을 보냈다"
+        try:
+            return real(*args)
+        finally:
+            busy.release()
+
+    monkeypatch.setattr(isolated._Parser, "_exchange", alone)
+    with ThreadPoolExecutor(8) as pool:
+        assert [len(pages) for pages in pool.map(read, paths)] == [2, 3] * 4
+
+
+def test_자식의_예외를_같은_예외로_낸다(tmp_path):
+    (tmp_path / "broken.pdf").write_bytes(b"%PDF-1.7 garbage")
+    (tmp_path / "dir.pdf").mkdir()
+    with pytest.raises(Unreadable, match="PDF"):
+        read(tmp_path / "broken.pdf")
+    with pytest.raises(FileNotFoundError):
+        read(tmp_path / "gone.pdf")
+    with pytest.raises(IsADirectoryError):
+        read(tmp_path / "dir.pdf")
+    with pytest.raises(Unreadable, match="쪽이 너무 많습니다"):  # 상한도 넘긴다
+        read(TRAVEL_PDF, Limits(max_pages=1))
+
+
+def test_파서가_없는_형식은_자식_없이_읽는다(tmp_path):
+    isolated._parser.close()
+    (tmp_path / "a.md").write_text("가나다", encoding="utf-8")
+    assert read(tmp_path / "a.md", Limits(max_seconds=0)) == readers.read(tmp_path / "a.md")
+    with pytest.raises(ValueError):
+        read(tmp_path / "a.png")
+    assert isolated._parser._process is None
+
+
+SERVE = "from playground.rag import isolated, readers\n"
+
+
+def serve(setup: str, path: Path, limits: Limits) -> subprocess.CompletedProcess[str]:
+    """setup을 실행한 자식에게 요청 하나를 보내고 끝날 때까지 기다린다"""
+    request = json.dumps({"path": str(path), "limits": asdict(limits)}) + "\n"
+    return subprocess.run(
+        [sys.executable, "-c", f"{SERVE}{setup}\nisolated._serve()"],
+        input=request, capture_output=True, text=True, timeout=30,
+    )
+
+
+def test_부모가_끝내지_못해도_자식은_상한_뒤에_스스로_끝난다(slow_pdf):
+    done = serve("isolated.ORPHAN_SECONDS = 0", slow_pdf, Limits(max_seconds=0.3))
+    assert done.returncode == 1
+    assert done.stdout.splitlines() == ['{"ready": true}']
+
+
+def test_다_읽고_쉬는_자식은_상한이_지나도_끝나지_않는다():
+    child = subprocess.Popen(
+        [sys.executable, "-c", f"{SERVE}isolated.ORPHAN_SECONDS = 0\nisolated._serve()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    with child:
+        request = {"path": str(TRAVEL_PDF), "limits": asdict(Limits(max_seconds=1))}
+        child.stdin.write(json.dumps(request) + "\n")
+        child.stdin.flush()
+        assert "ready" in child.stdout.readline() and "pages" in child.stdout.readline()
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=1.3)
+        child.stdin.close()
+        assert child.wait(timeout=10) == 0  # 부모가 입력을 닫으면 끝난다
+
+
+def test_읽는_동안_출력한_글은_답에_섞이지_않는다():
+    noisy = "real = readers.read\nreaders.read = lambda *a: print('잡음', flush=True) or real(*a)"
+    done = serve(noisy, TRAVEL_PDF, Limits())
+    assert done.returncode == 0 and "잡음" in done.stderr
+    ready, answer = map(json.loads, done.stdout.splitlines())
+    assert [number for _, number in answer["pages"]] == [1, 2]
