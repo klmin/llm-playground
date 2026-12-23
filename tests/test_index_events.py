@@ -242,12 +242,13 @@ def test_너무_오래_걸리는_파일은_옛_내용도_뺀다(docs, run, monke
     assert run(("upsert", "travel.pdf", 3)) == ["indexed"]
 
 
-def test_파싱_프로세스를_띄우지_못하면_색인을_지우지_않고_실패한다(docs, run, monkeypatch):
+@pytest.mark.parametrize("python", ["/bin/false", "/없는/python"])  # 바로 죽음, 실행 파일 없음
+def test_파싱_프로세스를_띄우지_못하면_색인을_지우지_않고_실패한다(docs, run, monkeypatch, python):
     # 파일 탓이 아니다. 읽을 수 없는 파일로 보면 색인이 파일마다 지워진다
     shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
     run(("upsert", "travel.pdf", 1))
     isolated._parser.close()
-    monkeypatch.setattr(isolated.sys, "executable", "/bin/false")
+    monkeypatch.setattr(isolated.sys, "executable", python)
     with pytest.raises(RuntimeError, match="띄우지 못했습니다"):
         run(("upsert", "travel.pdf", 2))
     assert texts("travel.pdf") != []

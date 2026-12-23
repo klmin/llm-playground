@@ -32,6 +32,7 @@ from playground.rag import readers
 from playground.rag.chunking import Page
 from playground.rag.readers import Limits, Unreadable
 
+START_FAILED = "파일을 읽는 프로세스를 띄우지 못했습니다"
 START_SECONDS = 30  # 자식이 파이썬을 띄우고 준비를 알릴 때까지
 ORPHAN_SECONDS = 5  # 부모가 먼저 죽어 끝낼 사람이 없으면 상한보다 이만큼 뒤에 스스로 끝난다
 
@@ -76,15 +77,19 @@ class _Parser:
     def _running(self) -> subprocess.Popen[str]:
         if self._process is None or self._process.poll() is not None:
             self._stop()
-            self._process = subprocess.Popen(
-                [sys.executable, "-m", __name__],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                encoding="ascii",
-            )
+            try:
+                self._process = subprocess.Popen(
+                    [sys.executable, "-m", __name__],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    encoding="ascii",
+                )
+            except OSError as e:
+                # 그대로 두면 파이썬이 없다는 FileNotFoundError를 문서가 지워졌다는 뜻으로 읽는다
+                raise RuntimeError(f"{START_FAILED} ({e})") from e
             ready, _ = self._exchange(self._process, None, START_SECONDS)
             if ready is None:
-                raise RuntimeError("파일을 읽는 프로세스를 띄우지 못했습니다")
+                raise RuntimeError(START_FAILED)
         return self._process
 
     def _exchange(

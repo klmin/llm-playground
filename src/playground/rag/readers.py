@@ -65,15 +65,15 @@ class Limits:
 
     @classmethod
     def from_env(cls) -> Limits:
-        def number(name: str, default: float, unit: int = 1) -> int:
+        def number(name: str, default: float, unit: int = 1) -> float:
             raw = os.getenv(name)
-            return int(float(raw) * unit if raw else default)
+            return float(raw) * unit if raw else default
 
         return cls(
-            max_bytes=number("INGEST_MAX_MB", cls.max_bytes, MB),
-            max_pages=number("INGEST_MAX_PAGES", cls.max_pages),
-            max_unzipped=number("INGEST_MAX_UNZIPPED_MB", cls.max_unzipped, MB),
-            max_chars=number("INGEST_MAX_CHARS", cls.max_chars),
+            max_bytes=int(number("INGEST_MAX_MB", cls.max_bytes, MB)),
+            max_pages=int(number("INGEST_MAX_PAGES", cls.max_pages)),
+            max_unzipped=int(number("INGEST_MAX_UNZIPPED_MB", cls.max_unzipped, MB)),
+            max_chars=int(number("INGEST_MAX_CHARS", cls.max_chars)),
             max_seconds=number("INGEST_MAX_SECONDS", cls.max_seconds),
         )
 

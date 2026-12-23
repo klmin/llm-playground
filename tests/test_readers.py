@@ -498,8 +498,8 @@ def test_상한은_환경_변수로_바꾸고_주지_않으면_기본값(tmp_pat
     monkeypatch.setenv("INGEST_MAX_MB", "0.5")
     monkeypatch.setenv("INGEST_MAX_PAGES", "3")
     monkeypatch.setenv("INGEST_MAX_UNZIPPED_MB", "")  # 빈 값은 기본값
-    monkeypatch.setenv("INGEST_MAX_SECONDS", "7")
-    assert Limits.from_env() == Limits(max_bytes=MB // 2, max_pages=3, max_seconds=7)
+    monkeypatch.setenv("INGEST_MAX_SECONDS", "0.5")
+    assert Limits.from_env() == Limits(max_bytes=MB // 2, max_pages=3, max_seconds=0.5)
 
     monkeypatch.setenv("INGEST_MAX_CHARS", "2")  # read에 limits를 주지 않으면 환경 변수를 따른다
     (tmp_path / "a.md").write_text("가나다", encoding="utf-8")
