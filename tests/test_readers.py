@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 from docx import Document
-from pypdf import PageObject, PdfReader, PdfWriter
+from pdfminer.pdfinterp import PDFPageInterpreter
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject,
     DecodedStreamObject,
@@ -15,7 +16,7 @@ from pypdf.generic import (
     NumberObject,
 )
 
-from playground.rag import readers
+from playground.rag import pdf, readers
 from playground.rag.chunking import Page, chunk_pages
 from playground.rag.readers import MB, Limits, Unreadable, read
 from playground.rag.references import doc_title
@@ -28,26 +29,6 @@ def test_PDF는_쪽마다_읽고_쪽_번호를_남긴다():
     assert [p.number for p in pages] == [1, 2]
     assert "국내 출장 숙박비" in pages[0].text and "해외" not in pages[0].text
     assert "해외 출장 숙박비" in pages[1].text
-
-
-def test_PDF_글자의_겹친_공백과_줄_끝_공백을_정리한다():
-    # 글꼴이 바뀌는 자리(한글 사이의 숫자 등)에서 공백이 겹쳐 나온다
-    raw = "  1  박에\t10\u00a0 만 원 \n\n  다음 줄  "
-    assert readers._tidy(raw) == "1 박에 10 만 원\n\n다음 줄"
-
-
-def test_PDF_한글_뒤에_따로_그린_닫는_문장부호_앞의_공백만_뺀다():
-    # 따로 그린 문장부호는 앞 조각의 끝을 짧게 잡아 공백이 붙어 나온다 (WORD_SPACE)
-    pieces = ["아니다", " .", "\n커피 ", ",", " 차 (예시", " )", " · ", "인사총무팀"]
-    # 원문일 수 있는 공백: 한 조각 안("pip install ."), 한글 뒤가 아닌 자리("cd ..")
-    pieces += ["\n그리고", " ...", "\npip install .", "\ncd", " ..", " [ -f config", " ]"]
-    # 문장부호만 그린 조각이 아니거나, 앞 조각이 한글로 끝나지 않으면 그대로
-    pieces += ["\n비용", " 항목.", "\n예시 RAG", " ."]
-    drawn = [D(Run(text, 10), 0, 0) for text in pieces]
-    assert readers._join(drawn) == (
-        "아니다.\n커피, 차 (예시) · 인사총무팀\n그리고...\npip install .\ncd .. [ -f config ]"
-        "\n비용 항목.\n예시 RAG ."
-    )
 
 
 HANDBOOK_PDF = Path(__file__).parent / "fixtures" / "handbook.pdf"
@@ -68,11 +49,13 @@ def test_PDF_첫_쪽의_큰_글자를_제목으로_알아본다():
     assert doc_title(read(HANDBOOK_PDF)[0].text) == "신입 안내서"
 
 
-def test_PDF_낱말_사이_간격과_따로_그린_공백_글자를_읽는_순서대로_띄운다():
-    # LibreOffice PDF: 낱말 사이는 TJ 간격으로만 띄우고, 공백 글자는 줄 오른쪽에 따로 먼저 그린다
+def test_PDF_따로_그린_공백_글자와_낱말_가운데_줄바꿈을_원문대로_되살린다():
+    # LibreOffice PDF: 한 줄의 공백 글자를 먼저 모아 그리고, 숫자는 다른 글꼴로 따로 그린다
     text = read(HANDBOOK_PDF)[0].text
-    assert "이 문서는 테스트를 위해 지어낸 예시다. 실제 회\n사 규정이 아니다." in text
+    assert "이 문서는 테스트를 위해 지어낸 예시다. 실제 회사 규정이 아니다.\n" in text
     assert "첫날 아침 9시에 1층 안내 데스크에서 출입증을" in text
+    # 낱말 사이에서 바뀐 줄은 그대로 둔다 (줄 끝에 공백 글자가 있다)
+    assert "수습이 끝나기 2주 전에\n팀장과 면담한다" in read(HANDBOOK_PDF)[2].text
 
 
 def write_text_pdf(path: Path, *contents: str) -> Path:
@@ -107,16 +90,12 @@ def test_PDF_글자_크기는_글꼴_크기에_글자_행렬과_변환_행렬의
     assert text.startswith("# Travel Policy\n")
 
 
-def test_PDF_회전된_글자도_두_행렬을_합성한_세로_배율로_크기를_잰다():
-    drawn: list[readers.Drawn] = []
-    visit = readers._drawn_visitor(drawn)
-    # 글자 행렬이 90도 돌아 세로 벡터가 (-1, 0)이 되면 변환 행렬의 세로 2배는 닿지 않는다
-    visit("회전", [1, 0, 0, 2, 0, 0], [0, 1, -1, 0, 0, 0], None, 10)
-    visit("확대", [2, 0, 0, 2, 0, 5], [10, 0, 0, 10, 7, 100], None, 1)
-    visit("", [1, 0, 0, 1, 0, 0], [1, 0, 0, 1, 0, 0], None, 1)  # 낸 글이 없으면 남기지 않는다
-    assert [d.run.size for d in drawn] == [10.0, 20.0]
-    assert [d.height for d in drawn] == [0.0, 205.0]  # 원점 높이 100 × 2 + 5
-    assert [d.x for d in drawn] == [0.0, 14.0]  # 원점 가로 7 × 2 + 0
+def test_PDF_회전된_글자도_두_행렬을_합성한_세로_배율로_크기를_재고_줄로_묶는다(tmp_path):
+    # 90도 돌린 글자 행렬의 세로 벡터는 (-1, 0)이라 변환 행렬의 세로 2배가 닿지 않는다
+    content = "q 1 0 0 2 0 0 cm BT /F1 10 Tf 0 1 -1 0 50 20 Tm (Travel policy) Tj ET Q"
+    path = write_text_pdf(tmp_path / "a.pdf", content)
+    [[line]] = pdf.Pdf(path, MB).pages(lambda count: None)
+    assert (line.text, line.size, line.direction) == ("Travel policy", 10.0, (0.0, 1.0))
 
 
 def write_wide_space_pdf(path: Path, content: str) -> Path:
@@ -133,7 +112,6 @@ def write_wide_space_pdf(path: Path, content: str) -> Path:
 
 
 def test_PDF_한_BT_안에서_글꼴을_다시_정하며_차례대로_그린_공백은_남긴다(tmp_path):
-    # pypdf는 Tf마다 조각을 내보내지만 Tj가 나아간 거리를 자리에 더하지 않아 셋 다 x가 같다
     content = "BT /F1 10 Tf 20 150 Td (Travel) Tj /F1 10 Tf ( ) Tj /F1 10 Tf (policy) Tj ET"
     assert read(write_text_pdf(tmp_path / "a.pdf", content))[0].text == "Travel policy"
 
@@ -158,28 +136,7 @@ def test_PDF_첫_쪽의_공백_조각은_머리글_자리를_가리는_가장자
     assert pages[0].text.startswith("# Travel Policy\nCompany Rules\n")
 
 
-Run, Title, D = readers.Run, readers.Title, readers.Drawn
-
-
-def test_읽는_순서_밖에서_그린_공백_조각만_뺀다():
-    drawn = [
-        D(Run("  ", 11), 300, 50),  # 줄 오른쪽에 먼저 그린 공백: 뒤의 글이 왼쪽에서 시작
-        D(Run("모든 직원은", 11), 300, 28),
-        D(Run(" ", 11), 300, 90),  # 차례대로 그린 공백: 뒤의 글이 오른쪽에서 시작
-        D(Run("1", 11), 300, 95),
-        D(Run("   ", 11), 300, 140),
-        D(Run("년에", 11), 300, 100),
-        D(Run(" ", 11), 300, 120),  # 같은 자리: 한 BT 안에서 차례대로 그린 공백일 수 있다
-        D(Run("한 번", 11), 300, 120),
-        D(Run(" \n", 11), 300, 150),  # 줄을 바꾸는 조각은 남긴다
-        D(Run("  ", 11), 280, 60),  # 다음 줄의 글: 높이가 다르면 남긴다
-        D(Run("받는다", 11), 260, 28),
-        D(Run("  ", 11), 260, 80),  # 뒤에 글이 없다
-    ]
-    kept = readers._in_reading_order(drawn)
-    assert [d.run.text for d in kept] == [
-        "모든 직원은", " ", "1", "년에", " ", "한 번", " \n", "  ", "받는다", "  "
-    ]
+Run, Title = readers.Run, readers.Title
 
 
 def test_PDF_머리글과_같은_글이라도_가장자리가_아닌_큰_글자는_제목이다(tmp_path):
@@ -207,37 +164,20 @@ def test_PDF_쪽마다_되풀이되는_머리글은_제목보다_커도_제목�
 
 
 
-def test_머리글_조각은_가장자리에서_이어_붙여_줄과_똑같을_때만_크기_후보에서_뺀다():
+def test_머리글은_가장자리에서_줄과_똑같을_때만_크기_후보에서_뺀다():
     running = {"사내규정집·인사총무팀", "대외비-#-"}
-    drawn = [
-        D(Run("사내 규정집 ", 9), 280),
-        D(Run("· 인사총무팀", 9), 280),
-        D(Run("초안", 10), 260),
-        D(Run("사내 규정집 · 인사총무팀", 18), 240),  # 머리글과 같은 글이지만 가장자리가 아니다
-        D(Run("규정", 18), 220),  # 머리글 안에 있는 글이지만 머리글 줄은 아니다
-        D(Run("사내 규정집", 9), 40),  # 머리글 앞부분만
-        D(Run("대외비 - 3 -", 9), 20),
+    lines = [
+        (pdf.Line("사내 규정집 · 인사총무팀", 9, 280), "\n"),
+        (pdf.Line("초안", 10, 260), "\n"),
+        (pdf.Line("사내 규정집 · 인사총무팀", 18, 240), "\n"),  # 가장자리가 아니다
+        (pdf.Line("사내 규", 18, 220), ""),  # 줄 뒤에 올 글까지 글로 남긴다
+        (pdf.Line("사내 규정집", 9, 40), "\n"),  # 머리글 앞부분만
+        (pdf.Line("대외비 - 3 -", 9, 20), "\n"),
     ]
-    assert readers._hide_running(drawn, running) == [
-        Run("사내 규정집 ", 0),
-        Run("· 인사총무팀", 0),
-        Run("초안", 10),
-        Run("사내 규정집 · 인사총무팀", 18),
-        Run("규정", 18),
-        Run("사내 규정집", 9),
-        Run("대외비 - 3 -", 0),
-    ]
-    assert readers._hide_running(drawn, set()) == [d.run for d in drawn]
-    # 머리글로 시작하는 제목 줄은 줄 전체가 머리글이 아니다
-    drawn = [
-        D(Run("Company", 24), 280),
-        D(Run("Company", 18), 250),
-        D(Run(" Policy", 18), 250),
-        D(Run("본문 " * 20, 10), 200),
-    ]
-    runs = readers._hide_running(drawn, {"Company"})
-    assert runs[0] == Run("Company", 0) and runs[1:] == [d.run for d in drawn[1:]]
-    assert readers.find_title(runs) == Title("Company Policy", offset=len("Company"))
+    runs = readers._hide_running(lines, running)
+    assert [r.size for r in runs] == [0, 10, 18, 18, 9, 0]
+    assert [r.text for r in runs] == [line.text + end for line, end in lines]
+    assert all(r.size for r in readers._hide_running(lines, set()))
 
 
 def test_제목은_본문보다_확실히_큰_글자로_처음_이어진_조각이다():
@@ -485,26 +425,28 @@ def test_상한을_넘는_파일은_열지_않고_건너뛴다(tmp_path):
     assert read(tmp_path / "big.md", Limits(max_bytes=300))
 
 
+def count_pages(monkeypatch) -> list[int]:
+    """PDF 쪽을 읽을 때마다 하나씩 는다"""
+    calls: list[int] = []
+    real = PDFPageInterpreter.process_page
+    monkeypatch.setattr(
+        PDFPageInterpreter, "process_page", lambda self, page: calls.append(1) or real(self, page)
+    )
+    return calls
+
+
 def test_쪽이_너무_많은_PDF는_글을_뽑기_전에_건너뛴다(monkeypatch):
-    extracted = []
-    monkeypatch.setattr(PageObject, "extract_text", lambda self, **kw: extracted.append(1) or "")
+    extracted = count_pages(monkeypatch)
     with pytest.raises(Unreadable, match="쪽이 너무 많습니다 \\(2쪽, 상한 1쪽\\)"):
         read(TRAVEL_PDF, Limits(max_pages=1))
     assert extracted == []
 
 
 def test_뽑은_글이_너무_길면_남은_쪽은_뽑지_않는다(monkeypatch):
-    calls = []
-    real = PageObject.extract_text
-
-    def counting(self, *args, **kwargs):
-        calls.append(1)
-        return real(self, *args, **kwargs)
-
-    monkeypatch.setattr(PageObject, "extract_text", counting)
+    extracted = count_pages(monkeypatch)
     with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
         read(TRAVEL_PDF, Limits(max_chars=10))
-    assert len(calls) == 1  # 1쪽에서 넘어 2쪽은 뽑지 않았다
+    assert len(extracted) == 1  # 1쪽에서 넘어 2쪽은 뽑지 않았다
 
 
 def test_글자_수_상한은_모든_형식에_걸린다(tmp_path):

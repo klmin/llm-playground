@@ -1,9 +1,9 @@
 """파일을 색인할 글로 읽는다. 형식마다 읽는 함수 하나를 READERS에 둔다.
 
     .md .txt   그대로 (UTF-8)
-    .pdf       쪽마다 글자 층을 뽑는다 (pypdf). 쪽 번호를 청크에 남겨 "문서 p.3"으로 인용한다.
-               쪽마다 되풀이되는 머리글·바닥글은 처음 한 번만 남긴다 (_strip_running).
-               글자 간격과 그린 자리로 띄어쓰기를 살린다 (WORD_SPACE, _in_reading_order)
+    .pdf       쪽마다 글자 자리로 줄과 띄어쓰기를 살린다 (rag/pdf.py, pdfminer.six). 쪽 번호를
+               청크에 남겨 "문서 p.3"으로 인용한다. 쪽마다 되풀이되는 머리글·바닥글은 처음
+               한 번만 남긴다 (_strip_running)
     .docx      본문 순서대로 문단과 표를 읽는다 (python-docx). 제목 스타일은 "# 제목"으로 바꿔
                참조 따라가기(references.doc_title)가 문서 이름을 알아보게 한다
     .hwp .hwpx 한글 문서. 본문 순서대로 문단과 표를 읽는다 (rag/hwp.py, olefile·lxml)
@@ -19,12 +19,12 @@
 - 쪽 수: PDF를 열고 글을 뽑기 전에 본다. 수천 쪽 PDF는 쪽마다 파싱하느라 오래 걸린다
 - 풀었을 때 크기: DOCX·HWPX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
   zip 목록의 크기 합을 본다. zipfile은 목록에 적힌 크기보다 많이 풀지 않으므로 목록을 믿어도 된다.
-  HWP는 본문 스트림을 풀면서 세다가 넘으면 멈춘다
+  HWP는 본문 스트림을 풀면서 세다가 넘으면 멈추고, PDF는 스트림을 풀기 전에 재서 더한다
 - 뽑은 글자 수: 쪽 수가 적어도 글이 아주 많으면 청크·임베딩 비용이 커진다. 다 읽은 뒤에
-  세면 메모리는 이미 쓴 뒤라, 읽으면서 센다: 텍스트는 상한 + 1자까지만 읽고, PDF는 쪽마다,
+  세면 메모리는 이미 쓴 뒤라, 읽으면서 센다: 텍스트는 상한 + 1자까지만 읽고, PDF는 글자마다,
   DOCX·HWP는 문단·표 행마다 세다가 넘으면 멈춘다
-- 이미 파서가 막는 것: pypdf는 스트림마다 풀었을 때 75MB 상한이 있고, python-docx는 XML 엔티티를
-  펼치지 않는다(billion laughs). 처리 시간 상한은 없다 (프로세스를 나눠야 한다)
+- 이미 파서가 막는 것: python-docx는 XML 엔티티를 펼치지 않는다(billion laughs).
+  처리 시간 상한은 없다 (프로세스를 나눠야 한다)
 
 새 형식은 (Path, Limits) → list[Page] 함수를 만들어 READERS에 넣으면 ingest와 증분 색인이
 함께 읽는다.
@@ -32,8 +32,6 @@
 
 from __future__ import annotations
 
-import logging
-import math
 import os
 import re
 import zipfile
@@ -41,10 +39,14 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import groupby, takewhile
+from itertools import takewhile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from playground.rag.chunking import Page
+
+if TYPE_CHECKING:
+    from playground.rag.pdf import Line
 
 MB = 1024 * 1024
 
@@ -55,7 +57,7 @@ class Limits:
 
     max_bytes: int = 50 * MB
     max_pages: int = 1_000  # PDF
-    max_unzipped: int = 200 * MB  # DOCX·HWPX(zip), HWP 본문을 풀었을 때
+    max_unzipped: int = 200 * MB  # DOCX·HWPX(zip), HWP 본문, PDF 스트림을 풀었을 때
     max_chars: int = 2_000_000  # 뽑은 글 (청크 400자로 약 5천 개)
 
     @classmethod
@@ -73,10 +75,6 @@ class Limits:
 
 
 Reader = Callable[[Path, Limits], list[Page]]
-
-# 깨진 PDF마다 경고를 여러 줄 남긴다. 건너뛴 이유는 Unreadable로 한 번 알리므로 오류만 둔다
-logging.getLogger("pypdf").setLevel(logging.ERROR)
-
 
 class Unreadable(Exception):
     """색인할 글을 뽑을 수 없는 파일. 메시지는 사람이 읽을 이유"""
@@ -127,124 +125,49 @@ def _text(path: Path, limits: Limits) -> list[Page]:
 
 
 def _pdf(path: Path, limits: Limits) -> list[Page]:
-    from pypdf import PdfReader
+    from playground.rag import pdf
 
-    pdf = PdfReader(path)
-    # 보기 암호가 빈 문자열인 PDF(인쇄·복사만 막은 것)는 그대로 읽을 수 있다
-    if pdf.is_encrypted and not pdf.decrypt(""):
-        raise Unreadable("암호가 걸린 PDF입니다")
-    _check("쪽이 너무 많습니다", len(pdf.pages), limits.max_pages, lambda n: f"{n:,}쪽")
-    pages: list[Page] = []
-    first: list[Drawn] = []  # 첫 쪽의 글 조각과 크기·자리 (제목 알아보기)
-    total = 0
-    for n, page in enumerate(pdf.pages, start=1):
-        drawn: list[Drawn] = []
-        page.extract_text(space_width=WORD_SPACE, visitor_text=_drawn_visitor(drawn))
-        drawn = _in_reading_order(drawn)
-        text = _tidy(_join(drawn))
-        total += len(text)
-        _check_chars(total, limits)  # 넘으면 남은 쪽은 뽑지 않는다
-        if text:
-            pages.append(Page(text, n))
-        if n == 1:
-            first = [d for d in drawn if d.run.text.strip()]
+    try:
+        document = pdf.Pdf(path, limits.max_unzipped)
+        _check("쪽이 너무 많습니다", len(document), limits.max_pages, lambda n: f"{n:,}쪽")
+        # 글자마다 세므로 넘으면 남은 글자·쪽은 읽지 않는다
+        drawn = list(document.pages(lambda count: _check_chars(count, limits)))
+    except pdf.Locked as e:
+        raise Unreadable("암호가 걸린 PDF입니다") from e
+    except pdf.TooLarge as e:
+        limit = _mb(limits.max_unzipped)
+        reason = f"풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다, 상한 {limit})"
+        raise Unreadable(reason) from e
+    joins = pdf.marks_spaces(drawn)
+    # 쪽마다 (줄, 줄 뒤에 올 글)
+    drawn = [list(zip(lines, pdf.breaks(lines, joins), strict=True)) for lines in drawn]
+    pages = [
+        Page("".join(line.text + end for line, end in lines).strip(), n)
+        for n, lines in enumerate(drawn, start=1)
+        if lines
+    ]
     if not pages:
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
     running = _running(pages)
     pages = _strip_running(pages, running)
     # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
-    runs = _hide_running(first, running)
+    runs = _hide_running(drawn[0], running)
     if pages and pages[0].number == 1 and (title := find_title(runs)):
         pages[0] = Page(mark_title(pages[0].text, title), 1)
     return pages
 
 
-# 띄어쓰기: pypdf는 TJ 배열의 간격이 글꼴 공백 폭의 0.475배 이상이면 공백을 넣는데, 공백 폭을
-# 문자 코드 32의 글자 폭으로 잡는다. LibreOffice가 넣는 서브셋 글꼴은 코드 32가 한글 글자(폭
-# 1000)라 문턱이 475가 되어 낱말 사이 간격(공백 글자 폭, 약 317)을 놓치고 "모든직원은"처럼 붙인다.
-# 그래서 모든 글꼴의 공백 폭을 pypdf가 처음에 쓰는 250(문턱 119, 라틴 글꼴의 공백 폭 250~278과
-# 비슷)으로 정한다. 대가로 코드 32인 글자도 폭이 250으로 잡혀 덩이 끝 위치가 짧아지고, 다음
-# 덩이(따로 그린 문장부호·숫자) 앞에 공백이 생긴다. 문장부호 앞의 것은 _join이 뺀다
-WORD_SPACE = 250
+def _hide_running(lines: list[tuple[Line, str]], running: set[str]) -> list[Run]:
+    """첫 쪽의 (줄, 줄 뒤에 올 글)에서 위·아래 가장자리 줄(EDGE_LINES줄씩) 중 머리글·바닥글 줄과
+    같은 것을 크기 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는 남아 제목 자리를 셀 때
+    들어간다). 머리글로 시작하는 제목("회사" / "회사 규정"), 머리글과 같은 글이라도 가장자리가
+    아닌 자리의 제목은 남는다"""
+    edge = set(_ends(sorted({line.height for line, _ in lines})))  # 위·아래 끝 줄의 높이
 
+    def hidden(line: Line) -> bool:
+        return line.height in edge and _line_key(line.text) in running
 
-@dataclass(frozen=True)
-class Drawn:
-    """PDF 쪽에 그린 글 조각과 그 자리 (x: 시작 가로 위치, height: 기준선 높이)"""
-
-    run: Run
-    height: float
-    x: float = 0.0
-
-
-def _drawn_visitor(drawn: list[Drawn]) -> Callable[..., None]:
-    """pypdf가 글을 내보낼 때마다 그 조각과 크기·자리를 drawn에 모은다. 모두 이어 붙이면
-    extract_text가 돌려주는 글과 같다"""
-
-    def visit(text: str, cm: list[float], tm: list[float], font: object, size: float) -> None:
-        # 실제 크기 = 글꼴 크기 × 글자 공간의 세로 단위 벡터 (0, 1)을 글자 행렬과 현재 변환
-        # 행렬로 차례로 옮긴 길이. 회전·비균등 배율이 섞이면 두 배율을 따로 곱하면 틀린다
-        x, y = tm[2], tm[3]
-        scale = math.hypot(x * cm[0] + y * cm[2], x * cm[1] + y * cm[3])
-        # 쪽에서의 자리 = 글자 원점 (tm[4], tm[5])을 변환 행렬로 옮긴 좌표
-        left = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
-        height = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
-        if text:
-            drawn.append(Drawn(Run(text, round(size * scale, 1)), round(height, 1), round(left, 1)))
-
-    return visit
-
-
-def _in_reading_order(drawn: list[Drawn]) -> list[Drawn]:
-    """읽는 순서 밖에서 그린 공백 조각을 뺀다. LibreOffice는 한 줄의 공백 글자를 따로 모아 오른쪽
-    자리에 먼저 그리고 줄 앞으로 돌아가 글자를 그려서, 그린 순서대로 이으면 공백이 줄 앞이나 숫자
-    뒤("1   년에")에 몰린다. 낱말 사이는 TJ 간격으로 이미 띄웠으므로(WORD_SPACE), 같은 줄의 다음
-    글이 그보다 왼쪽에서 시작하는 공백 조각만 뺀다. 차례대로 그린 공백은 남는다. pypdf는 한 BT
-    안의 Tj가 나아간 거리를 조각 자리에 더하지 않아, 차례대로 그린 공백과 다음 글이 같은 자리로
-    오기도 한다"""
-    kept: list[Drawn] = []
-    after: Drawn | None = None  # 뒤에 오는 첫 글 조각
-    for d in reversed(drawn):
-        if d.run.text.strip():
-            after = d
-        elif "\n" not in d.run.text and after and after.height == d.height and after.x < d.x:
-            continue
-        kept.append(d)
-    return kept[::-1]
-
-
-def _join(drawn: list[Drawn]) -> str:
-    """조각을 잇되, 한글 뒤에 따로 그린 닫는 문장부호 조각 앞의 공백은 뺀다. 이 공백은 원문이
-    아니라 WORD_SPACE의 대가로 앞 조각의 끝을 짧게 잡아 생긴다("아니다 ."). 한 조각 안의 공백이나
-    한글 뒤가 아닌 자리("cd ..")는 원문일 수 있어 그대로 둔다"""
-    parts: list[str] = []
-    for d in drawn:
-        text = d.run.text
-        if CLOSING.fullmatch(text.strip(" ")) and parts and HANGUL_END.search(parts[-1]):
-            parts[-1] = parts[-1].rstrip(" ")
-            text = text.lstrip(" ")
-        parts.append(text)
-    return "".join(parts)
-
-
-CLOSING = re.compile(r"[.,:;!?)\]}]+")
-HANGUL_END = re.compile(r"[가-힣] *$")
-
-
-def _hide_running(drawn: list[Drawn], running: set[str]) -> list[Run]:
-    """첫 쪽 위·아래 가장자리 줄(높이가 같은 이어진 조각들, EDGE_LINES줄씩) 중 줄 전체가
-    머리글·바닥글 줄과 같은 것의 조각들을 크기 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는
-    남아 제목 자리를 셀 때 들어간다). 줄 하나가 글꼴이 바뀌는 자리에서 여러 조각으로 그려지기도
-    해서 줄로 모아 본다. 머리글 안의 낱말이나 머리글로 시작하는 제목("회사" / "회사 규정"),
-    머리글과 같은 글이라도 가장자리가 아닌 자리의 제목은 남는다"""
-    edge = set(_ends(sorted({d.height for d in drawn})))  # 위·아래 끝 줄의 높이
-    runs: list[Run] = []
-    for height, group in groupby(drawn, key=lambda d: d.height):
-        line = [d.run for d in group]
-        if height in edge and _line_key("".join(r.text for r in line)) in running:
-            line = [Run(r.text, 0) for r in line]
-        runs += line
-    return runs
+    return [Run(line.text + end, 0 if hidden(line) else line.size) for line, end in lines]
 
 
 # 제목 알아보기: 글자 크기가 본문보다 확실히 큰 앞쪽 글을 제목으로 보고 첫 줄을 "# 제목"으로
@@ -267,7 +190,7 @@ class Title:
 
 @dataclass(frozen=True)
 class Run:
-    """글자 크기가 같은 글 조각 (PDF는 그리기 단위, 한글 문서는 문단)"""
+    """글자 크기가 같은 글 조각 (PDF는 줄, 한글 문서는 문단)"""
 
     text: str
     size: float
@@ -484,12 +407,6 @@ def _heading_mark(style: str) -> str:
         return "# "
     level = re.fullmatch(r"Heading (\d)", style)
     return "#" * int(level.group(1)) + " " if level else ""
-
-
-def _tidy(text: str) -> str:
-    """PDF 글자 층의 흔한 잡음 정리: 글꼴이 바뀌는 자리에 생기는 겹친 공백, 줄 끝 공백"""
-    lines = (re.sub(r"[ \t ]+", " ", line).strip() for line in text.splitlines())
-    return "\n".join(lines).strip()
 
 
 def _hwp(path: Path, limits: Limits) -> list[Page]:
