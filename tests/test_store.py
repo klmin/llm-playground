@@ -1,6 +1,7 @@
 """색인 교체·정리 동작 (임시 폴더의 Chroma와 가짜 임베딩으로, 네트워크 없음)."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -343,6 +344,15 @@ def test_읽지_못하는_파일은_건너뛰고_예전에_색인한_내용도_�
     ingest(docs)
     assert ids("a.docx") == [] and ids("ok.md")
     assert "a.docx: 건너뜀" in capsys.readouterr().out
+
+
+def test_너무_오래_걸리는_파일은_건너뛴다(tmp_path, capsys, monkeypatch):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    shutil.copy(Path(__file__).parent / "fixtures" / "travel.pdf", docs)
+    monkeypatch.setenv("INGEST_MAX_SECONDS", "0")  # 어떤 파일이든 넘는다
+    ingest(docs)
+    assert "travel.pdf: 건너뜀 (읽는 데 너무 오래 걸립니다" in capsys.readouterr().out
 
 
 def test_청크의_시작_끝_쪽을_저장하고_쪽을_넘을_때만_인용에_쪽_범위를_보인다():

@@ -15,6 +15,7 @@
 올린 파일 하나가 작업자의 메모리·시간·임베딩 비용을 다 쓰지 못하게 상한(Limits)을 둔다.
 넘으면 Unreadable로 그 파일만 건너뛴다. 환경 변수로 바꾼다
     INGEST_MAX_MB=50  INGEST_MAX_PAGES=1000  INGEST_MAX_UNZIPPED_MB=200  INGEST_MAX_CHARS=2000000
+    INGEST_MAX_SECONDS=60
 - 파일 크기: 읽기 전에 본다 (모든 형식)
 - 쪽 수: PDF를 열고 글을 뽑기 전에 본다. 수천 쪽 PDF는 쪽마다 파싱하느라 오래 걸린다
 - 풀었을 때 크기: DOCX·HWPX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
@@ -24,7 +25,8 @@
   세면 메모리는 이미 쓴 뒤라, 읽으면서 센다: 텍스트는 상한 + 1자까지만 읽고, PDF는 글자마다,
   DOCX·HWP는 문단·표 행마다 세다가 넘으면 멈춘다
 - 이미 파서가 막는 것: python-docx는 XML 엔티티를 펼치지 않는다(billion laughs).
-  처리 시간 상한은 없다 (프로세스를 나눠야 한다)
+- 걸리는 시간: 여기서는 보지 않는다. 색인은 rag/isolated.py로 읽어 다른 프로세스에서 파싱하고,
+  상한을 넘으면 그 프로세스를 끝낸다
 
 새 형식은 (Path, Limits) → list[Page] 함수를 만들어 READERS에 넣으면 ingest와 증분 색인이
 함께 읽는다.
@@ -59,22 +61,25 @@ class Limits:
     max_pages: int = 1_000  # PDF
     max_unzipped: int = 200 * MB  # DOCX·HWPX(zip), HWP 본문, PDF 스트림을 풀었을 때
     max_chars: int = 2_000_000  # 뽑은 글 (청크 400자로 약 5천 개)
+    max_seconds: float = 60  # 파싱 (rag/isolated.py). 1000쪽이나 200만 자 PDF가 20초 안쪽이다
 
     @classmethod
     def from_env(cls) -> Limits:
-        def number(name: str, default: int, unit: int = 1) -> int:
+        def number(name: str, default: float, unit: int = 1) -> float:
             raw = os.getenv(name)
-            return int(float(raw) * unit) if raw else default
+            return float(raw) * unit if raw else default
 
         return cls(
-            max_bytes=number("INGEST_MAX_MB", cls.max_bytes, MB),
-            max_pages=number("INGEST_MAX_PAGES", cls.max_pages),
-            max_unzipped=number("INGEST_MAX_UNZIPPED_MB", cls.max_unzipped, MB),
-            max_chars=number("INGEST_MAX_CHARS", cls.max_chars),
+            max_bytes=int(number("INGEST_MAX_MB", cls.max_bytes, MB)),
+            max_pages=int(number("INGEST_MAX_PAGES", cls.max_pages)),
+            max_unzipped=int(number("INGEST_MAX_UNZIPPED_MB", cls.max_unzipped, MB)),
+            max_chars=int(number("INGEST_MAX_CHARS", cls.max_chars)),
+            max_seconds=number("INGEST_MAX_SECONDS", cls.max_seconds),
         )
 
 
 Reader = Callable[[Path, Limits], list[Page]]
+
 
 class Unreadable(Exception):
     """색인할 글을 뽑을 수 없는 파일. 메시지는 사람이 읽을 이유"""
@@ -100,6 +105,11 @@ def read(path: Path, limits: Limits | None = None) -> list[Page]:
 
 def supported(path: str | Path) -> bool:
     return Path(path).suffix.lower() in READERS
+
+
+def needs_parser(path: Path) -> bool:
+    """파서로 푸는 형식인지. 그대로 읽는 형식은 오래 걸리거나 죽을 일이 없다"""
+    return READERS.get(path.suffix.lower(), _text) is not _text
 
 
 def _check(reason: str, value: int, limit: int, show: Callable[[int], str] = str) -> None:

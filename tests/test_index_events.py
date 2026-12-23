@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import shutil
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from playground.rag import index_events, index_worker, store
+from playground.rag import index_events, index_worker, isolated, store
 from playground.rag.index_events import FileEvent
 from test_store import FakeEmbedding
 
@@ -192,8 +193,6 @@ def test_색인하지_않는_파일_종류는_건너뛴다(docs, run):
 
 
 def test_PDF는_쪽_번호와_함께_색인하고_같은_내용이면_건너뛴다(docs, run):
-    import shutil
-
     shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
     assert run(("upsert", "travel.pdf", 1), ("upsert", "travel.pdf", 2)) == [
         "indexed",
@@ -215,8 +214,6 @@ def test_쪽_있는_문서의_청킹_방식이_바뀌면_PDF만_fingerprint가_�
 
 
 def test_읽지_못하게_바뀐_파일은_옛_내용을_빼고_고치면_다시_색인한다(docs, run):
-    import shutil
-
     shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
     run(("upsert", "travel.pdf", 1))
     (docs / "travel.pdf").write_bytes(b"%PDF-1.7 broken")
@@ -233,6 +230,28 @@ def test_상한을_넘게_커진_파일은_옛_내용도_뺀다(docs, run, monke
     monkeypatch.setenv("INGEST_MAX_CHARS", "100")
     assert run(("upsert", "a.md", 2)) == ["unreadable"]
     assert texts("a.md") == []
+
+
+def test_너무_오래_걸리는_파일은_옛_내용도_뺀다(docs, run, monkeypatch):
+    shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
+    assert run(("upsert", "travel.pdf", 1)) == ["indexed"]
+    monkeypatch.setenv("INGEST_MAX_SECONDS", "0")  # 어떤 파일이든 넘는다
+    assert run(("upsert", "travel.pdf", 2)) == ["unreadable"]
+    assert texts("travel.pdf") == []
+    monkeypatch.delenv("INGEST_MAX_SECONDS")
+    assert run(("upsert", "travel.pdf", 3)) == ["indexed"]
+
+
+@pytest.mark.parametrize("python", ["/bin/false", "/없는/python"])  # 바로 죽음, 실행 파일 없음
+def test_파싱_프로세스를_띄우지_못하면_색인을_지우지_않고_실패한다(docs, run, monkeypatch, python):
+    # 파일 탓이 아니다. 읽을 수 없는 파일로 보면 색인이 파일마다 지워진다
+    shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
+    run(("upsert", "travel.pdf", 1))
+    isolated._parser.close()
+    monkeypatch.setattr(isolated.sys, "executable", python)
+    with pytest.raises(RuntimeError, match="띄우지 못했습니다"):
+        run(("upsert", "travel.pdf", 2))
+    assert texts("travel.pdf") != []
 
 
 def test_폴더_밖을_가리키는_링크는_색인하지_않는다(docs, run, tmp_path):

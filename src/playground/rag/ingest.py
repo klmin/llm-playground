@@ -14,7 +14,8 @@ from pathlib import Path
 
 from playground.rag.chunking import chunk_pages
 from playground.rag.index_events import fingerprint
-from playground.rag.readers import Unreadable, read, supported
+from playground.rag.isolated import read
+from playground.rag.readers import Unreadable, supported
 from playground.rag.store import remove_missing, replace_source
 
 

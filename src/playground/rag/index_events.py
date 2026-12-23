@@ -35,7 +35,8 @@ from typing import Any, Literal
 
 from playground.rag import store
 from playground.rag.chunking import Page, chunk_pages
-from playground.rag.readers import Unreadable, read, supported
+from playground.rag.isolated import read
+from playground.rag.readers import Unreadable, supported
 
 Kind = Literal["upsert", "delete", "sync"]
 KINDS: tuple[Kind, ...] = ("upsert", "delete", "sync")
