@@ -301,10 +301,14 @@ class _GlyphDevice(PDFTextDevice):
         self._total += len(text)
         self._count(self._total)
         a, b, c, d, x, y = matrix
-        # 글이 나아가는 방향: 가로쓰기는 글자 행렬의 가로축, 세로쓰기는 세로축
-        dx, dy = (c * advance, d * advance) if font.is_vertical() else (a * advance, b * advance)
-        length = math.hypot(dx, dy)
-        ux, uy = (dx / length, dy / length) if length else (1.0, 0.0)
+        # 글이 나아가는 방향: 가로쓰기는 글자 행렬의 가로축, 세로쓰기는 세로축의 아래쪽. 겹쳐 그리는
+        # 부호는 폭이 0일 수 있어 방향을 폭이 아니라 글꼴 크기의 부호로 정한다
+        vertical = font.is_vertical()
+        forward = -fontsize if vertical else fontsize * scaling
+        dx, dy = (c, d) if vertical else (a, b)
+        scale = math.copysign(math.hypot(dx, dy), forward)
+        length = abs(advance * scale)
+        ux, uy = (dx / scale, dy / scale) if scale else (1.0, 0.0)
         start = x * ux + y * uy
         self._glyphs.append(
             Glyph(
@@ -376,8 +380,9 @@ class _Stream(PDFStream):
         """크게 불어날 수 있는 필터는 풀기 전에 상한을 넘는지 본다. pdfminer가 풀 data를 돌려준다"""
         limit = self._budget.left
         if name in LITERALS_FLATE_DECODE:
-            # 넘치면 상한 + 1바이트에서 잘려 decode가 셀 때 걸린다. predictor는 pdfminer가 다룬다
-            return zlib.compress(_inflate(data, limit + 1), level=0)
+            unpacked = _inflate(data, limit + 1)
+            self._budget.check(len(unpacked))  # 뒤의 predictor가 길이를 줄이므로 여기서 본다
+            return zlib.compress(unpacked, level=0)  # predictor는 pdfminer가 다룬다
         if name in LITERALS_LZW_DECODE:
             self._budget.check(_lzw_size(data, limit))
         elif name in LITERALS_RUNLENGTH_DECODE:

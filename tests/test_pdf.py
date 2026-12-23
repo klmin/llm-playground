@@ -117,13 +117,18 @@ def test_방향이_다른_글은_같은_줄로_묶지_않는다():
     assert texts(glyphs("본문") + turned) == ["본문", "옆글"]
 
 
+ACCENT = 0x301  # 앞 글자 위에 겹쳐 그리는 악센트
+
+
 class FakeFont:
-    """코드가 1이면 무슨 글자인지 모르는 글꼴"""
+    """코드가 1이면 무슨 글자인지 모르고, 악센트는 폭이 0인 글꼴"""
 
     def __init__(self, vertical: bool) -> None:
         self.is_vertical = lambda: vertical
 
     def char_width(self, cid: int) -> float:
+        if cid == ACCENT:
+            return 0
         return -1.0 if self.is_vertical() else 0.5
 
     def to_unichr(self, cid: int) -> str:
@@ -151,6 +156,19 @@ def test_글자의_방향은_글이_나아가는_쪽이다():
     # 글꼴 크기와 글자 행렬이 모두 뒤집힌 글은 바로 선 글이다
     _, [upright] = draw(FakeFont(vertical=False), (-1, 0, 0, -1, 30, 200), -10, ord("a"))
     assert upright == Glyph("a", 30, 35, 200, 10, (1, 0))
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize(
+    ("matrix", "size"),
+    [((1, 0, 0, 1, 9, 9), 10), ((0, 1, -1, 0, 9, 9), 10), ((-1, 0, 0, -1, 9, 9), -10)],
+)
+def test_폭이_0인_글자도_앞_글자와_같은_방향이다(vertical, matrix, size):
+    font = FakeFont(vertical)
+    _, [letter] = draw(font, matrix, size, ord("e"))
+    _, [accent] = draw(font, matrix, size, ACCENT)
+    assert accent.direction == letter.direction and accent.start == accent.end
+    assert texts([letter, accent]) == ["e\u0301"]
 
 
 def test_무슨_글자인지_모르는_글자는_빼고_자리만_나아간다():
@@ -246,6 +264,10 @@ def test_predictor를_쓴_스트림을_푼다():
     attrs = {"Filter": next(iter(pdf.LITERALS_FLATE_DECODE)), "DecodeParms": params}
     stream = pdf._Stream(attrs, zlib.compress(rows), None, pdf._Budget(100))
     assert stream.get_data() == b"\x01" * 4 + b"\x02" * 4
+    # predictor가 줄인 뒤의 8바이트는 상한 안이지만 푼 것은 10바이트다. 잘린 글을 내지 않는다
+    stream = pdf._Stream(attrs, zlib.compress(rows), None, pdf._Budget(9))
+    with pytest.raises(pdf.TooLarge):
+        stream.get_data()
 
 
 def run_length(data: bytes) -> bytes:
