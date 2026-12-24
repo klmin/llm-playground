@@ -285,6 +285,13 @@ def test_뒤에_붙은_문장부호까지_들어가지_않으면_꽉_찬_것이�
     assert joined(short, glyphs("다 또", x=6, y=85), cells=tight) == "모든 직원은 실제다 또"
 
 
+def test_표_칸에서_공백_뒤에_바뀐_줄도_공백을_그리는_문서라는_증거다():
+    after = glyphs("회사 규정을", x=6, y=85)  # 남은 폭 12에 "회"는 들어가고 " 회"는 들어가지 않는다
+    assert marks_spaces([to_lines(glyphs("모든 직원은 실제 ", x=6) + after, grid(CELL))])
+    # 문단 끝에 친 공백은 증거가 아니다
+    assert not marks_spaces([to_lines(glyphs("모든 직원은 회 ", x=6) + after, grid(CELL))])
+
+
 def test_다른_칸의_줄은_잇지_않는다():
     rows = grid((0, 95, 104, 115), (0, 60, 104, 95))
     assert joined(FIRST, glyphs("사 규정을", x=6, y=85), cells=rows).count("\n") == 1

@@ -51,6 +51,7 @@ FULL = 1.5  # 오른쪽 끝에서 이 안쪽까지 온 줄은 꽉 찼다
 LINE_PITCH = 2.5  # 이보다 아래에 있는 줄은 이어지는 줄이 아니다
 NARROW_CELL = 5.5  # 이보다 좁은 칸은 "대표이사 승인" 하나로도 꽉 차, 줄바꿈이 새 항목일 때가 많다
 CELL_SLACK = 0.1  # 칸의 남은 폭을 잴 때 봐주는 오차
+BLANK = 0.5  # 공백 글자의 폭 (글꼴에 따라 0.25~0.5)
 
 # 단의 오른쪽 끝을 볼 앞뒤 줄 수. 보통 쪽 전체이고, 줄이 아주 많은 쪽에서 느려지지 않게 한다
 NEARBY = 100
@@ -186,7 +187,9 @@ def _fills_cell(line: Line, after: Line) -> bool:
     cell = here.cell
     width = cell.right - cell.left - 2 * line.padding
     room = width - (line.right - here.left)
-    return width >= NARROW_CELL * line.size and room < after.head + CELL_SLACK * line.size
+    # 공백 뒤에서 바뀐 줄은 공백과 첫 글자가 함께 들어가지 않은 것이다 (marks_spaces)
+    slack = CELL_SLACK + (BLANK if line.ends_blank else 0)
+    return width >= NARROW_CELL * line.size and room < after.head + slack * line.size
 
 
 def _fills_column(lines: list[Line], i: int) -> bool:
