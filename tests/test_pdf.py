@@ -15,7 +15,7 @@ from pypdf.generic import (
 )
 
 from playground.rag import pdf
-from playground.rag.pdf import Glyph, Line, breaks, marks_spaces, to_lines
+from playground.rag.pdf import Glyph, Grid, Line, breaks, marks_spaces, to_lines
 from playground.rag.readers import MB, Limits, Unreadable, read
 
 
@@ -153,7 +153,7 @@ def draw(font: FakeFont, *args) -> tuple[float, list[Glyph]]:
     device = pdf._GlyphDevice(None, lambda count: None)
     matrix, size, cid, *rise = args
     advance = device.render_char(matrix, font, size, 1.0, *(rise or [0]), cid, None, None)
-    return advance, device.take()
+    return advance, device.take()[0]
 
 
 def test_글자의_방향은_글이_나아가는_쪽이다():
@@ -240,6 +240,167 @@ def test_표의_행은_칸_사이가_벌어져_있다():
     [row] = to_lines(glyphs("사원") + glyphs("팀장", x=80))
     assert row.columns and row.text == "사원 팀장"
     assert not to_lines(glyphs("사원 팀장"))[0].columns
+
+
+# 표 칸. 칸은 x 0~104, 여백 6이라 글이 들어갈 폭은 92, 글자 크기 10
+
+
+def grid(*boxes: tuple[float, float, float, float], area: float = 100_000) -> Grid:
+    """boxes: 칸마다 왼쪽, 아래, 오른쪽, 위"""
+    drawn = Grid(area)
+    for x0, y0, x1, y1 in boxes:
+        drawn.add(x0, y0, x0, y1)
+        drawn.add(x1, y1, x1, y0)
+        drawn.add(x0, y0, x1, y0)
+        drawn.add(x1, y1, x0, y1)
+    return drawn
+
+
+CELL = (0, 60, 104, 115)
+BODY = glyphs("본문은 표보다 넓어 칸이 꽉 차도 쪽의 끝까지 오지 않는다", y=200)
+FIRST = glyphs("모든 직원은 실제회", x=6)  # 폭 90
+
+
+def joined(*drawn: list[Glyph], cells: Grid) -> str:
+    lines = to_lines([g for part in drawn for g in part], cells)
+    ends = breaks(lines, wraps_mark_spaces=True)
+    return "".join(line.text + end for line, end in zip(lines, ends, strict=True)).strip()
+
+
+def test_표_칸에서는_칸이_꽉_찼는지_본다():
+    after = glyphs("사 규정을", x=6, y=85)
+    assert joined(BODY, FIRST, after, cells=grid(CELL)).endswith("실제회사 규정을")
+    assert joined(BODY, FIRST, after, cells=Grid()).endswith("실제회\n사 규정을")
+    # 첫 글자가 들어갈 자리가 남았으면 새 문단이다
+    short = glyphs("모든 직원은 실제", x=6)
+    assert joined(short, after, cells=grid(CELL)) == "모든 직원은 실제\n사 규정을"
+
+
+def test_뒤에_붙은_문장부호까지_들어가지_않으면_꽉_찬_것이다():
+    # 남은 폭 12에 "다"는 들어가고 "다."는 들어가지 않는다
+    short = glyphs("모든 직원은 실제", x=6)
+    assert joined(short, glyphs("다. 또", x=6, y=85), cells=grid(CELL)) == "모든 직원은 실제다. 또"
+    assert joined(short, glyphs("다 또", x=6, y=85), cells=grid(CELL)) == "모든 직원은 실제\n다 또"
+    tight = grid((0, 60, 102.5, 115))  # 0.5가 남는 것은 오차다
+    assert joined(short, glyphs("다 또", x=6, y=85), cells=tight) == "모든 직원은 실제다 또"
+
+
+def test_표_칸에서_공백_뒤에_바뀐_줄도_공백을_그리는_문서라는_증거다():
+    after = glyphs("회사 규정을", x=6, y=85)  # 남은 폭 12에 "회"는 들어가고 " 회"는 들어가지 않는다
+    assert marks_spaces([to_lines(glyphs("모든 직원은 실제 ", x=6) + after, grid(CELL))])
+    # 문단 끝에 친 공백은 증거가 아니다
+    assert not marks_spaces([to_lines(glyphs("모든 직원은 회 ", x=6) + after, grid(CELL))])
+
+
+def test_다른_칸의_줄은_잇지_않는다():
+    rows = grid((0, 95, 104, 115), (0, 60, 104, 95))
+    assert joined(FIRST, glyphs("사 규정을", x=6, y=85), cells=rows).count("\n") == 1
+    columns = grid(CELL, (104, 60, 208, 115))
+    assert joined(FIRST, glyphs("사 규정을", x=110, y=85), cells=columns).count("\n") == 1
+    for edge in ((0, 95, 104, 115), (0, 60, 104, 96)):  # 표 아래의 본문, 표 위의 본문
+        assert joined(FIRST, glyphs("사 규정을", x=6, y=85), cells=grid(edge)).count("\n") == 1
+
+
+def test_가운데_맞춘_칸은_남은_폭으로_본다():
+    # 왼쪽에 맞춘 줄이 여백(6)을 알려 준다
+    left = glyphs("기준", x=6, y=70)
+    centered = glyphs("본부장 승인", x=18)  # 폭 55
+    after = glyphs("부장 승인", x=23, y=85)
+    assert joined(centered, after, left, cells=grid(CELL)) == "본부장 승인\n부장 승인\n기준"
+
+
+def test_가운데_맞춘_칸만_있으면_들여쓴_만큼을_여백으로_보지_않는다():
+    items = glyphs("본부장 승인", x=24.5), glyphs("부장 승인", x=29.5, y=85)
+    assert joined(*items, cells=grid(CELL)) == "본부장 승인\n부장 승인"
+
+
+@pytest.mark.parametrize("split", [0, 1])
+def test_한_칸_안에서_열로_나뉜_글은_잇지_않는다(split):
+    # 넓은 칸 하나에 항목을 두 열로 놓았다. 한 줄만 나뉘어도 문장이 아니다
+    rows = [glyphs("모든 직원은 실제회", x=6), glyphs("사 규정을", x=6, y=85)]
+    y = 100 - 15 * split
+    rows[split] = glyphs("소속", x=6, y=y) + glyphs("총무팀", x=66, y=y)
+    assert joined(*rows, cells=grid(CELL)).count("\n") == 1
+
+
+def test_칸의_여백은_가장_바짝_붙은_줄로_잰다():
+    left = glyphs("기준", x=2, y=70)  # 여백 2
+    items = glyphs("본부장 승인", x=9.5), glyphs("부장 승인", x=14.5, y=85)
+    assert joined(*items, left, cells=grid((0, 60, 74, 115))) == "본부장 승인\n부장 승인\n기준"
+
+
+def test_폭이_없는_글자가_칸의_선_위에_있어도_읽는다():
+    drawn = [Glyph(char, 0, 0, 100, 10) for char in "ab"]
+    [line] = to_lines(drawn, grid(CELL))
+    assert line.text == "ab" and line.last is None
+
+
+def test_좁은_칸의_줄바꿈은_새_항목일_때가_많아_잇지_않는다():
+    items = glyphs("승인부장", x=6), glyphs("부장", x=6, y=85)
+    assert joined(*items, cells=grid((0, 60, 52, 115))) == "승인부장\n부장"
+    items = glyphs("승인받을부장", x=6), glyphs("부장", x=6, y=85)
+    assert joined(*items, cells=grid((0, 60, 72, 115))) == "승인받을부장부장"
+
+
+def test_한_행의_칸들이_한_줄이_되어도_끝나는_칸에서_이어진다():
+    cells = grid((0, 60, 50, 115), (50, 60, 154, 115))
+    row = glyphs("구분", x=6) + glyphs("모든 직원은 실제회", x=56)
+    after = glyphs("사 규정을", x=56, y=85)
+    assert joined(row, after, cells=cells) == "구분 모든 직원은 실제회사 규정을"
+    row = glyphs("구분", x=6) + glyphs("모든 직원은 실제", x=56)
+    assert joined(row, after, cells=cells) == "구분 모든 직원은 실제\n사 규정을"
+
+
+def test_바깥_세로선이_없는_칸은_폭을_모른다():
+    drawn = Grid(100_000)
+    drawn.add(100, 60, 100, 120)
+    drawn.add(0, 60, 200, 60)
+    drawn.add(0, 120, 200, 120)
+    assert drawn.cell(drawn.row(90), 50, 90) is drawn.cell(drawn.row(90), 150, 90) is None
+
+
+def test_칸의_아랫선에_붙은_글도_그_칸에_있다():
+    [line] = to_lines(FIRST, grid((0, 98, 104, 115)))  # 기준선은 100
+    assert line.last
+
+
+def test_쪽의_테두리나_글자_배경은_칸이_아니다():
+    [line] = to_lines(FIRST, grid(CELL, area=1000))
+    assert line.first is line.last is None
+    [line] = to_lines(FIRST, grid((6, 97, 96, 110)))  # 형광펜: 글에 딱 붙었다
+    assert line.first is line.last is None
+    turned = [replace(g, direction=(0.0, 1.0)) for g in FIRST]
+    assert to_lines(turned, grid(CELL))[0].last is None
+
+
+def test_선이_너무_많은_쪽은_칸을_찾지_않는다(monkeypatch):
+    monkeypatch.setattr(pdf, "MAX_RULES", 4)
+    assert to_lines(FIRST, grid(CELL))[0].last
+    assert to_lines(FIRST, grid(CELL, CELL))[0].last is None
+
+
+def test_그린_선과_사각형에서_칸을_찾는다():
+    device = pdf._GlyphDevice(None, lambda count: None)
+    page = type("Page", (), {"mediabox": (0, 0, 300, 400)})
+    device.begin_page(page, (1, 0, 0, 1, 0, 0))
+    device.set_ctm((2, 0, 0, 2, 10, 0))  # 두 배로 키우고 오른쪽으로 10
+    box = [("m", 0, 30), ("l", 40, 30), ("l", 40, 60), ("l", 0, 60), ("h",)]
+    beside = [(op, *(n + 60 * (i == 0) for i, n in enumerate(at))) for op, *at in box]
+    device.paint_path(None, True, False, False, box + beside)
+    # 짧은 선, 비스듬한 선, 곡선, 옆에 있는 선은 칸의 경계가 아니다
+    device.paint_path(None, True, False, False, [("m", 19.5, 40), ("l", 20.5, 40)])
+    device.paint_path(None, True, False, False, [("m", 15, 40), ("l", 25, 50)])
+    device.paint_path(None, True, False, False, [("m", 45, 40), ("l", 55, 40)])
+    device.paint_path(None, True, False, False, [("m", 20, 44), ("l", 20, 45)])
+    device.paint_path(None, True, False, False, [("m", 15, 30), ("l", 25, 60)])
+    device.paint_path(None, True, False, False, [("m", 20, 30), ("c", 0, 0, 9, 9, 20, 60)])
+    _, drawn = device.take()
+    assert drawn.cell(drawn.row(90), 50, 90) == pdf.Cell(10, 90, 60, 120)
+    assert drawn.cell(drawn.row(90), 150, 90) == pdf.Cell(130, 210, 60, 120)
+    assert drawn.cell(drawn.row(90), 5, 90) is drawn.cell(drawn.row(90), 220, 90) is None
+    assert drawn.row(130) == []
+    device.begin_page(page, (1, 0, 0, 1, 0, 0))
+    assert device.take()[1].row(90) == []  # 쪽마다 새로
 
 
 # 압축 폭탄
