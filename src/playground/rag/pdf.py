@@ -5,7 +5,7 @@ PDF에는 낱말도 줄도 없고 글자마다 자리만 있다. pdfminer가 셈
    묶지 않으므로, 단마다 이어 그리는 다단 문서의 왼쪽·오른쪽 줄이 섞이지 않는다
 2. 띄어쓰기: 두 글자 사이에 공백 글자를 그렸거나, 글자 크기에 견줘 넓게 떨어졌으면 띄운다
 3. 낱말 가운데 줄바꿈: 한글은 낱말 가운데서도 줄이 바뀐다("회|사"). 꽉 찬 줄의 끝에 공백 글자가
-   없으면 잇는다 (breaks)
+   없으면 잇는다 (breaks). 표 칸은 쪽보다 좁으므로 표의 선으로 칸을 찾아(Grid) 칸이 꽉 찼는지 본다
 
 pdfminer의 글 상자 묶기(LAParams)는 쓰지 않는다. 글꼴이 바뀔 때마다 줄을 나눠 한글 사이의 숫자가
 따로 떨어진다. 글자마다 만드는 LTChar도 무거워 필요한 값만 담는 장치(_GlyphDevice)를 쓴다."""
@@ -16,8 +16,9 @@ import logging
 import math
 import unicodedata
 import zlib
+from bisect import bisect
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from pdfminer.pdftypes import (
     LITERALS_RUNLENGTH_DECODE,
     PDFStream,
 )
+from pdfminer.utils import apply_matrix_pt, apply_matrix_rect
 
 # 깨진 PDF마다 경고를 여러 줄 남긴다. 건너뛴 이유는 Unreadable로 한 번 알리므로 오류만 둔다
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
@@ -46,9 +48,17 @@ WIDE_GAP = 0.24  # 한글이 낀 자리. 워드프로세서가 한글과 숫자 
 COLUMN_GAP = 1.5  # 이보다 벌어진 곳이 있으면 표의 행처럼 칸을 나눈 줄
 FULL = 1.5  # 오른쪽 끝에서 이 안쪽까지 온 줄은 꽉 찼다
 LINE_PITCH = 2.5  # 이보다 아래에 있는 줄은 이어지는 줄이 아니다
+NARROW_CELL = 5.5  # 이보다 좁은 칸은 "대표이사 승인" 하나로도 꽉 차, 줄바꿈이 새 항목일 때가 많다
+CELL_SLACK = 0.1  # 칸의 남은 폭을 잴 때 봐주는 오차
 
 # 단의 오른쪽 끝을 볼 앞뒤 줄 수. 보통 쪽 전체이고, 줄이 아주 많은 쪽에서 느려지지 않게 한다
 NEARBY = 100
+
+# 표의 선 (길이 단위는 포인트)
+RULE_MIN = 4  # 이보다 짧은 선은 칸의 경계가 아니다 (글머리표, 그림)
+RULE_SLANT = 1  # 이만큼 기운 것까지 가로선·세로선으로, 이만큼 어긋난 것까지 같은 선으로 본다
+MAX_RULES = 5000  # 선이 이보다 많은 쪽은 도면이나 그림이다. 칸을 찾지 않는다
+FRAME = 0.4  # 쪽 넓이의 이 배를 넘으면 칸이 아니라 쪽의 테두리나 배경이다
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +74,16 @@ class Glyph:
     direction: tuple[float, float] = (1.0, 0.0)
 
 
+@dataclass(frozen=True, slots=True)
+class Cell:
+    """선으로 둘러싸인 표 칸"""
+
+    left: float
+    right: float
+    bottom: float
+    top: float
+
+
 @dataclass(frozen=True)
 class Line:
     text: str
@@ -74,6 +94,12 @@ class Line:
     direction: tuple[float, float] = (1.0, 0.0)
     ends_blank: bool = False  # 줄 끝에 공백 글자를 그렸다: 낱말 사이에서 바뀐 줄
     columns: bool = False  # 칸을 나눈 줄
+    # 표의 한 행에서 이웃한 칸의 글은 한 줄이 되기도 해서, 줄이 시작하는 칸과 끝나는 칸을 따로 둔다
+    first: Cell | None = None
+    last: Cell | None = None
+    last_left: float = 0.0  # 끝나는 칸에서 글이 시작하는 자리
+    padding: float = 0.0  # 그 쪽의 표에서 칸의 선과 글 사이
+    head: float = 0.0  # 줄 맨 앞에서 나눌 수 없는 글의 폭: 첫 글자와 뒤에 붙은 문장부호
 
 
 class Locked(Exception):
@@ -105,7 +131,7 @@ class Pdf:
         interpreter = PDFPageInterpreter(resources, device)
         for page in self._pages:
             interpreter.process_page(page)
-            yield to_lines(device.take())
+            yield to_lines(*device.take())
 
 
 def breaks(lines: list[Line], wraps_mark_spaces: bool) -> list[str]:
@@ -135,9 +161,27 @@ def _wraps(lines: list[Line], i: int) -> bool:
     return (
         (_hangul(line.text[-1]) or line.text[-1].isdigit())
         and _hangul(after.text[0])
-        and not (line.columns or after.columns)
         and math.isclose(line.size, after.size, abs_tol=0.2)
         and 0 < line.height - after.height <= LINE_PITCH * line.size
+        and (_fills_cell(line, after) if line.last or after.first else _fills_column(lines, i))
+    )
+
+
+def _fills_cell(line: Line, after: Line) -> bool:
+    """같은 칸에서 이어지는 줄이고, after의 첫 글자가 line의 남은 폭에 들어가지 않는지. 가운데
+    맞춘 칸도 있어 오른쪽 끝이 아니라 폭으로 본다"""
+    cell = line.last
+    if cell is None or cell != after.first:
+        return False
+    width = cell.right - cell.left - 2 * line.padding
+    room = width - (line.right - line.last_left)
+    return width >= NARROW_CELL * line.size and room < after.head + CELL_SLACK * line.size
+
+
+def _fills_column(lines: list[Line], i: int) -> bool:
+    line, after = lines[i], lines[i + 1]
+    return (
+        not (line.columns or after.columns)
         and _overlaps(line, after)
         and line.right >= _right_edge(lines, i) - FULL * line.size
     )
@@ -153,16 +197,58 @@ def _overlaps(a: Line, b: Line) -> bool:
     return a.direction == b.direction and a.left < b.right and b.left < a.right
 
 
-def to_lines(glyphs: list[Glyph]) -> list[Line]:
+class Grid:
+    """쪽에 그린 가로선·세로선. 글자가 있는 칸을 찾는다"""
+
+    def __init__(self, area: float = 0.0) -> None:
+        self._area = area  # 쪽 넓이
+        self._across: list[tuple[float, float, float]] = []  # 가로선: 높이, 왼쪽, 오른쪽
+        self._down: list[tuple[float, float, float]] = []  # 세로선: 가로 자리, 아래, 위
+
+    def add(self, x0: float, y0: float, x1: float, y1: float) -> None:
+        if len(self._across) + len(self._down) > MAX_RULES:
+            return
+        if abs(x0 - x1) <= RULE_SLANT and abs(y0 - y1) >= RULE_MIN:
+            self._down.append((x0, min(y0, y1), max(y0, y1)))
+        elif abs(y0 - y1) <= RULE_SLANT and abs(x0 - x1) >= RULE_MIN:
+            self._across.append((y0, min(x0, x1), max(x0, x1)))
+
+    def row(self, y: float) -> list[float]:
+        """높이 y를 지나는 세로선들의 가로 자리"""
+        if len(self._across) + len(self._down) > MAX_RULES:
+            return []
+        return sorted({x for x, low, high in self._down if low <= y <= high})
+
+    def cell(self, row: list[float], x: float, y: float) -> Cell | None:
+        """row는 row(y)"""
+        at = bisect(row, x)
+        if not 0 < at < len(row):
+            return None
+        ys = [height for height, left, right in self._across if left <= x <= right]
+        below = max((height for height in ys if height <= y), default=None)
+        above = min((height for height in ys if height > y), default=None)
+        if below is None or above is None:
+            return None
+        cell = Cell(row[at - 1], row[at], below, above)
+        if (cell.right - cell.left) * (above - below) > FRAME * self._area:
+            return None
+        return cell
+
+
+def to_lines(glyphs: list[Glyph], grid: Grid | None = None) -> list[Line]:
     """그린 차례의 글자들을 줄로. 공백만 있는 줄은 뺀다"""
+    grid = grid or Grid()
     lines: list[Line] = []
     group: list[Glyph] = []
     for glyph in glyphs:
         if group and not _same_line(group[0], glyph):
-            lines += _line(group)
+            lines += _line(group, grid)
             group = []
         group.append(glyph)
-    return lines + _line(group)
+    lines += _line(group, grid)
+    # 칸마다 글을 왼쪽·가운데에 맞추므로, 가장 바짝 붙은 줄이 칸의 여백을 보인다
+    gaps = [line.last_left - line.last.left for line in lines if line.last]
+    return [replace(line, padding=min(gaps)) for line in lines] if gaps else lines
 
 
 def _same_line(a: Glyph, b: Glyph) -> bool:
@@ -170,7 +256,7 @@ def _same_line(a: Glyph, b: Glyph) -> bool:
     return near and a.direction == b.direction
 
 
-def _line(group: list[Glyph]) -> list[Line]:
+def _line(group: list[Glyph], grid: Grid) -> list[Line]:
     """한 줄의 글자들을 가로 자리로 정렬해 잇는다. LibreOffice는 한 줄의 공백 글자를 모아 먼저
     그리고 줄 앞으로 돌아가 글자를 그리므로 그린 차례는 읽는 차례가 아니다"""
     parts: list[str] = []
@@ -203,6 +289,7 @@ def _line(group: list[Glyph]) -> list[Line]:
         chars[size] = chars.get(size, 0) + 1
     size = max(chars, key=lambda s: chars[s])
     base = next(g for g in solid if round(g.size, 1) == size)
+    first, last, last_left = _cells(solid, base, grid)
     return [
         Line(
             text=" ".join("".join(_logical(parts)).split()),
@@ -213,8 +300,41 @@ def _line(group: list[Glyph]) -> list[Line]:
             direction=base.direction,
             ends_blank=blank,
             columns=columns,
+            first=first,
+            last=last,
+            last_left=last_left,
+            head=_head(solid),
         )
     ]
+
+
+def _cells(solid: list[Glyph], base: Glyph, grid: Grid) -> tuple[Cell | None, Cell | None, float]:
+    """줄이 시작하는 칸, 끝나는 칸, 끝나는 칸에서 글이 시작하는 자리"""
+    none = None, None, solid[0].start
+    if base.direction != (1.0, 0.0):  # 돌려 쓴 글의 자리는 선의 자리와 축이 다르다
+        return none
+    y = base.baseline + base.size / 4  # 글자 가운데쯤. 밑줄이나 칸의 아랫선에 걸리지 않게
+    if not (row := grid.row(y)):
+        return none
+
+    def cell(glyph: Glyph) -> tuple[Cell | None, float]:
+        found = grid.cell(row, (glyph.start + glyph.end) / 2, y)
+        left = next(g.start for g in solid if not found or g.end > found.left)
+        if found and left - found.left < RULE_SLANT:
+            return None, left  # 여백 없이 글에 붙은 사각형은 형광펜이나 글자 배경이다
+        return found, left
+
+    first, _ = cell(solid[0])
+    return first, *cell(solid[-1])
+
+
+def _head(solid: list[Glyph]) -> float:
+    end = solid[0].end
+    for glyph in solid[1:]:
+        if unicodedata.category(glyph.text[0]) not in ("Po", "Pe", "Pf"):
+            break
+        end = glyph.end
+    return end - solid[0].start
 
 
 def _logical(parts: list[str]) -> list[str]:
@@ -278,17 +398,37 @@ def _wide(char: str) -> bool:
 
 
 class _GlyphDevice(PDFTextDevice):
-    """그린 차례대로 글자를 모은다. 그림·선은 무시한다"""
+    """그린 차례대로 글자를 모은다. 그림은 무시하고 곧은 선은 표의 칸을 찾게 남긴다"""
 
     def __init__(self, resources: PDFResourceManager, count: Callable[[int], None]) -> None:
         super().__init__(resources)
         self._count = count
         self._total = 0
         self._glyphs: list[Glyph] = []
+        self._grid = Grid()
 
-    def take(self) -> list[Glyph]:
+    def take(self) -> tuple[list[Glyph], Grid]:
         glyphs, self._glyphs = self._glyphs, []
-        return glyphs
+        return glyphs, self._grid
+
+    def begin_page(self, page, ctm) -> None:
+        x0, y0, x1, y1 = apply_matrix_rect(ctm, page.mediabox)
+        self._grid = Grid(area=abs((x1 - x0) * (y1 - y0)))
+
+    def paint_path(self, graphicstate, stroke, fill, evenodd, path) -> None:
+        """곧은 선분을 모은다. 칸을 선이 아니라 가는 사각형이나 배경색으로 그리기도 하는데, 그 변도
+        칸의 경계다"""
+        start = at = None
+        for op, *numbers in path:
+            if op == "h":
+                to = start
+            else:
+                to = apply_matrix_pt(self.ctm, tuple(numbers[-2:]))
+            if op in "lh" and at and to:
+                self._grid.add(*at, *to)
+            if op == "m":
+                start = to
+            at = to
 
     def render_char(
         self, matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate
