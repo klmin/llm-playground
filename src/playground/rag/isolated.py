@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import atexit
-import faulthandler
 import json
 import os
 import signal
@@ -142,6 +141,7 @@ atexit.register(_parser.close)
 def _serve() -> None:
     """자식: 요청을 한 줄씩 받아 읽는다. 부모가 끝나면 입력이 닫혀 끝난다"""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C는 부모가 받아 정리한다
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)  # 알람이 오면 C 코드 안에 있어도 OS가 끝낸다
     # 파서나 라이브러리가 print한 글이 답에 섞이지 않게, 답을 쓸 곳을 따로 두고 stdout은 stderr로
     answers = os.fdopen(os.dup(1), "w", encoding="ascii")
     os.dup2(2, 1)
@@ -150,19 +150,15 @@ def _serve() -> None:
         answers.write(json.dumps(answer) + "\n")
         answers.flush()
 
-    with open(os.devnull, "w") as nowhere:
-        send({"ready": True})
-        for line in sys.stdin:
-            request = json.loads(line)
-            limits = Limits(**request["limits"])
-            # C 코드 안에서 멈춰도 끝나도록 시그널이 아니라 faulthandler의 감시 스레드를 쓴다
-            faulthandler.dump_traceback_later(
-                limits.max_seconds + ORPHAN_SECONDS, exit=True, file=nowhere
-            )
-            try:
-                send(_answer(Path(request["path"]), limits))
-            finally:
-                faulthandler.cancel_dump_traceback_later()
+    send({"ready": True})
+    for line in sys.stdin:
+        request = json.loads(line)
+        limits = Limits(**request["limits"])
+        signal.setitimer(signal.ITIMER_REAL, limits.max_seconds + ORPHAN_SECONDS)
+        try:
+            send(_answer(Path(request["path"]), limits))
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def _answer(path: Path, limits: Limits) -> dict[str, Any]:

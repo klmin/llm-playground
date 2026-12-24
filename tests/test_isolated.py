@@ -151,7 +151,7 @@ def serve(setup: str, path: Path, limits: Limits) -> subprocess.CompletedProcess
 
 def test_부모가_끝내지_못해도_자식은_상한_뒤에_스스로_끝난다(slow_pdf):
     done = serve("isolated.ORPHAN_SECONDS = 0", slow_pdf, Limits(max_seconds=0.3))
-    assert done.returncode == 1
+    assert done.returncode == -signal.SIGALRM
     assert done.stdout.splitlines() == ['{"ready": true}']
 
 
