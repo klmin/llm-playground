@@ -50,7 +50,7 @@ jobs:
       - run: uv run rag-ingest
         env:
           CHROMA_PATH: ${{ runner.temp }}/chroma
-      - run: uv run rag-eval --no-judge --search hybrid -k 2 --min-hit 0.64 --min-mrr 0.57
+      - run: uv run rag-eval --no-judge --search hybrid -k 2 --min-hit 0.67 --min-mrr 0.58
         env:
           CHROMA_PATH: ${{ runner.temp }}/chroma
       - run: uv run rag-acl-eval --max-leak 0
