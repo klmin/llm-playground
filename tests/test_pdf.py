@@ -307,6 +307,12 @@ def test_가운데_맞춘_칸만_있으면_들여쓴_만큼을_여백으로_보�
     assert joined(*items, cells=grid(CELL)) == "본부장 승인\n부장 승인"
 
 
+def test_칸의_여백은_가장_바짝_붙은_줄로_잰다():
+    left = glyphs("기준", x=2, y=70)  # 여백 2
+    items = glyphs("본부장 승인", x=9.5), glyphs("부장 승인", x=14.5, y=85)
+    assert joined(*items, left, cells=grid((0, 60, 74, 115))) == "본부장 승인\n부장 승인\n기준"
+
+
 def test_폭이_없는_글자가_칸의_선_위에_있어도_읽는다():
     drawn = [Glyph(char, 0, 0, 100, 10) for char in "ab"]
     [line] = to_lines(drawn, grid(CELL))
