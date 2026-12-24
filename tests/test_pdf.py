@@ -302,6 +302,17 @@ def test_가운데_맞춘_칸은_남은_폭으로_본다():
     assert joined(centered, after, left, cells=grid(CELL)) == "본부장 승인\n부장 승인\n기준"
 
 
+def test_가운데_맞춘_칸만_있으면_들여쓴_만큼을_여백으로_보지_않는다():
+    items = glyphs("본부장 승인", x=24.5), glyphs("부장 승인", x=29.5, y=85)
+    assert joined(*items, cells=grid(CELL)) == "본부장 승인\n부장 승인"
+
+
+def test_폭이_없는_글자가_칸의_선_위에_있어도_읽는다():
+    drawn = [Glyph(char, 0, 0, 100, 10) for char in "ab"]
+    [line] = to_lines(drawn, grid(CELL))
+    assert line.text == "ab" and line.last is None
+
+
 def test_좁은_칸의_줄바꿈은_새_항목일_때가_많아_잇지_않는다():
     items = glyphs("승인부장", x=6), glyphs("부장", x=6, y=85)
     assert joined(*items, cells=grid((0, 60, 52, 115))) == "승인부장\n부장"

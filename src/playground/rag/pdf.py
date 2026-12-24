@@ -58,6 +58,7 @@ NEARBY = 100
 RULE_MIN = 4  # 이보다 짧은 선은 칸의 경계가 아니다 (글머리표, 그림)
 RULE_SLANT = 1  # 이만큼 기운 것까지 가로선·세로선으로, 이만큼 어긋난 것까지 같은 선으로 본다
 MAX_RULES = 5000  # 선이 이보다 많은 쪽은 도면이나 그림이다. 칸을 찾지 않는다
+MAX_PADDING = 6  # 칸의 선과 글 사이 (기본값이 Word 5.4, 한글 5.1). 이보다 크면 가운데 맞춘 글이다
 FRAME = 0.4  # 쪽 넓이의 이 배를 넘으면 칸이 아니라 쪽의 테두리나 배경이다
 
 
@@ -246,9 +247,11 @@ def to_lines(glyphs: list[Glyph], grid: Grid | None = None) -> list[Line]:
             group = []
         group.append(glyph)
     lines += _line(group, grid)
-    # 칸마다 글을 왼쪽·가운데에 맞추므로, 가장 바짝 붙은 줄이 칸의 여백을 보인다
+    # 칸마다 글을 왼쪽·가운데에 맞추므로, 가장 바짝 붙은 줄이 칸의 여백을 보인다. 모두 가운데에
+    # 맞췄으면 여백을 모른다. 작게 잡으면 칸이 덜 찬 것으로 보여 잇지 않을 뿐이다
     gaps = [line.last_left - line.last.left for line in lines if line.last]
-    return [replace(line, padding=min(gaps)) for line in lines] if gaps else lines
+    padding = min(gaps, default=0.0)
+    return [replace(line, padding=min(padding, MAX_PADDING)) for line in lines]
 
 
 def _same_line(a: Glyph, b: Glyph) -> bool:
@@ -319,7 +322,8 @@ def _cells(solid: list[Glyph], base: Glyph, grid: Grid) -> tuple[Cell | None, Ce
 
     def cell(glyph: Glyph) -> tuple[Cell | None, float]:
         found = grid.cell(row, (glyph.start + glyph.end) / 2, y)
-        left = next(g.start for g in solid if not found or g.end > found.left)
+        inside = (g.start for g in solid if not found or g.end > found.left)
+        left = next(inside, glyph.start)  # 폭이 0인 글자가 선 위에 있으면 칸 안의 글자가 없다
         if found and left - found.left < RULE_SLANT:
             return None, left  # 여백 없이 글에 붙은 사각형은 형광펜이나 글자 배경이다
         return found, left
