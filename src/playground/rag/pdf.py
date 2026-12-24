@@ -20,6 +20,7 @@ from bisect import bisect
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
 
 from pdfminer.lzw import LZWDecoder
@@ -85,6 +86,15 @@ class Cell:
     top: float
 
 
+@dataclass(frozen=True, slots=True)
+class Part:
+    """줄에서 표 칸 하나에 든 글"""
+
+    cell: Cell
+    left: float
+    columns: bool  # 칸 안에서 다시 열로 나뉘었다
+
+
 @dataclass(frozen=True)
 class Line:
     text: str
@@ -96,9 +106,8 @@ class Line:
     ends_blank: bool = False  # 줄 끝에 공백 글자를 그렸다: 낱말 사이에서 바뀐 줄
     columns: bool = False  # 칸을 나눈 줄
     # 표의 한 행에서 이웃한 칸의 글은 한 줄이 되기도 해서, 줄이 시작하는 칸과 끝나는 칸을 따로 둔다
-    first: Cell | None = None
-    last: Cell | None = None
-    last_left: float = 0.0  # 끝나는 칸에서 글이 시작하는 자리
+    first: Part | None = None
+    last: Part | None = None
     padding: float = 0.0  # 그 쪽의 표에서 칸의 선과 글 사이
     head: float = 0.0  # 줄 맨 앞에서 나눌 수 없는 글의 폭: 첫 글자와 뒤에 붙은 문장부호
 
@@ -171,11 +180,12 @@ def _wraps(lines: list[Line], i: int) -> bool:
 def _fills_cell(line: Line, after: Line) -> bool:
     """같은 칸에서 이어지는 줄이고, after의 첫 글자가 line의 남은 폭에 들어가지 않는지. 가운데
     맞춘 칸도 있어 오른쪽 끝이 아니라 폭으로 본다"""
-    cell = line.last
-    if cell is None or cell != after.first:
+    here, there = line.last, after.first
+    if not here or not there or here.cell != there.cell or here.columns or there.columns:
         return False
+    cell = here.cell
     width = cell.right - cell.left - 2 * line.padding
-    room = width - (line.right - line.last_left)
+    room = width - (line.right - here.left)
     return width >= NARROW_CELL * line.size and room < after.head + CELL_SLACK * line.size
 
 
@@ -249,7 +259,7 @@ def to_lines(glyphs: list[Glyph], grid: Grid | None = None) -> list[Line]:
     lines += _line(group, grid)
     # 칸마다 글을 왼쪽·가운데에 맞추므로, 가장 바짝 붙은 줄이 칸의 여백을 보인다. 모두 가운데에
     # 맞췄으면 여백을 모른다. 작게 잡으면 칸이 덜 찬 것으로 보여 잇지 않을 뿐이다
-    gaps = [line.last_left - line.last.left for line in lines if line.last]
+    gaps = [line.last.left - line.last.cell.left for line in lines if line.last]
     padding = min(gaps, default=0.0)
     return [replace(line, padding=min(padding, MAX_PADDING)) for line in lines]
 
@@ -276,7 +286,7 @@ def _line(group: list[Glyph], grid: Grid) -> list[Line]:
             before = solid[-1]
             if _redrawn(before, glyph):
                 continue
-            gap = (glyph.start - before.end) / (max(glyph.size, before.size) or 1)
+            gap = _gap(before, glyph)
             columns = columns or gap > COLUMN_GAP
             wide = _wide(before.text[-1]) or _wide(glyph.text[0])
             if blank or gap >= (WIDE_GAP if wide else LATIN_GAP):
@@ -292,7 +302,7 @@ def _line(group: list[Glyph], grid: Grid) -> list[Line]:
         chars[size] = chars.get(size, 0) + 1
     size = max(chars, key=lambda s: chars[s])
     base = next(g for g in solid if round(g.size, 1) == size)
-    first, last, last_left = _cells(solid, base, grid)
+    first, last = _parts(solid, base, grid)
     return [
         Line(
             text=" ".join("".join(_logical(parts)).split()),
@@ -305,31 +315,39 @@ def _line(group: list[Glyph], grid: Grid) -> list[Line]:
             columns=columns,
             first=first,
             last=last,
-            last_left=last_left,
             head=_head(solid),
         )
     ]
 
 
-def _cells(solid: list[Glyph], base: Glyph, grid: Grid) -> tuple[Cell | None, Cell | None, float]:
-    """줄이 시작하는 칸, 끝나는 칸, 끝나는 칸에서 글이 시작하는 자리"""
-    none = None, None, solid[0].start
+def _gap(before: Glyph, glyph: Glyph) -> float:
+    """두 글자 사이. 글자 크기의 배수"""
+    return (glyph.start - before.end) / (max(glyph.size, before.size) or 1)
+
+
+def _parts(solid: list[Glyph], base: Glyph, grid: Grid) -> tuple[Part | None, Part | None]:
+    """줄이 시작하는 칸의 글과 끝나는 칸의 글"""
     if base.direction != (1.0, 0.0):  # 돌려 쓴 글의 자리는 선의 자리와 축이 다르다
-        return none
+        return None, None
     y = base.baseline + base.size / 4  # 글자 가운데쯤. 밑줄이나 칸의 아랫선에 걸리지 않게
     if not (row := grid.row(y)):
-        return none
+        return None, None
 
-    def cell(glyph: Glyph) -> tuple[Cell | None, float]:
-        found = grid.cell(row, (glyph.start + glyph.end) / 2, y)
-        inside = (g.start for g in solid if not found or g.end > found.left)
-        left = next(inside, glyph.start)  # 폭이 0인 글자가 선 위에 있으면 칸 안의 글자가 없다
-        if found and left - found.left < RULE_SLANT:
-            return None, left  # 여백 없이 글에 붙은 사각형은 형광펜이나 글자 배경이다
-        return found, left
+    def part(glyph: Glyph) -> Part | None:
+        cell = grid.cell(row, _middle(glyph), y)
+        if cell is None:
+            return None
+        inside = [g for g in solid if cell.left <= _middle(g) <= cell.right]
+        if inside[0].start - cell.left < RULE_SLANT:
+            return None  # 여백 없이 글에 붙은 사각형은 형광펜이나 글자 배경이다
+        columns = any(_gap(a, b) > COLUMN_GAP for a, b in pairwise(inside))
+        return Part(cell, inside[0].start, columns)
 
-    first, _ = cell(solid[0])
-    return first, *cell(solid[-1])
+    return part(solid[0]), part(solid[-1])
+
+
+def _middle(glyph: Glyph) -> float:
+    return (glyph.start + glyph.end) / 2
 
 
 def _head(solid: list[Glyph]) -> float:

@@ -307,6 +307,15 @@ def test_가운데_맞춘_칸만_있으면_들여쓴_만큼을_여백으로_보�
     assert joined(*items, cells=grid(CELL)) == "본부장 승인\n부장 승인"
 
 
+@pytest.mark.parametrize("split", [0, 1])
+def test_한_칸_안에서_열로_나뉜_글은_잇지_않는다(split):
+    # 넓은 칸 하나에 항목을 두 열로 놓았다. 한 줄만 나뉘어도 문장이 아니다
+    rows = [glyphs("모든 직원은 실제회", x=6), glyphs("사 규정을", x=6, y=85)]
+    y = 100 - 15 * split
+    rows[split] = glyphs("소속", x=6, y=y) + glyphs("총무팀", x=66, y=y)
+    assert joined(*rows, cells=grid(CELL)).count("\n") == 1
+
+
 def test_칸의_여백은_가장_바짝_붙은_줄로_잰다():
     left = glyphs("기준", x=2, y=70)  # 여백 2
     items = glyphs("본부장 승인", x=9.5), glyphs("부장 승인", x=14.5, y=85)
