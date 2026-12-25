@@ -185,3 +185,52 @@ def test_읽는_동안_출력한_글은_답에_섞이지_않는다():
     assert done.returncode == 0 and "잡음" in done.stderr
     ready, answer = map(json.loads, done.stdout.splitlines())
     assert [number for _, number in answer["pages"]] == [1, 2]
+
+
+# 쪽마다 0.4초 걸리는 OCR을 흉내 낸다. 자식이 스스로 끝나는 시간도 다시 재는지 보려고 줄인다
+STEPS = """
+import time
+isolated.ORPHAN_SECONDS = 0.3
+def slow(path, limits):
+    for _ in range({steps}):
+        readers.progress()
+        time.sleep(0.4)
+    return [readers.Page("끝")]
+readers.read = slow
+"""
+
+
+@pytest.fixture
+def stepping(monkeypatch):
+    """느리지만 나아가는 자식을 쓰는 읽기 함수를 만든다"""
+    parser = isolated._Parser()
+    real = subprocess.Popen
+
+    def make(steps: int):
+        code = f"{SERVE}{STEPS.format(steps=steps)}\nisolated._serve()"
+        monkeypatch.setattr(
+            isolated.subprocess,
+            "Popen",
+            lambda args, **options: real([sys.executable, "-c", code], **options),
+        )
+        return parser.read
+
+    yield make
+    parser.close()
+
+
+def test_나아가는_동안에는_시간을_다시_잰다(stepping):
+    # 모두 1.6초로 상한보다 길지만 한 단계는 상한 안쪽이다
+    assert stepping(4)(TRAVEL_PDF, Limits(max_seconds=1))[0].text == "끝"
+
+
+def test_나아가다_멈추면_상한에_끝낸다(stepping):
+    with pytest.raises(Unreadable, match="너무 오래"):
+        stepping(4)(TRAVEL_PDF, Limits(max_seconds=0.2))
+
+
+def test_OCR을_쓸_수_없는_것은_파일_탓이_아니다():
+    broken = "def fail(*a): raise readers.OcrUnavailable('모델 없음')\nreaders.read = fail"
+    _, answer = map(json.loads, serve(broken, TRAVEL_PDF, Limits()).stdout.splitlines())
+    assert isolated.ERRORS[answer["error"]] is readers.OcrUnavailable
+    assert not issubclass(readers.OcrUnavailable, Unreadable)

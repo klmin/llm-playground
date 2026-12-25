@@ -22,7 +22,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv sync --group dev
+      - run: uv sync --group dev --extra ocr
       - run: uv run ruff check .
       - run: uv run pytest
 
@@ -40,12 +40,13 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv sync --extra local-embed
-      # 임베딩 모델(약 470MB)과 리랭킹 모델(약 570MB)을 매번 받지 않게 캐시한다
+      - run: uv sync --group dev --extra local-embed --extra ocr
+      # 임베딩 모델(약 470MB)과 리랭킹 모델(약 570MB), OCR 모델(약 15MB)을 매번 받지 않게 캐시한다
       - uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: hf-${{ env.EMBEDDING_MODEL }}-rerank-int8
+          key: hf-${{ env.EMBEDDING_MODEL }}-rerank-int8-ocr
+          restore-keys: hf-${{ env.EMBEDDING_MODEL }}-rerank-int8
       # runner 컨텍스트는 작업(job) 단위 env에서 쓸 수 없어 스텝마다 둔다
       - run: uv run rag-ingest
         env:
@@ -60,6 +61,10 @@ jobs:
       - run: uv run rag-acl-eval --max-leak 0
         env:
           CHROMA_PATH: ${{ runner.temp }}/chroma
+      # 스캔한 PDF를 실제 모델로 읽어 본다 (다른 OCR 테스트는 모델 없이 test 작업에서 돈다)
+      - run: uv run pytest tests/test_ocr.py
+        env:
+          OCR_MODEL_TEST: "1"
       # 답 캐시의 재사용 기준(cache.THRESHOLD)이 묻는 것이 다른 질문에 답을 다시 쓰지 않는지
       - run: uv run rag-cache-eval --max-false 0
         env:

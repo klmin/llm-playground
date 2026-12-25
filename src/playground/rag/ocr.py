@@ -1,0 +1,501 @@
+"""스캔한 PDF의 쪽을 그림으로 그려 글자로 읽는다 (PP-OCR ONNX 모델, onnxruntime).
+
+켜기: INGEST_MAX_OCR_PAGES=100 (기본 0은 끔). uv sync --extra ocr가 필요하다. 모델은 처음 쓸 때
+내려받아(약 15MB) 이 컴퓨터에서 돌린다. 문서는 밖으로 나가지 않는다.
+
+1. 쪽을 그린다 (render)
+2. 글이 있는 자리를 찾고, 글줄이 기운 만큼 쪽을 돌려 바로 세운다 (find_boxes, straighten)
+3. 자리마다 글자와 그 가로 자리를 읽는다 (recognize)
+4. 표의 선을 찾아 칸마다 모아 읽는다 (find_grid, reading_order)
+5. 띄어쓰기는 그림에서 글자 사이의 빈 폭을 재서 정한다 (spaced). 모델은 글자는 잘 읽지만 한글
+   띄어쓰기는 셋 중 하나밖에 내지 않는다
+
+결과는 글자마다 자리가 있는 pdf.Glyph라, 줄·제목·머리글을 찾는 일은 글자 층이 있는 PDF와 같은
+코드(pdf.to_lines, readers._pdf)가 한다.
+
+못 하는 것: 옆으로 누웠거나 뒤집힌 쪽, 선 없이 여러 단으로 나뉜 쪽(왼쪽·오른쪽 단의 줄이 섞인다),
+손글씨
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from functools import cache
+from itertools import pairwise
+from pathlib import Path
+from statistics import fmean, median
+from typing import TYPE_CHECKING
+
+from playground.rag.pdf import Cell, Glyph, Grid, Line, to_lines
+from playground.rag.readers import OcrUnavailable
+
+if TYPE_CHECKING:
+    import numpy as np
+
+log = logging.getLogger(__name__)
+
+DET_MODEL = "PaddlePaddle/PP-OCRv6_tiny_det_onnx"
+REC_MODEL = "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx"
+
+DPI = 200
+MAX_SIDE = 4000  # 그린 쪽의 긴 변 (픽셀). A3를 200dpi로 그리면 3300이다
+MAX_PIXELS = 100_000_000  # 쪽에 든 그림의 픽셀. A3를 600dpi로 스캔하면 7천만이다
+
+# 자리 찾기. 앞의 넷은 모델의 inference.yml에 적힌 값
+DET_MEAN, DET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+DET_PIXEL = 0.2  # 글이라고 볼 픽셀의 확률
+DET_SCORE = 0.4  # 자리 안의 평균 확률
+DET_GROW = 1.4  # 모델은 글보다 작게 칠하도록 배웠으므로 넓이/둘레의 이 배만큼 넓힌다
+DET_SIDE = 1600  # 쪽의 긴 변을 이만큼 줄여 넣는다
+DET_MIN = 3  # 이보다 가는 자리는 선이나 얼룩이다
+
+# 글자 읽기
+REC_HEIGHT = 48
+REC_SCORE = 0.5  # 글자 확률의 평균이 이보다 낮은 자리는 글이 아니라 그림이나 얼룩이다
+TRIM = 0.8  # 찾은 자리는 위아래가 헐렁하다. 줄이지 않으면 작은 마침표를 놓친다
+MARGIN = 0.15  # 줄 끝의 마침표가 잘리지 않게 양옆으로 넓힌다 (자리 높이의 배수)
+
+# 띄어쓰기. 길이는 글자 크기의 배수
+# 넓으면 띄운다. 붙은 글자 사이도 글꼴과 자간에 따라 0.05~0.2쯤 비므로 그 쪽의 기본 간격에 맞춘다.
+# 글꼴·자간·만든 프로그램이 다른 스캔의 글자 사이 1만 8천 곳을 원문과 맞춰 보고 정했다
+SPACE_GAP, TIGHT_SHARE = 0.19, 0.5  # 기준 = SPACE_GAP + TIGHT_SHARE * 쪽의 기본 간격
+TIGHT = 0.12  # 한글이 적어 기본 간격을 잴 수 없는 쪽
+ONE_GAP = 0.06  # "1"은 폭이 좁아 양옆이 이만큼 더 비어 보인다
+UNIT_GAP = 0.2  # 워드프로세서는 숫자와 한글 사이를 벌린다. "3개월"처럼 숫자 뒤의 한글은 대개 붙는다
+SAME_ROW = 0.5  # 가운데 높이가 이보다 가까운 자리들은 한 줄이다 (자리 높이의 배수)
+
+# 표의 선 (픽셀)
+RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
+RULE_AROUND, RULE_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
+RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
+
+# 글자 크기
+SAME_SIZE = 1.12  # 이 배 안쪽이면 같은 크기로 본다. 그림에서 잰 크기는 조금씩 다르다
+SIZE_SHARE = 0.75  # 자리 높이에서 글자 크기의 몫. 쪽에 긴 줄이 있으면 거기서 잰다
+SHORT_SIZE = 1.3  # 짧은 줄은 이 배 안쪽이면 그 쪽의 다른 줄과 같은 크기로 본다
+
+
+@dataclass(frozen=True)
+class Box:
+    """글이 있는 자리 (픽셀). angle은 글줄이 기운 각도"""
+
+    x: float  # 가운데
+    y: float
+    width: float
+    height: float
+    angle: float = 0.0
+
+
+@dataclass(frozen=True)
+class Char:
+    text: str
+    x: float  # 글자 가운데의 가로 자리
+
+
+@dataclass(frozen=True)
+class Models:
+    detect: Callable[[np.ndarray], np.ndarray]  # 쪽 그림 → 픽셀마다 글일 확률
+    recognize: Callable[[np.ndarray], np.ndarray]  # 줄 그림 → 세로로 자른 칸마다 글자의 확률
+    chars: Sequence[str]  # 0번은 "글자 없음"
+
+
+def pages(path: Path, numbers: Sequence[int]) -> Iterator[list[Line]]:
+    """path에서 numbers(0부터)번째 쪽들의 줄. 읽지 못한 쪽은 빈 목록이다: 그림 하나가 깨졌다고
+    글자가 있는 다른 쪽까지 못 읽은 것이 되지 않게 한다"""
+    load()  # 쓸 수 없으면 쪽을 그리기 전에 알린다
+    for number in numbers:
+        try:
+            lines = read(*render(path, number))
+        except Exception as e:  # 그리는 라이브러리마다 다른 예외를 낸다
+            log.warning("%d쪽을 OCR하지 못했습니다: %s: %s", number + 1, type(e).__name__, e)
+            lines = []
+        yield lines
+
+
+def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
+    """흑백 쪽 그림의 줄들. scale: 1포인트의 픽셀 수"""
+    image, boxes = straighten(image, find_boxes(image))
+    found = zip(boxes, recognize(image, boxes), strict=True)
+    lines = [(box, chars) for box, chars in found if chars]
+    texts = [
+        measure(image, box, chars, size)
+        for (box, chars), size in zip(lines, font_sizes(lines), strict=True)
+    ]
+    tight = tightness(texts)
+    glyphs = [spaced(text, tight) for text in texts]
+    height = image.shape[0]
+    placed = []
+    for row in reading_order([text.box for text in texts], find_grid(image)):
+        # 한 줄의 자리들은 높이가 조금씩 달라도 같은 기준선에 둔다. PDF의 높이는 아래에서 잰다
+        baseline = height - fmean(texts[i].box.y for i in row)
+        for i in row:
+            placed += [
+                Glyph(g.text, g.start / scale, g.end / scale, baseline / scale, g.size / scale)
+                for g in glyphs[i]
+            ]
+    return to_lines(placed)
+
+
+def render(path: Path, number: int) -> tuple[np.ndarray, float]:
+    """쪽의 흑백 그림과 1포인트의 픽셀 수"""
+    import pypdfium2
+    from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
+
+    with pypdfium2.PdfDocument(path) as document:
+        page = document[number]
+        # 작은 파일이 풀면 수 GB인 그림을 담을 수 있다. 크기는 그림을 풀지 않고도 적혀 있다
+        images = page.get_objects(filter=[FPDF_PAGEOBJ_IMAGE])
+        pixels = sum(math.prod(image.get_px_size()) for image in images)
+        if pixels > MAX_PIXELS:
+            raise ValueError(f"그림이 너무 큽니다 ({pixels:,}픽셀, 상한 {MAX_PIXELS:,})")
+        scale = min(DPI / 72, MAX_SIDE / max(page.get_size()))
+        bitmap = page.render(scale=scale, grayscale=True)
+        # 문서를 닫으면 그림의 메모리도 사라지므로 베낀다
+        image = bitmap.to_numpy().reshape(bitmap.height, -1)[:, : bitmap.width].copy()
+        return image, scale
+
+
+@cache
+def load() -> Models:
+    """모델을 (처음이면 내려받아) 읽는다. 못 읽는 것은 파일 탓이 아니므로 OcrUnavailable"""
+    try:
+        import cv2  # noqa: F401
+        import onnxruntime
+        import pypdfium2  # noqa: F401
+        import yaml
+        from huggingface_hub import hf_hub_download
+    except ImportError as e:
+        raise OcrUnavailable(
+            f"OCR에 필요한 패키지가 없습니다 ({e.name}): uv sync --extra ocr"
+        ) from e
+
+    options = onnxruntime.SessionOptions()
+    options.log_severity_level = 3  # 쓰지 않는 상수가 있다는 경고를 수십 줄 낸다
+
+    def model(repo: str) -> Callable[[np.ndarray], np.ndarray]:
+        file = hf_hub_download(repo, "inference.onnx")
+        session = onnxruntime.InferenceSession(file, options, providers=["CPUExecutionProvider"])
+        [taken] = session.get_inputs()
+        return lambda x: session.run(None, {taken.name: x})[0]
+
+    try:
+        config = Path(hf_hub_download(REC_MODEL, "inference.yml")).read_text(encoding="utf-8")
+        chars = yaml.safe_load(config)["PostProcess"]["character_dict"]
+        return Models(model(DET_MODEL), model(REC_MODEL), ["", *chars, " "])
+    except Exception as e:  # 네트워크, 디스크, 깨진 모델
+        raise OcrUnavailable(f"OCR 모델을 읽지 못했습니다: {type(e).__name__}: {e}") from e
+
+
+def find_boxes(image: np.ndarray) -> list[Box]:
+    import cv2
+    import numpy as np
+
+    height, width = image.shape
+    ratio = min(1.0, DET_SIDE / max(height, width))
+    # 모델은 32의 배수만 받는다
+    size = [max(32, round(side * ratio / 32) * 32) for side in (width, height)]
+    small = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    x = (small[..., None] / 255.0 - DET_MEAN) / DET_STD
+    likely = load().detect(x.transpose(2, 0, 1)[None].astype(np.float32))[0, 0]
+    mask = (likely > DET_PIXEL).astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    across, down = width / size[0], height / size[1]
+    boxes = []
+    for contour in contours:
+        (cx, cy), (w, h), angle = cv2.minAreaRect(contour)
+        if min(w, h) < DET_MIN or _likelihood(likely, contour) < DET_SCORE:
+            continue
+        # 같은 사각형을 (w, h, 80도)로도 (h, w, -10도)로도 적는다. 덜 기운 쪽으로 맞춘다
+        # (각도의 범위는 OpenCV 판마다 다르다)
+        while angle > 45:
+            w, h, angle = h, w, angle - 90
+        while angle <= -45:
+            w, h, angle = h, w, angle + 90
+        grow = DET_GROW * w * h / (w + h)
+        boxes.append(Box(cx * across, cy * down, (w + grow) * across, (h + grow) * down, angle))
+    return boxes
+
+
+def _likelihood(likely: np.ndarray, contour: np.ndarray) -> float:
+    """contour 안의 평균 확률"""
+    import cv2
+    import numpy as np
+
+    x, y, w, h = cv2.boundingRect(contour)
+    inside = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(inside, [contour - (x, y)], 1)
+    return float(likely[y : y + h, x : x + w][inside > 0].mean())
+
+
+def straighten(image: np.ndarray, boxes: list[Box]) -> tuple[np.ndarray, list[Box]]:
+    """긴 글줄들이 기운 만큼 쪽을 돌린다. 짧은 자리의 각도는 믿을 수 없어 보지 않는다"""
+    import cv2
+
+    angles = [box.angle for box in boxes if box.width > 5 * box.height]
+    angle = median(angles) if angles else 0.0
+    if abs(angle) < 0.05:
+        return image, boxes
+    height, width = image.shape
+    turn = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
+    turned = cv2.warpAffine(
+        image, turn, (width, height), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    )
+    centers = (turn @ (box.x, box.y, 1.0) for box in boxes)
+    return turned, [
+        replace(box, x=float(x), y=float(y), angle=box.angle - angle)
+        for box, (x, y) in zip(boxes, centers, strict=True)
+    ]
+
+
+def _cut(image: np.ndarray, box: Box) -> tuple[np.ndarray, int]:
+    """자리의 그림과 그 왼쪽 끝"""
+    half, tall = box.width / 2 + MARGIN * box.height, TRIM * box.height / 2
+    left, top = max(0, round(box.x - half)), max(0, round(box.y - tall))
+    cut = image[top : max(top, round(box.y + tall)), left : max(left, round(box.x + half))]
+    return cut, left
+
+
+def recognize(image: np.ndarray, boxes: list[Box]) -> list[list[Char]]:
+    """자리마다 글자들. 글로 보이지 않으면 빈 목록. 하나씩 읽는다: 여럿을 가장 긴 것에 맞춰 묶으면
+    CPU에서는 오히려 느리고 메모리를 더 쓴다"""
+    import cv2
+    import numpy as np
+
+    models = load()
+    texts = []
+    for box in boxes:
+        cut, left = _cut(image, box)
+        if not cut.size:  # 쪽 밖으로 나간 자리
+            texts.append([])
+            continue
+        width = max(REC_HEIGHT, round(cut.shape[1] * REC_HEIGHT / cut.shape[0]))
+        small = cv2.resize(cut, (width, REC_HEIGHT), interpolation=cv2.INTER_LINEAR)
+        x = np.broadcast_to(small / np.float32(127.5) - 1, (1, 3, REC_HEIGHT, width))
+        steps = models.recognize(x)[0]
+        step = cut.shape[1] / len(steps)  # 칸 하나의 폭
+        found = _decode(steps, models.chars)
+        texts.append([Char(text, left + center * step) for text, center in found])
+    return texts
+
+
+def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float]]:
+    """칸마다의 글자 확률에서 (글자, 가운데 칸)들. 이어진 칸의 같은 글자는 하나다 (CTC)"""
+    best = steps.argmax(1)
+    runs: list[tuple[int, int, int]] = []  # 글자 번호, 처음 칸, 끝 칸(뺌)
+    start = 0
+    for end in range(1, len(best) + 1):
+        if end == len(best) or best[end] != best[start]:
+            if best[start]:
+                runs.append((int(best[start]), start, end))
+            start = end
+    if not runs or fmean(float(steps[start, char]) for char, start, _ in runs) < REC_SCORE:
+        return []
+    found = [(chars[char], (start + end) / 2) for char, start, end in runs]
+    # 띄어쓰기는 그림에서 재므로 모델이 낸 공백은 쓰지 않는다
+    return [(text, center) for text, center in found if text.strip()]
+
+
+@dataclass(frozen=True)
+class Text:
+    """한 자리에서 읽은 글자들"""
+
+    box: Box
+    chars: list[Char]
+    size: float  # 글자 크기
+    gaps: list[tuple[float, float]]  # 이웃한 글자 사이마다 빈 곳의 (가운데, 폭). 폭은 크기의 배수
+
+
+def measure(image: np.ndarray, box: Box, chars: list[Char], size: float) -> Text:
+    cut, left = _cut(image, box)
+    blank = _blank_columns(cut)
+    gaps = []
+    for before, after in pairwise(chars):
+        start, end = _widest(blank, round(before.x - left), round(after.x - left))
+        middle = left + (start + end) / 2 if end else (before.x + after.x) / 2
+        gaps.append((middle, (end - start) / size))
+    return Text(box, chars, size, gaps)
+
+
+def tightness(texts: Sequence[Text]) -> float:
+    """쪽의 기본 간격: 이웃한 한글 사이의 빈 폭 (셋 중 둘은 붙어 있어 중앙값은 붙은 곳의 것이다)"""
+    widths = [
+        width
+        for text in texts
+        for (before, after), (_, width) in zip(pairwise(text.chars), text.gaps, strict=True)
+        if _hangul(before.text) and _hangul(after.text)
+    ]
+    return median(widths) if len(widths) >= 20 else TIGHT
+
+
+def spaced(text: Text, tight: float = TIGHT) -> list[Glyph]:
+    """글자마다 자리를 정하고, 빈 폭이 넓은 곳에 공백 글자를 넣는다. 붙은 글자끼리는 빈틈없이 두어
+    to_lines가 다시 띄우지 않게 한다. 기준선은 부르는 쪽이 줄마다 정한다"""
+    chars, size = text.chars, text.size
+    edges = [chars[0].x - size / 2, *(middle for middle, _ in text.gaps), chars[-1].x + size / 2]
+    least = SPACE_GAP + TIGHT_SHARE * tight
+    spaces = [
+        width > least + _extra(before.text, after.text)
+        for (before, after), (_, width) in zip(pairwise(chars), text.gaps, strict=True)
+    ]
+    glyphs = []
+    for char, (start, end), space in zip(chars, pairwise(edges), [*spaces, False], strict=True):
+        glyphs.append(Glyph(char.text, start, end, 0.0, size))
+        if space:
+            glyphs.append(Glyph(" ", end, end, 0.0, size))
+    return glyphs
+
+
+def _extra(before: str, after: str) -> float:
+    """두 글자 사이에서 더 비어 있어야 하는 폭"""
+    ones = ONE_GAP * (before + after).count("1")
+    if not before.isdigit():
+        return ones
+    # 숫자 뒤는 띄어 쓰는 일이 드물어 더 조심한다: "11월", "1년"
+    return 2 * ones + UNIT_GAP * _hangul(after)
+
+
+def _blank_columns(cut: np.ndarray) -> list[bool]:
+    """세로줄마다 글자가 지나가지 않는지"""
+    import cv2
+
+    smooth = cv2.GaussianBlur(cut, (3, 3), 0)  # 점 같은 잡음
+    _, ink = cv2.threshold(smooth, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    if ink.mean() > 0.5:
+        ink = 1 - ink  # 어두운 바탕에 밝은 글자
+    ink = ink[ink.mean(1) < 0.7]  # 밑줄이나 표의 가로선이 지나는 줄은 빼고 본다
+    return (ink.sum(0) <= max(1, 0.03 * cut.shape[0])).tolist()
+
+
+def _widest(blank: Sequence[bool], start: int, end: int) -> tuple[int, int]:
+    """start와 end 사이에서 가장 넓은 빈 곳의 (처음, 끝). 없으면 (0, 0)"""
+    widest, opened = (0, 0), None
+    for x in range(max(start, 0), min(end + 1, len(blank))):
+        if not blank[x]:
+            opened = None
+            continue
+        opened = x if opened is None else opened
+        if x + 1 - opened > widest[1] - widest[0]:
+            widest = (opened, x + 1)
+    return widest
+
+
+def _hangul(char: str) -> bool:
+    return "가" <= char <= "힣"
+
+
+def font_sizes(lines: Sequence[tuple[Box, list[Char]]]) -> list[float]:
+    """줄마다 글자 크기. 제목은 본문보다 큰 글자로 찾으므로, 조금씩 다르게 잰 크기는 같은 값으로
+    묶는다. 한글이 모자란 줄은 자리의 높이로 어림해 그 쪽에서 잰 크기 중 가까운 것을 쓴다"""
+    pitches = [_pitch(chars) for _, chars in lines]
+    measured = [(pitch, box) for pitch, (box, _) in zip(pitches, lines, strict=True) if pitch]
+    share = median(pitch / box.height for pitch, box in measured) if measured else SIZE_SHARE
+    # 글자 수만큼 세어, 묶은 값이 긴 줄의 크기에 가깝게 한다
+    weighted = [(pitch, chars) for pitch, (_, chars) in zip(pitches, lines, strict=True) if pitch]
+    groups: list[list[float]] = []
+    for size in sorted(pitch for pitch, chars in weighted for _ in chars):
+        if groups and size <= median(groups[-1]) * SAME_SIZE:
+            groups[-1].append(size)
+        else:
+            groups.append([size])
+    named = {size: median(group) for group in groups for size in group}
+
+    def guess(height: float) -> float:
+        size = height * share
+        near = min(named.values(), key=lambda known: abs(known - size), default=size)
+        return near if max(near, size) <= SHORT_SIZE * min(near, size) else size
+
+    return [
+        named[pitch] if pitch else guess(box.height)
+        for pitch, (box, _) in zip(pitches, lines, strict=True)
+    ]
+
+
+def _pitch(chars: list[Char]) -> float | None:
+    """한글은 폭이 모두 같으므로 이웃한 한글의 간격이 글자 크기다. 모델이 자리를 띄엄띄엄 알려 주어
+    간격 하나하나는 흔들리므로, 띄어쓰기가 낀 것만 빼고 평균한다. 한글이 모자라면 None"""
+    gaps = [b.x - a.x for a, b in pairwise(chars) if _hangul(a.text) and _hangul(b.text)]
+    if len(gaps) < 5:
+        return None
+    size = sorted(gaps)[len(gaps) // 4]  # 한 글자 낱말이 많은 줄은 절반 넘게 띄어쓰기가 낀다
+    for _ in range(3):
+        size = fmean(gap for gap in gaps if gap <= size * 1.25)
+    return size
+
+
+def find_grid(image: np.ndarray) -> Grid:
+    """그림에 그어진 표의 선 (픽셀, 높이는 위에서 아래로)"""
+    import cv2
+    import numpy as np
+
+    # 쪽마다 밝기가 고르지 않으므로 둘레보다 어두운 곳을 잉크로 본다
+    ink = cv2.adaptiveThreshold(
+        image, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, RULE_AROUND, RULE_DARK
+    )
+    height, width = image.shape
+    grid = Grid(height * width)
+    for across in (True, False):
+        kernel = np.ones((1, RULE_LENGTH) if across else (RULE_LENGTH, 1), np.uint8)
+        # 조금 기울어 계단처럼 끊긴 선을 잇고, 긴 것만 남긴다
+        joined = cv2.dilate(ink, np.ones((3, 1) if across else (1, 3), np.uint8))
+        lines = cv2.morphologyEx(joined, cv2.MORPH_OPEN, kernel)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(lines)
+        found = [tuple(map(int, stat[:4])) for stat in stats[1:]]  # 0번은 바탕
+        if across:
+            for y, (x, _, w, _) in _snapped([(line[1] + line[3] / 2, line) for line in found]):
+                grid.add(x, y, x + w, y)
+        else:
+            for x, (_, y, _, h) in _snapped([(line[0] + line[2] / 2, line) for line in found]):
+                grid.add(x, y, x, y + h)
+    return grid
+
+
+def _snapped[T](lines: list[tuple[float, T]]) -> list[tuple[float, T]]:
+    """끊겨서 따로 찾은 한 선의 자리를 같게. 같은 칸의 글이 같은 칸으로 묶이게 한다"""
+    snapped: list[tuple[float, T]] = []
+    for at, line in sorted(lines, key=lambda item: item[0]):
+        near = snapped and at - snapped[-1][0] <= RULE_SNAP
+        snapped.append((snapped[-1][0] if near else at, line))
+    return snapped
+
+
+def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
+    """자리의 번호를 줄마다 모아 읽는 차례로. 표는 칸마다 모아 행의 왼쪽 칸부터 읽는다"""
+    cells: dict[Cell | None, list[int]] = {}
+    for i, box in enumerate(boxes):
+        cells.setdefault(grid.cell(grid.row(box.y), box.x, box.y), []).append(i)
+    placed = []  # (위쪽 끝, 왼쪽 끝), 줄들
+    for cell, inside in cells.items():
+        found = _rows(boxes, inside)
+        if cell:  # Grid는 높이를 아래에서 재므로 bottom이 그림에서는 위쪽이다
+            placed.append(((cell.bottom, cell.left), found))
+        else:
+            placed += [((min(_top(boxes[i]) for i in row), 0.0), [row]) for row in found]
+    return [row for _, found in sorted(placed, key=lambda item: item[0]) for row in found]
+
+
+def _rows(boxes: list[Box], inside: list[int]) -> list[list[int]]:
+    """높이가 같은 자리끼리 줄로. 가로로 겹치면 높이가 비슷해도 다른 줄이다: 옆 칸의 글이 두 줄의
+    가운데 높이에 있을 때 두 줄을 한 줄로 묶지 않는다"""
+    found: list[list[int]] = []
+    for i in sorted(inside, key=lambda i: boxes[i].y):
+        row = found[-1] if found else []
+        near = row and boxes[i].y - fmean(boxes[j].y for j in row) < SAME_ROW * min(
+            boxes[j].height for j in [i, *row]
+        )
+        if near and not any(_overlap(boxes[i], boxes[j]) for j in row):
+            row.append(i)
+        else:
+            found.append([i])
+    return found
+
+
+def _top(box: Box) -> float:
+    return box.y - box.height / 2
+
+
+def _overlap(a: Box, b: Box) -> bool:
+    # 이웃한 자리는 넓힌 만큼(DET_GROW) 조금 겹칠 수 있다
+    return (a.width + b.width) / 2 - abs(a.x - b.x) > min(a.height, b.height)

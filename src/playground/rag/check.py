@@ -25,7 +25,7 @@ from pathlib import Path
 
 from playground.rag.chunking import Page
 from playground.rag.isolated import read
-from playground.rag.readers import Unreadable, line_key, supported
+from playground.rag.readers import FEW_CHARS, Unreadable, line_key, supported
 
 ORIGINALS = (".docx", ".hwpx", ".hwp", ".md", ".txt")  # PDF의 짝으로 볼 형식, 앞의 것 먼저
 # 요약에 그대로 적을 다른 형식. "2024.인사평가"처럼 확장자가 이름의 일부일 수 있어 아는 것만 적는다
@@ -71,7 +71,6 @@ PATTERNS = {
 }
 # "다."로 시작하는 줄은 끊긴 낱말일 수도, "가. 나. 다." 목록일 수도 있다. "나." 줄이 있으면 목록이다
 LISTED = re.compile(r"^\s*나\.", re.MULTILINE)
-FEW_CHARS = 20  # 쪽의 글자가 이보다 적으면 그림이나 스캔한 쪽일 수 있다
 REPEATED = 0.5  # 이만큼의 쪽에 같은 줄이 있으면 머리글·바닥글이 남은 듯
 
 
