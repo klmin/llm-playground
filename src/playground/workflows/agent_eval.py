@@ -15,7 +15,7 @@ rag-eval은 질문 그대로 한 번 검색하지만 에이전트는 검색어�
 
 - 답 점수: rag-eval과 같은 채점. 반복 상한 등으로 답을 못 낸 질문(오류)은 0점으로 센다
 - 첫 검색: 첫 검색 결과에 근거가 모두 있던 비율. 여러 주제를 묻는 질문은 주제마다 찾으니 낮다
-- 근거: 검색 결과를 모두 합쳤을 때 근거가 모두 있던 비율. 답 점수만 낮으면 읽고도 틀린 것이다
+- 근거: 모델이 읽은 검색 결과를 합쳤을 때 근거가 모두 있던 비율. 답 점수만 낮으면 읽고도 틀린 것이다
 
 문서 권한(ACL_PATH)은 보지 않고 모든 문서에서 찾는다 (rag-eval과 같음).
 결과는 eval-results/ 에 JSON으로 남는다 (git 제외). 문서를 바꿨으면 먼저 rag-ingest 한다.
@@ -58,8 +58,8 @@ class Search:
 class Result(rag_eval.Result):
     """evidence_rank는 첫 검색의 순위다."""
 
-    found: bool = False  # 검색을 모두 합치면 근거가 다 있었는지
-    queries: list[str] = field(default_factory=list)
+    found: bool = False  # 모델이 읽은 검색 결과를 합치면 근거가 다 있었는지
+    queries: list[str] = field(default_factory=list)  # 실행한 검색 (못 읽은 것 포함)
     seconds: float = 0.0
     search_seconds: float = 0.0
 
@@ -90,7 +90,7 @@ def visible(hits: Sequence[Hit], limit: int = agent_tools.MAX_RESULT_CHARS) -> l
 
 
 def seen(searches: Sequence[Search]) -> list[Hit]:
-    """모든 검색에서 모델이 본 청크들. 같은 청크는 가장 길게 보인 것만 남긴다.
+    """여러 검색에서 모델이 본 청크들. 같은 청크는 가장 길게 보인 것만 남긴다.
 
     잘린 글은 늘 앞부분이라 가장 긴 것이 나머지를 담는다. 그대로 이으면 evidence_rank가
     나중에 잘려 나온 글로 앞서 본 글을 덮는다.
@@ -143,8 +143,14 @@ def _evaluate_one(
     item: Item, rerank: bool, max_turns: int, chat: graph_agent.Chat | None
 ) -> Result:
     searches: list[Search] = []
+    read: list[Search] = []  # 모델에 전달된 검색. 상한에 걸리면 마지막 검색은 전달되지 않는다
+
+    def reading(*args: Any, **kwargs: Any) -> llm.Turn:
+        read[:] = searches  # 모델을 부를 때마다 그때까지의 도구 결과가 모두 간다
+        return (chat or llm.chat)(*args, **kwargs)
+
     tool = agent_tools.local_tool(recording(searches, rerank))
-    graph = graph_agent.build([tool], max_turns=max_turns, chat=chat)
+    graph = graph_agent.build([tool], max_turns=max_turns, chat=reading)
     answer, verdict, reason = None, None, None
     started = time.monotonic()
     with usage.meter() as spent:
@@ -159,12 +165,12 @@ def _evaluate_one(
         id=item.id,
         type=item.type,
         question=item.question,
-        evidence_rank=evidence_rank(item.evidence, searches[0].hits) if searches else None,
+        evidence_rank=evidence_rank(item.evidence, read[0].hits) if read else None,
         answer=answer,
         verdict=verdict,
         reason=reason,
         usage=spent.summary(),
-        found=evidence_rank(item.evidence, seen(searches)) is not None,
+        found=evidence_rank(item.evidence, seen(read)) is not None,
         queries=[s.query for s in searches],
         seconds=round(seconds, 2),
         search_seconds=round(sum(s.seconds for s in searches), 2),

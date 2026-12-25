@@ -98,6 +98,14 @@ def test_반복_상한에_걸리면_0점으로_세고_다음_질문을_계속한
     assert (total["answer_score"], total["errors"], total["scored"]) == (0.5, 1, 2)
 
 
+def test_상한에_걸려_모델이_읽지_못한_검색은_근거로_세지_않는다(searched):
+    (only,) = agent_eval.evaluate([LEAVE], max_turns=1, chat=FakeModel(find("연차")))
+    assert (only.evidence_rank, only.found, only.queries) == (None, False, ["연차"])
+    model = FakeModel(find("연차"), find("병가"))
+    (last,) = agent_eval.evaluate([BOTH], max_turns=2, chat=model)
+    assert (last.found, last.queries) == (False, ["연차", "병가"])
+
+
 @pytest.mark.parametrize("error", [llm.RateLimitError, llm.ModelUnavailableError])
 def test_모델을_쓸_수_없으면_거기까지만_돌려준다(searched, error):
     model = FakeModel(find("연차"), final("15일"), find("연차"), error("막힘"))
