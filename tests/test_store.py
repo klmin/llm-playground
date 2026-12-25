@@ -518,3 +518,56 @@ def test_볼_수_없는_문서의_구절은_다른_청크를_밀어내지_않는
     hidden = "\n".join([SECOND] * (store.PASSAGES_PER_CHUNK + 1))
     write_docs(tmp_path / "docs", promo=hidden, leave=LONG, lunch="병" * (len(SECOND) + 5))
     assert names(store.search(SECOND, k=1, mode="vector", scope=HIDE_PROMO)) == ["leave.md"]
+
+
+THIRD = "출장비는 돌아온 날부터 두 주 안에 영수증을 붙여 시스템에 올려야 받을 수 있다."
+
+
+def reads(monkeypatch, query: str, **options) -> list[str]:
+    """리랭킹 모델이 읽은 글"""
+    seen = []
+    monkeypatch.setattr(
+        reranking, "cross_encoder_scores", lambda q, texts: seen.extend(texts) or [0.0] * len(texts)
+    )
+    store.search(query, rerank=True, follow_refs=False, **options)
+    return seen
+
+
+def test_리랭킹_모델에는_제목과_질문에_가까운_구절만_본문_순서로_읽힌다(monkeypatch):
+    body = "\n".join([FIRST, SECOND, THIRD])
+    store_texts("# 휴가 규정\n\n목적", body)
+    # 가짜 임베딩으로는 질문과 같은 THIRD가 가장 가깝고 첫 글자가 가까운 것이 FIRST다
+    near = min((FIRST, SECOND), key=lambda t: abs(ord(t[0]) - ord(THIRD[0])))
+    assert reads(monkeypatch, THIRD, k=1, mode="vector")[0] == f"휴가 규정\n{near} {THIRD}"
+
+
+def test_구절이_색인과_맞지_않으면_청크를_그대로_읽힌다(monkeypatch):
+    store_texts(LONG)
+    store._passages().delete(ids=["::a.md#0/1"])
+    assert reads(monkeypatch, SECOND, k=1, mode="vector") == [LONG]
+
+
+def test_제목은_같은_폴더_같은_문서의_첫_청크에서_가져온다(monkeypatch, tmp_path):
+    write_docs(tmp_path / "a", rule="# 가 회사\n\n연차 규정")
+    write_docs(tmp_path / "b", rule="# 나 회사\n\n연차 규정")
+    seen = reads(monkeypatch, "연차", k=2, mode="keyword")
+    assert sorted(t.splitlines()[0] for t in seen) == ["가 회사", "나 회사"]
+
+
+def test_질문은_한_번만_임베딩한다(monkeypatch):
+    calls = []
+    real = FakeEmbedding.__call__
+    monkeypatch.setattr(
+        FakeEmbedding, "__call__", lambda self, input: calls.append(input) or real(self, input)
+    )
+    store_texts(LONG)
+    calls.clear()
+    reads(monkeypatch, SECOND, k=1, mode="hybrid")
+    assert calls == [[SECOND]]
+
+
+def test_후보가_아닌_청크의_구절이_더_가까워도_후보의_구절을_읽힌다(monkeypatch):
+    store.replace_source("promo.md", [Chunk("\n".join([SECOND] * 5), "promo.md", 0)])
+    store_texts(f"{LONG}\n{THIRD}")
+    [read] = reads(monkeypatch, SECOND, k=1, mode="vector", scope=HIDE_PROMO)
+    assert SECOND in read and len(read) < len(f"{LONG}\n{THIRD}")
