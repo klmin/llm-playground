@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path, PurePosixPath
 
 import chromadb
@@ -37,6 +37,8 @@ DEFAULT_MODE = "hybrid"
 CANDIDATES = 20
 # 청크 n개를 찾을 때 구절은 이 배수만큼 가져온다. 한 청크의 구절이 여럿 올라와도 n개가 남게 한다
 PASSAGES_PER_CHUNK = 8
+# 리랭킹 모델에 청크마다 질문과 가까운 구절을 이만큼 읽힌다
+RERANK_PASSAGES = 2
 
 
 @dataclass(frozen=True)
@@ -97,12 +99,19 @@ def _passages():
     )
 
 
+@lru_cache(maxsize=32)
+def _query_vector(query: str):
+    """질문의 벡터. 검색 한 번에 첫 검색·리랭킹·참조 따라가기가 같이 쓴다"""
+    return embedder().embed_query([query])
+
+
 def embed(texts: list[str]) -> list[list[float]]:
     return [[float(x) for x in vector] for vector in embedder()(texts)]
 
 
 def reset() -> None:
     """설정(CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
+    _query_vector.cache_clear()
     _passages.cache_clear()
     collection.cache_clear()
     _client.cache_clear()
@@ -280,9 +289,44 @@ def _search_or_rerank(
         input={"candidates": len(candidates)},
         metadata={"model": reranking.model_name()},  # span에는 model 필드가 없다
     ) as obs:
-        hits = reranking.rerank(query, candidates, k)
+        hits = reranking.rerank(query, candidates, k, texts=_excerpts(col, query, candidates))
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
+
+
+def _excerpts(col, query: str, hits: list[Hit]) -> list[str]:
+    """리랭킹 모델에 읽힐 글: 문서 제목과, 청크에서 질문에 가까운 구절 RERANK_PASSAGES개(본문 순서).
+
+    청크를 다 읽히면 몇 배 느린데 정확도는 그대로다. 제목은 문서 첫 청크에만 있어 어느 규정의
+    구절인지 알려 준다. 구절이 없거나 색인과 맞지 않으면 청크를 그대로 읽힌다.
+    """
+    if not hits:
+        return []
+    parts = {h.id: passages(h.text) for h in hits}
+    near: dict[str, list[int]] = defaultdict(list)  # 청크 ID → 가까운 순서의 구절 번호
+    if count := sum(map(len, parts.values())):
+        found = _passages().query(
+            query_embeddings=_query_vector(query),
+            n_results=count,
+            where={"chunk": {"$in": [*parts]}},
+            include=["metadatas"],
+        )
+        for id_, meta in zip(found["ids"][0], found["metadatas"][0], strict=True):
+            near[str(meta["chunk"])].append(int(id_.rsplit("/", 1)[1]))
+    first = {h.id: f"{h.id.rsplit('#', 1)[0]}#0" for h in hits}
+    got = col.get(ids=sorted({*first.values()}), include=["documents"])
+    titles = {i: references.doc_title(d) for i, d in zip(got["ids"], got["documents"], strict=True)}
+
+    def excerpt(h: Hit) -> str:
+        texts, order = parts[h.id], near[h.id]
+        if texts and sorted(order) == list(range(len(texts))):
+            body = " ".join(texts[n] for n in sorted(order[:RERANK_PASSAGES]))
+        else:
+            body = h.text
+        title = titles.get(first[h.id])
+        return f"{title}\n{body}" if title else body
+
+    return [excerpt(h) for h in hits]
 
 
 def _follow_references(
@@ -361,7 +405,7 @@ def _vector_search(col, query: str, n: int, where: dict | None = None) -> list[H
 
     구절 없이 색인한 예전 청크도 자신의 벡터로 찾는다.
     """
-    vector = embedder().embed_query([query])
+    vector = _query_vector(query)
     whole = col.query(query_embeddings=vector, n_results=n, where=where, include=["distances"])
     parts = _passages().query(
         query_embeddings=vector,
