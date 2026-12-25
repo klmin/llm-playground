@@ -55,6 +55,12 @@ def no_auth(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_rerank(monkeypatch):
+    """.env에 RERANK가 있어도 테스트가 리랭킹 모델을 받지 않게 끈다."""
+    monkeypatch.delenv("RERANK", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_acl(monkeypatch):
     """.env에 ACL_PATH가 있어도 테스트는 권한 검사 없이 시작한다 (필요한 테스트만 켠다)."""
     monkeypatch.delenv("ACL_PATH", raising=False)

@@ -1,6 +1,8 @@
 """리랭킹 순서 (가짜 점수 함수로, 모델·네트워크 없음)."""
 
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -124,3 +126,16 @@ def test_파일_이름이_없는_모델은_sentence_transformers로_읽는다(mo
     rr._scorer.cache_clear()
     with pytest.raises(RuntimeError, match="me/m.*local-embed"):
         rr.cross_encoder_scores("q", ["가"])
+
+
+def test_동시에_불러도_모델은_한_번만_읽는다(onnx, monkeypatch):
+    real = rr._onnx_scorer
+
+    def slow(*args):
+        time.sleep(0.05)
+        return real(*args)
+
+    monkeypatch.setattr(rr, "_onnx_scorer", slow)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: rr.cross_encoder_scores("q", ["가"]), range(4)))
+    assert len(onnx.files) == 2  # 토크나이저와 모델

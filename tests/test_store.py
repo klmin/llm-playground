@@ -571,3 +571,38 @@ def test_후보가_아닌_청크의_구절이_더_가까워도_후보의_구절�
     store_texts(f"{LONG}\n{THIRD}")
     [read] = reads(monkeypatch, SECOND, k=1, mode="vector", scope=HIDE_PROMO)
     assert SECOND in read and len(read) < len(f"{LONG}\n{THIRD}")
+
+
+@pytest.mark.parametrize(
+    ("env", "option", "reranked"),
+    [
+        (None, None, False),
+        ("0", None, False),
+        ("1", None, True),
+        (" True ", None, True),
+        ("1", False, False),  # 직접 정한 값이 먼저다 (평가는 늘 직접 정한다)
+        (None, True, True),
+    ],
+)
+def test_리랭킹을_정하지_않으면_환경_변수를_따른다(monkeypatch, env, option, reranked):
+    if env is not None:
+        monkeypatch.setenv("RERANK", env)
+    seen = []
+    monkeypatch.setattr(
+        reranking, "cross_encoder_scores", lambda q, texts: seen.extend(texts) or [0.0] * len(texts)
+    )
+    store_texts("연차는 15일")
+    store.search("연차", rerank=option)
+    assert bool(seen) is reranked
+
+
+def test_환경_변수로_켜면_에이전트의_문서_검색도_리랭킹한다(monkeypatch):
+    from playground.workflows import agent
+
+    store_texts("연차는 15일", "출장비 정산")
+    monkeypatch.setattr(
+        reranking, "cross_encoder_scores", lambda q, ts: [float("출장" in t) for t in ts]
+    )
+    assert "연차는 15일" in agent.search_docs("연차", k=1)
+    monkeypatch.setenv("RERANK", "1")
+    assert "출장비 정산" in agent.search_docs("연차", k=1)

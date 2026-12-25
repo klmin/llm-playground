@@ -5,7 +5,7 @@
     uv run rag-ask "승진 조건은?" --user kim     # kim이 볼 수 있는 문서에서만 (ACL_PATH)
 
 ANSWER_CACHE가 있으면 같은 근거로 비슷한 질문에 답한 적이 있을 때 모델을 부르지 않는다
-(rag/cache.py, 끄려면 --no-cache).
+(rag/cache.py, 끄려면 --no-cache). RERANK=1이면 --rerank 없이도 리랭킹한다(끄려면 --no-rerank).
 """
 
 from __future__ import annotations
@@ -42,12 +42,13 @@ def answer(
     question: str,
     k: int = 4,
     mode: str = DEFAULT_MODE,
-    rerank: bool = False,
+    rerank: bool | None = None,
     follow_refs: bool = True,
     user: str | None = None,
     cache: AnswerCache | None = None,
 ) -> tuple[str, list[Hit]]:
-    """cache: 답 캐시. 근거(검색된 발췌)가 같고 질문이 가까우면 저장한 답을 쓴다. None이면 끔"""
+    """rerank: None이면 환경 변수 RERANK를 따른다.
+    cache: 답 캐시. 근거(검색된 발췌)가 같고 질문이 가까우면 저장한 답을 쓴다. None이면 끔"""
     scope = acl.scope_for(user)
     hits = search(question, k, mode, rerank=rerank, follow_refs=follow_refs, scope=scope)
     if not hits:
@@ -109,7 +110,11 @@ def main() -> None:
     parser.add_argument("question")
     parser.add_argument("-k", type=int, default=4, help="가져올 발췌 개수")
     parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
-    parser.add_argument("--rerank", action="store_true", help="후보를 cross-encoder로 다시 정렬")
+    parser.add_argument(
+        "--rerank",
+        action=argparse.BooleanOptionalAction,
+        help="후보를 cross-encoder로 다시 정렬 (기본: 환경 변수 RERANK)",
+    )
     parser.add_argument(
         "--no-follow-refs",
         dest="follow_refs",

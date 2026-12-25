@@ -5,6 +5,7 @@
 1차 검색으로 후보를 좁힌 뒤(store.CANDIDATES개) 그 안에서만 다시 매긴다. 시간은 읽는 길이에
 비례하므로 청크 전체 대신 제목과 질문에 가까운 구절만 읽힌다(store._excerpts).
 
+켜기: .env의 RERANK=1 (rag-ask와 에이전트에 함께 적용), 한 번만이면 rag-ask --rerank.
 모델: .env의 RERANK_MODEL. "저장소:파일.onnx"면 onnxruntime으로 돌리고(기본, 추가 설치 없음),
 저장소 이름만 쓰면 sentence-transformers로 돌린다(uv sync --extra local-embed).
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import cache
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 DEFAULT_MODEL = "onnx-community/bge-reranker-v2-m3-ONNX:onnx/model_int8.onnx"
 MAX_TOKENS = 512
 BATCH_SIZE = 8
+_loading = threading.Lock()
 
 # (질문, 청크 텍스트들) → 청크마다 관련도 점수. 클수록 관련 있다
 Scorer = Callable[[str, list[str]], Sequence[float]]
@@ -52,12 +55,20 @@ def rerank(
     return [replace(hits[i], score=float(scores[i])) for i in order[:k]]
 
 
+def enabled() -> bool:
+    """검색할 때 따로 정하지 않으면 리랭킹할지 (RERANK)"""
+    return os.getenv("RERANK", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def model_name() -> str:
     return os.getenv("RERANK_MODEL") or DEFAULT_MODEL
 
 
 def cross_encoder_scores(query: str, texts: list[str]) -> list[float]:
-    return _scorer(model_name())(query, texts)
+    # 요청이 동시에 오면 처음에 모델(1GB 남짓)을 여러 번 읽을 수 있어 하나씩 들어가게 한다
+    with _loading:
+        scorer = _scorer(model_name())
+    return scorer(query, texts)
 
 
 @cache

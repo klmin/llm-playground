@@ -412,7 +412,11 @@ def main() -> None:
     parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument("-k", type=int, default=4, help="가져올 발췌 개수")
     parser.add_argument("--search", choices=SEARCH_MODES, default=DEFAULT_MODE, help="검색 방식")
-    parser.add_argument("--rerank", action="store_true", help="후보를 cross-encoder로 다시 정렬")
+    parser.add_argument(
+        "--rerank",
+        action="store_true",
+        help="후보를 cross-encoder로 다시 정렬 (RERANK는 보지 않는다)",
+    )
     parser.add_argument(
         "--no-follow-refs",
         dest="follow_refs",
