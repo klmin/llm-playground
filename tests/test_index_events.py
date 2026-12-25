@@ -213,6 +213,13 @@ def test_쪽_있는_문서의_청킹_방식이_바뀌면_PDF만_fingerprint가_�
     assert before[0] != after[0] and before[1] == after[1]
 
 
+def test_색인_방식이_바뀌면_내용이_같은_문서도_다시_색인한다(docs, run, monkeypatch):
+    (docs / "a.md").write_text("그대로", encoding="utf-8")
+    assert run(("upsert", "a.md", 1), ("upsert", "a.md", 2)) == ["indexed", "unchanged"]
+    monkeypatch.setattr(index_events, "INDEXING", index_events.INDEXING + 1)
+    assert run(("upsert", "a.md", 3)) == ["indexed"]
+
+
 def test_읽지_못하게_바뀐_파일은_옛_내용을_빼고_고치면_다시_색인한다(docs, run):
     shutil.copy(TRAVEL_PDF, docs / "travel.pdf")
     run(("upsert", "travel.pdf", 1))

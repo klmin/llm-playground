@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -13,6 +14,10 @@ _SEPARATORS = ("\n\n", "\n", ". ", " ")
 # 쪽을 이을 때 사이에 넣는 글. 쪽 끝은 대개 문단 끝이 아니라 줄 끝이라 줄바꿈 하나로 잇는다
 # (문단 경계 "\n\n"으로 이으면 청크가 다시 쪽 경계에서 잘리기 쉽다)
 PAGE_BREAK = "\n"
+
+# 구절을 나누는 자리. "3.5"나 "p.3"에서 끊지 않게 공백이 이어지는 문장 끝만 본다
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+PASSAGE_SIZE = 70
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,21 @@ def _spans(text: str, size: int, overlap: int) -> list[tuple[int, int]]:
         # 항상 앞으로 나아가게 한다 (overlap이 커도 무한 루프에 빠지지 않게)
         start = max(end - overlap, start + 1)
     return spans
+
+
+def passages(text: str, size: int = PASSAGE_SIZE) -> list[str]:
+    """청크를 문장 한두 개짜리 구절로 나눈다. 짧은 문장은 size 글자까지 이어 붙인다.
+
+    청크 하나에 여러 규정이 들어 있으면 임베딩이 섞여 어느 질문과도 멀어진다. 그래서 찾을 때는
+    구절로 찾고 LLM에는 청크를 준다. 긴 문장은 자르지 않는다. 하나로 끝나면 청크와 같으므로 비운다.
+    """
+    result: list[str] = []
+    for sentence in filter(None, map(str.strip, _SENTENCE_END.split(text))):
+        if result and len(result[-1]) + 1 + len(sentence) <= size:
+            result[-1] += f" {sentence}"
+        else:
+            result.append(sentence)
+    return result if len(result) > 1 else []
 
 
 def chunk_document(text: str, source: str, size: int = 400, overlap: int = 80) -> list[Chunk]:

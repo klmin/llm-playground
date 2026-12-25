@@ -393,3 +393,128 @@ def test_쪽을_넘던_청크가_다시_색인되어_한_쪽에_들어오면_끝
     store.replace_source("a.pdf", [Chunk("출장 숙박비", "a.pdf", 0, 1, 1)])
     [hit] = store.search("출장 숙박비", k=1, mode="keyword")
     assert hit.cited == "a.pdf p.1"
+
+
+FIRST = "연차는 해마다 15일이 생기고 입사한 날을 기준으로 센다고 정해 두었다."
+SECOND = "병가는 진단서를 내면 한 해에 10일까지 급여를 받으면서 쓸 수 있다고 한다."
+LONG = f"{FIRST} {SECOND}"
+
+
+def passage_ids() -> list[str]:
+    return sorted(store._passages().get(include=[])["ids"])
+
+
+def test_벡터_검색은_청크의_구절로도_찾고_청크를_돌려준다():
+    # 가짜 임베딩은 길이와 첫 글자라, 청크만 보면 길이가 비슷한 1번이 가깝다
+    store_texts(LONG, "병" * (len(SECOND) + 5))
+    [hit] = store.search(SECOND, k=1, mode="vector")
+    assert (hit.text, hit.index, hit.distance) == (LONG, 0, 0)
+    assert len(store.search(SECOND, k=5, mode="vector")) == 2  # 구절이 여럿이어도 청크는 한 번
+
+
+def test_한_청크의_구절이_앞을_채워도_청크를_n개_찾는다():
+    # 0번의 구절 다섯이 모두 1번의 구절보다 가깝고, 청크만 보면 2번이 1번보다 가깝다
+    near = "병" * (len(SECOND) + 1)
+    store_texts("\n".join([SECOND] * 5), f"{FIRST} {near}", "병" * (len(SECOND) + 9))
+    hits = store._vector_search(store.collection(), SECOND, 2)
+    assert [h.index for h in hits] == [0, 1]
+
+
+def test_청크_자신이_구절보다_가까우면_청크의_거리를_쓴다():
+    store_texts(LONG)
+    [hit] = store.search(LONG, k=1, mode="vector")
+    assert hit.distance == 0
+
+
+def test_문서를_바꾸거나_지우면_구절도_따라_바뀐다():
+    store.replace_source("b.md", [Chunk(LONG, "b.md", 0)])
+    store_texts(LONG, LONG)
+    assert len(passage_ids()) == 6
+    store_texts(LONG)
+    assert passage_ids() == ["::a.md#0/0", "::a.md#0/1", "::b.md#0/0", "::b.md#0/1"]
+    store_texts("짧은 글")
+    assert passage_ids() == ["::b.md#0/0", "::b.md#0/1"]
+    store.remove_source("b.md")
+    assert passage_ids() == []
+
+
+def test_구절이_많아도_Chroma가_한_번에_받는_만큼씩_나눠_쓰고_지운다(monkeypatch):
+    client = store._client()
+    monkeypatch.setattr(client, "get_max_batch_size", lambda: 3)
+    calls = []
+    for name in ("upsert", "delete"):
+        real = getattr(store._passages(), name)
+
+        def counted(ids, real=real, **rest):
+            calls.append(len(ids))
+            real(ids=ids, **rest)
+
+        monkeypatch.setattr(store._passages(), name, counted)
+    store_texts(LONG, LONG)
+    assert len(passage_ids()) == 4
+    store_texts("짧은 글")
+    assert passage_ids() == [] and calls == [3, 1, 3, 1]
+
+
+def test_구절을_임베딩하다_실패해도_기존_색인은_그대로다(monkeypatch):
+    store_texts(LONG)
+    before = passage_ids()
+    real = store.embed
+
+    def broken(texts):
+        if FIRST in texts:
+            raise RuntimeError("임베딩 실패")
+        return real(texts)
+
+    monkeypatch.setattr(store, "embed", broken)
+    with pytest.raises(RuntimeError):
+        store_texts(LONG.replace(". ", ".\n"), "새 청크")
+    assert ids("a.md") == ["a.md#0"] and passage_ids() == before
+
+
+def test_구절을_쓰고_청크를_쓰다_실패하면_다_된_문서로_보지_않는다(monkeypatch):
+    store.replace_source("a.md", [Chunk("짧은 글", "a.md", 0)], extra={"fingerprint": "옛것"})
+
+    def broken(**_):
+        raise RuntimeError("저장 실패")
+
+    monkeypatch.setattr(store.collection(), "upsert", broken)
+    new = [Chunk(LONG, "a.md", i) for i in range(2)]
+    with pytest.raises(RuntimeError):
+        store.replace_source("a.md", new, extra={"fingerprint": "새것"})
+    assert store.source_fingerprint("a.md") == "옛것"
+    # 1번 청크는 구절만 있고 본문이 없다
+    assert [h.text for h in store.search(SECOND, k=5, mode="vector")] == ["짧은 글"]
+
+
+def test_문서를_지우다_실패하면_청크가_남아_다시_지울_수_있다(monkeypatch):
+    store_texts(LONG)
+
+    def broken(**_):
+        raise RuntimeError("삭제 실패")
+
+    monkeypatch.setattr(store._passages(), "delete", broken)
+    with pytest.raises(RuntimeError):
+        store.remove_source("a.md")
+    assert ids("a.md") == ["a.md#0"]
+
+
+def test_구절_없이_색인한_예전_청크도_찾는다():
+    store_texts(LONG, "출장비")
+    store._passages().delete(ids=passage_ids())
+    assert {h.index for h in store.search("출장비", k=2, mode="vector")} == {0, 1}
+
+
+def test_구절의_거리_함수는_청크_컬렉션을_따른다():
+    store._client().create_collection(
+        store.COLLECTION,
+        embedding_function=FakeEmbedding(),
+        configuration={"hnsw": {"space": "ip"}},
+    )
+    assert store._passages().configuration["hnsw"]["space"] == "ip"
+
+
+def test_볼_수_없는_문서의_구절은_다른_청크를_밀어내지_않는다(tmp_path):
+    hidden = "\n".join([SECOND] * (store.PASSAGES_PER_CHUNK + 1))
+    write_docs(tmp_path / "docs", promo=hidden, leave=LONG, lunch="병" * (len(SECOND) + 5))
+    assert names(store.search(SECOND, k=1, mode="vector", scope=HIDE_PROMO)) == ["leave.md"]

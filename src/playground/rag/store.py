@@ -1,4 +1,8 @@
-"""Chroma 벡터 저장소. 청크를 임베딩해서 저장하고, 질문과 가까운 청크를 찾는다."""
+"""Chroma 벡터 저장소. 청크를 임베딩해서 저장하고, 질문과 가까운 청크를 찾는다.
+
+컬렉션은 둘이다. docs는 청크(본문과 벡터), docs-passages는 청크를 나눈 구절의 벡터와 청크 ID다.
+벡터 검색은 둘을 함께 보고, 청크마다 자신과 구절 가운데 가장 가까운 거리로 줄 세운다.
+"""
 
 from __future__ import annotations
 
@@ -16,12 +20,13 @@ from playground import tracing
 from playground.rag import references
 from playground.rag import rerank as reranking
 from playground.rag.acl import Scope
-from playground.rag.chunking import Chunk
+from playground.rag.chunking import Chunk, passages
 from playground.rag.keyword import BM25, rrf
 
 load_dotenv()
 
 COLLECTION = "docs"
+PASSAGES = "docs-passages"
 
 
 # 검색 방식: 벡터(뜻), 키워드(BM25, 단어), 둘을 RRF로 합친 하이브리드
@@ -30,6 +35,8 @@ DEFAULT_MODE = "hybrid"
 # 하이브리드에서 벡터·키워드 각각 이만큼 후보를 가져와 합친 뒤 k개를 고른다.
 # 리랭킹도 이만큼 읽는다. 40이면 hit가 조금 오르지만 리랭킹 시간이 두 배다(docs/progress.md)
 CANDIDATES = 20
+# 청크 n개를 찾을 때 구절은 이 배수만큼 가져온다. 한 청크의 구절이 여럿 올라와도 n개가 남게 한다
+PASSAGES_PER_CHUNK = 8
 
 
 @dataclass(frozen=True)
@@ -72,9 +79,22 @@ def embedder():
 
 
 @cache
+def _client():
+    return chromadb.PersistentClient(path=os.getenv("CHROMA_PATH", ".chroma"))
+
+
+@cache
 def collection():
-    db = chromadb.PersistentClient(path=os.getenv("CHROMA_PATH", ".chroma"))
-    return db.get_or_create_collection(COLLECTION, embedding_function=embedder())
+    return _client().get_or_create_collection(COLLECTION, embedding_function=embedder())
+
+
+@cache
+def _passages():
+    # 청크의 거리와 견주므로 거리 함수가 같아야 한다 (예전 Chroma로 만든 색인은 다를 수 있다)
+    space = collection().configuration["hnsw"]["space"]
+    return _client().get_or_create_collection(
+        PASSAGES, embedding_function=embedder(), configuration={"hnsw": {"space": space}}
+    )
 
 
 def embed(texts: list[str]) -> list[list[float]]:
@@ -83,7 +103,9 @@ def embed(texts: list[str]) -> list[list[float]]:
 
 def reset() -> None:
     """설정(CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
+    _passages.cache_clear()
     collection.cache_clear()
+    _client.cache_clear()
     embedder.cache_clear()
 
 
@@ -92,8 +114,9 @@ def replace_source(
 ) -> None:
     """한 문서의 청크를 통째로 바꾼다.
 
-    새 청크를 먼저 저장(upsert)하고, 성공한 뒤에만 더는 없는 예전 청크를 지운다.
-    임베딩·저장이 중간에 실패해도 기존 색인은 그대로 남는다.
+    임베딩을 모두 끝낸 뒤 새 청크를 저장(upsert)하고, 성공한 뒤에만 더는 없는 예전 청크를 지운다.
+    중간에 실패해도 기존 색인으로 검색된다. 구절을 먼저 쓴다: fingerprint가 있는 청크를 먼저 쓰면
+    그사이 실패했을 때 증분 색인이 다 된 문서로 보고 건너뛴다.
     folder: 어느 폴더에서 색인했는지. 폴더에서 사라진 문서를 정리할 때(remove_missing) 쓴다.
     extra: 청크마다 같이 남길 값 (예: 청크 크기. 평가 결과에 어떤 설정이었는지 남길 때 쓴다)
     """
@@ -101,9 +124,12 @@ def replace_source(
     # 다른 폴더에 상대 경로가 같은 문서가 있어도 섞이지 않게 조회와 ID를 폴더별로 나눈다
     old_ids = set(col.get(where=_in_folder(folder, source), include=[])["ids"])
     new_ids = [f"{folder}::{c.id}" for c in chunks]
+    vectors = embed([c.text for c in chunks]) if chunks else []
+    _replace_passages(source, folder, dict(zip(new_ids, chunks, strict=True)))
     if chunks:
         col.upsert(
             ids=new_ids,
+            embeddings=vectors,
             documents=[c.text for c in chunks],
             metadatas=[
                 {**(extra or {}), **_page(c), "source": c.source, "index": c.index}
@@ -114,6 +140,26 @@ def replace_source(
     stale = old_ids - set(new_ids)
     if stale:
         col.delete(ids=sorted(stale))
+
+
+def _replace_passages(source: str, folder: str, chunks: dict[str, Chunk]) -> None:
+    """한 문서의 구절을 통째로 바꾼다. chunks: 청크 ID → 청크"""
+    col = _passages()
+    rows = [
+        (f"{id_}/{n}", text, {"folder": folder, "source": source, "chunk": id_})
+        for id_, chunk in chunks.items()
+        for n, text in enumerate(passages(chunk.text))
+    ]
+    old_ids = set(col.get(where=_in_folder(folder, source), include=[])["ids"])
+    vectors = embed([text for _, text, _ in rows]) if rows else []
+    # 구절은 청크보다 몇 배 많아 긴 문서면 Chroma가 한 번에 받는 수를 넘는다
+    size = _client().get_max_batch_size()
+    for at in range(0, len(rows), size):
+        ids, _, metadatas = zip(*rows[at : at + size], strict=True)
+        col.upsert(ids=[*ids], embeddings=vectors[at : at + size], metadatas=[*metadatas])
+    stale = sorted(old_ids - {id_ for id_, _, _ in rows})
+    for at in range(0, len(stale), size):
+        col.delete(ids=stale[at : at + size])
 
 
 def _page(c: Chunk) -> dict:
@@ -136,6 +182,8 @@ def remove_missing(folder: str, keep: set[str]) -> list[str]:
 
 def remove_source(source: str, folder: str = "") -> None:
     """한 문서의 청크를 모두 지운다. 없으면 아무 일도 하지 않는다."""
+    # 청크가 남아 있어야 중간에 실패해도 remove_missing이 다시 지운다
+    _passages().delete(where=_in_folder(folder, source))
     collection().delete(where=_in_folder(folder, source))
 
 
@@ -309,17 +357,33 @@ def _search(
 
 
 def _vector_search(col, query: str, n: int, where: dict | None = None) -> list[Hit]:
-    result = col.query(query_texts=[query], n_results=n, where=where)
-    return [
-        _hit(id_, doc, meta, distance=dist)
-        for id_, doc, meta, dist in zip(
-            result["ids"][0],
-            result["documents"][0],
-            result["metadatas"][0],
-            result["distances"][0],
-            strict=True,
+    """질문과 가까운 청크 n개. 거리는 청크 자신과 그 구절 가운데 가장 가까운 것.
+
+    구절 없이 색인한 예전 청크도 자신의 벡터로 찾는다.
+    """
+    vector = embedder().embed_query([query])
+    whole = col.query(query_embeddings=vector, n_results=n, where=where, include=["distances"])
+    parts = _passages().query(
+        query_embeddings=vector,
+        n_results=n * PASSAGES_PER_CHUNK,
+        where=where,
+        include=["distances", "metadatas"],
+    )
+    distances = dict(zip(whole["ids"][0], whole["distances"][0], strict=True))
+    for meta, distance in zip(parts["metadatas"][0], parts["distances"][0], strict=True):
+        id_ = str(meta["chunk"])
+        distances[id_] = min(distance, distances.get(id_, distance))
+    if not distances:
+        return []
+    # 구절을 쓰고 청크를 쓰기 전에 실패했으면 구절만 있을 수 있다. 본문이 있는 청크만 돌려준다
+    found = col.get(ids=[*distances], include=["documents", "metadatas"])
+    hits = [
+        _hit(id_, doc, meta, distance=distances[id_])
+        for id_, doc, meta in zip(
+            found["ids"], found["documents"], found["metadatas"], strict=True
         )
     ]
+    return sorted(hits, key=lambda h: h.distance)[:n]
 
 
 def _keyword_search(col, query: str, n: int, where: dict | None = None) -> list[Hit]:
