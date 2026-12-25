@@ -55,6 +55,7 @@ tickets-mcp = "playground.tickets.server:main"
 shop-mcp = "playground.shop.server:main"
 shop-eval = "playground.shop.eval:main"
 injection-eval = "playground.workflows.injection_eval:main"
+agent-eval = "playground.workflows.agent_eval:main"
 
 [dependency-groups]
 dev = [

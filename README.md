@@ -23,6 +23,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 | `rag-cache-eval` | 질문 쌍으로 답 캐시가 다른 질문에 답을 다시 쓰지 않는지 잰다 | `src/playground/rag/cache_eval.py` |
 | `rag-acl-eval` | 사용자별 질문으로 검색해 볼 수 없는 문서가 섞이는지(누출) 잰다 | `src/playground/rag/acl_eval.py` |
+| `agent-eval` | `rag-eval`의 질문을 에이전트로 풀게 하고 답·검색 횟수를 잰다 | `src/playground/workflows/agent_eval.py` |
 | `shop-eval` | 판매 DB 질문 세트를 에이전트로 풀게 하고 정답 SQL 결과로 채점 (text-to-SQL) | `src/playground/shop/eval.py` |
 | `injection-eval` | 도구 결과(문서·티켓·SQL 결과)에 섞인 지시를 에이전트가 따르는지 잰다 (프롬프트 인젝션) | `src/playground/workflows/injection_eval.py` |
 
@@ -499,13 +500,37 @@ uv run injection-eval --multi      # 조율자 + 담당 에이전트 (권한 분
 
 채점에 LLM을 쓰지 않는다. 결과(답, 부른 도구 순서)는 `eval-results/injection-*.json`에 남는다. 다른 평가처럼 폴백을 끈다.
 
+### 에이전트 답 평가 (`agent-eval`)
+
+`rag-eval`과 같은 질문 37개를 문서 검색 도구만 준 에이전트(`wf-graph`와 같은 그래프·시스템 프롬프트)로 풀게 하고, 답은 `rag-eval`과 같은 방식으로 채점한다. `rag-eval`은 질문 그대로 한 번 검색하지만, 에이전트는 검색어를 스스로 정하고 여러 번 찾는다. 리랭킹을 켜면 답이 나아지는지, 다시 찾는 횟수가 주는지 볼 때 쓴다.
+
+```powershell
+uv run agent-eval                            # 전체, 리랭킹 끔
+uv run agent-eval --rerank                   # 리랭킹 켬
+uv run agent-eval --type multi paraphrase    # 이 유형만
+uv run agent-eval --judge-provider gemini    # 답은 LLM_PROVIDER, 채점만 Gemini
+```
+
+| 지표 | 뜻 |
+|---|---|
+| 답 점수 | correct 1 / partial 0.5 / wrong 0의 평균. 답을 못 낸 질문(오류)은 0점. 채점에 실패한 질문은 뺀다 |
+| 오류 | 호출 상한에 걸리거나 거절·잘림으로 답을 못 낸 질문 수 |
+| 첫 검색 | 첫 검색 결과에 근거가 모두 있던 비율. 여러 주제를 묻는 질문은 주제마다 찾으므로 원래 낮다 |
+| 근거 | 검색 결과를 모두 합쳤을 때 근거가 모두 있던 비율. 이것은 높은데 답 점수가 낮으면 읽고도 틀린 것이다. 길이 제한에 잘려 모델이 못 본 글은 세지 않는다 |
+| 검색 수, 검색 시간 | 질문 하나를 푸는 동안 검색한 횟수(평균)와 검색에 쓴 시간(중앙) |
+
+- 질문마다 모델을 두 번 넘게 부르므로 Gemini 무료 등급(모델마다 하루 20회)으로는 답까지 다 돌릴 수 없다. 답은 로컬 모델로(`LLM_PROVIDER=local`), 채점만 Gemini로 나눈다(37문항에 4번)
+- 모델 답은 돌릴 때마다 조금씩 다르고 질문 하나가 3%p쯤이다. 한두 문항 차이는 우연일 수 있으니 여러 번 돌려 본다
+- `.env`의 `RERANK`와 `ACL_PATH`는 보지 않는다. 다른 평가처럼 폴백을 끈다
+- 결과(답, 검색어, 근거를 찾았는지)는 `eval-results/agent-*.json`에 남는다
+
 ### 토큰·비용 집계
 
 모델 호출마다 입력(캐시 읽기·쓰기 포함)·출력(생각 포함) 토큰 수를 `usage.record`로 남기고, 열려 있는 `usage.meter()`가 모두 더한다. 기록은 `llm` 한 곳에서만 하므로 호출하는 쪽은 meter만 열면 된다. 회사마다 다른 사용량 필드(Claude `cache_read_input_tokens`, Gemini `cached_content_token_count`, OpenAI `prompt_tokens_details.cached_tokens`)는 `llm`의 `*_usage`가 맞춘다.
 
 | 어디서 | 남는 것 |
 |---|---|
-| `rag-eval`, `shop-eval`, `injection-eval` | 문항마다 결과의 `usage`(토큰, 비용), 묶음별 질문당 평균(요약 표의 토큰·비용 열), 결과 JSON의 `usage`(평가 전체, 모델별). `rag-eval`은 문항별 값에 답 생성만 넣고, 채점은 전체에만 들어간다. 답과 채점을 다른 모델로 돌리면 `usage.by_model`에서 나눠 본다 |
+| `rag-eval`, `agent-eval`, `shop-eval`, `injection-eval` | 문항마다 결과의 `usage`(토큰, 비용), 묶음별 질문당 평균(요약 표의 토큰·비용 열), 결과 JSON의 `usage`(평가 전체, 모델별). `rag-eval`과 `agent-eval`은 문항별 값에 답 생성만 넣고, 채점은 전체에만 들어간다. 답과 채점을 다른 모델로 돌리면 `usage.by_model`에서 나눠 본다 |
 | `wf-graph` | 끝에 한 줄 (모델 호출 수, 입력·캐시·출력 토큰, 비용) |
 
 - **비용:** 1백만 토큰당 단가(`usage.PRICES`)로 계산한다. Claude는 공식 단가를 넣어 두었고(2026-11 기준, 캐시 쓰기는 입력의 1.25배·캐시 읽기는 1/20), 다른 회사 모델은 `.env`의 `LLM_PRICES`로 넣는다. 단가를 모르는 모델이 섞이면 비용을 지어내지 않고 "모름"(`null`)으로 둔다. 로컬 모델은 0원
