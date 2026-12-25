@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import atexit
+import faulthandler
 import json
 import os
 import signal
@@ -141,7 +142,6 @@ atexit.register(_parser.close)
 def _serve() -> None:
     """자식: 요청을 한 줄씩 받아 읽는다. 부모가 끝나면 입력이 닫혀 끝난다"""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C는 부모가 받아 정리한다
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)  # 알람이 오면 C 코드 안에 있어도 OS가 끝낸다
     # 파서나 라이브러리가 print한 글이 답에 섞이지 않게, 답을 쓸 곳을 따로 두고 stdout은 stderr로
     answers = os.fdopen(os.dup(1), "w", encoding="ascii")
     os.dup2(2, 1)
@@ -154,11 +154,22 @@ def _serve() -> None:
     for line in sys.stdin:
         request = json.loads(line)
         limits = Limits(**request["limits"])
-        signal.setitimer(signal.ITIMER_REAL, limits.max_seconds + ORPHAN_SECONDS)
+        _die_after(limits.max_seconds + ORPHAN_SECONDS)
         try:
             send(_answer(Path(request["path"]), limits))
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            _die_after(None)
+
+
+def _die_after(seconds: float | None) -> None:
+    """seconds 뒤에 이 프로세스를 끝낸다. C 코드 안에서 멈춰 있어도 끝난다. None이면 취소"""
+    if hasattr(signal, "setitimer"):
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)  # 알람이 오면 OS가 끝낸다
+        signal.setitimer(signal.ITIMER_REAL, seconds or 0)
+    elif seconds is None:
+        faulthandler.cancel_dump_traceback_later()
+    else:  # Windows. 트레이스백을 만들다 죽기도 하지만 끝나는 것은 같다. 표준 오류로 나간다
+        faulthandler.dump_traceback_later(seconds, exit=True)
 
 
 def _answer(path: Path, limits: Limits) -> dict[str, Any]:
