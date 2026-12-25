@@ -245,13 +245,14 @@ def search(
     query: str,
     k: int = 4,
     mode: str = DEFAULT_MODE,
-    rerank: bool = False,
+    rerank: bool | None = None,
     follow_refs: bool = True,
     scope: Scope | None = None,
 ) -> list[Hit]:
     """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES).
 
     rerank=True면 mode로 후보를 CANDIDATES개 가져와 cross-encoder로 다시 순위를 매긴다.
+    None이면 환경 변수 RERANK를 따른다(기본 끔).
     follow_refs(기본 켬)면 결과 청크가 "○○ 문서를 따른다"처럼 가리키는 문서에서도 한 청크씩 찾아
     그 청크 바로 뒤에 넣는다(rag/references.py). 결과는 여전히 k개다.
     scope: 볼 수 있는 문서 범위(rag/acl.py). 벡터·키워드 후보, 리랭킹 후보, 참조 따라가기 모두
@@ -259,6 +260,8 @@ def search(
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
+    if rerank is None:
+        rerank = reranking.enabled()
     settings = {"k": k, "mode": mode, "rerank": rerank, "follow_refs": follow_refs}
     if scope is not None:
         settings["scoped"] = True  # 누가 검색했는지는 남기지 않는다
