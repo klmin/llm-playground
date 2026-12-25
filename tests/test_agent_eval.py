@@ -120,6 +120,20 @@ def test_평가도_잘려서_못_본_근거는_못_찾은_것으로_센다(monke
     assert (result.evidence_rank, result.found) == (None, False)
 
 
+@pytest.mark.parametrize("order", [("전체", "잘림", "병가"), ("잘림", "전체", "병가")])
+def test_같은_청크가_다른_검색에서_잘려도_본_근거는_남는다(monkeypatch, order):
+    leave = Hit("휴가 규정. 연차 15일", "휴가.md", 0.1, 0)
+    # 앞 발췌가 길이 제한을 거의 채워 휴가 청크는 앞부분만 보인다
+    head = agent_tools.MAX_RESULT_CHARS - len(agent.render([Hit("", "a", 0.1, 0), leave])) + 5
+    docs = {"전체": [leave], "잘림": [Hit("가" * head, "a", 0.1, 0), leave], **DOCS}
+    cut = agent_eval.visible(docs["잘림"])[-1]
+    assert cut.source == "휴가.md" and "연차 15일" not in cut.text
+    monkeypatch.setattr(agent_eval, "search", lambda query, *a, **kw: docs[query])
+    model = FakeModel(*[find(q) for q in order], final("15일, 10일"))
+    (result,) = agent_eval.evaluate([BOTH], chat=model)
+    assert result.found
+
+
 def test_근거_없는_질문과_채점하지_못한_질문은_점수에서_빠진다():
     def result(item, **kw):
         return agent_eval.Result(item.id, item.type, item.question, **{"evidence_rank": None, **kw})

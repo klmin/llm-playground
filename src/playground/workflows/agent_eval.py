@@ -89,6 +89,20 @@ def visible(hits: Sequence[Hit], limit: int = agent_tools.MAX_RESULT_CHARS) -> l
     return shown
 
 
+def seen(searches: Sequence[Search]) -> list[Hit]:
+    """모든 검색에서 모델이 본 청크들. 같은 청크는 가장 길게 보인 것만 남긴다.
+
+    잘린 글은 늘 앞부분이라 가장 긴 것이 나머지를 담는다. 그대로 이으면 evidence_rank가
+    나중에 잘려 나온 글로 앞서 본 글을 덮는다.
+    """
+    longest: dict[tuple[str, int], Hit] = {}
+    for hit in (h for s in searches for h in s.hits):
+        key = (hit.source, hit.index)
+        if key not in longest or len(hit.text) > len(longest[key].text):
+            longest[key] = hit
+    return list(longest.values())
+
+
 def evaluate(
     items: list[Item],
     *,
@@ -141,8 +155,6 @@ def _evaluate_one(
         except llm.LLMError as e:
             verdict, reason = ERROR, str(e)
     seconds = time.monotonic() - started
-    # 같은 청크를 여러 번 찾아도 근거가 있는지만 보므로 그대로 잇는다
-    everything = [h for s in searches for h in s.hits]
     return Result(
         id=item.id,
         type=item.type,
@@ -152,7 +164,7 @@ def _evaluate_one(
         verdict=verdict,
         reason=reason,
         usage=spent.summary(),
-        found=evidence_rank(item.evidence, everything) is not None,
+        found=evidence_rank(item.evidence, seen(searches)) is not None,
         queries=[s.query for s in searches],
         seconds=round(seconds, 2),
         search_seconds=round(sum(s.seconds for s in searches), 2),
