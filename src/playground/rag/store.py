@@ -262,17 +262,22 @@ def _follow_references(
     def find(path: str) -> Hit | None:
         meta = by_path[path]
         target = _in_folder(str(meta.get("folder") or ""), str(meta["source"]))
-        result = col.query(query_texts=[query], n_results=1, where=target)
-        if not result["ids"][0]:
-            return None
-        return _hit(
-            result["ids"][0][0],
-            result["documents"][0][0],
-            result["metadatas"][0][0],
-            distance=result["distances"][0][0],
-        )
+        return _closest(col, query, target)
 
     return references.follow(hits, k, list(places), locate, find)
+
+
+def _closest(col, query: str, where: dict) -> Hit | None:
+    """where 안에서 query와 가장 가까운 청크. 검색 방식(mode)과 상관없이 벡터·키워드 순위를 합친다.
+
+    문서 하나에는 비슷한 주제의 청크가 모여 있어 벡터만으로는 자주 틀린다. 청크가 몇 개 안 돼
+    두 순위가 갈리면 동점이 되기 쉬운데, 그때는 키워드를 따른다(rrf는 앞 목록이 먼저다).
+    """
+    vector = _vector_search(col, query, CANDIDATES, where)
+    keyword = _keyword_search(col, query, CANDIDATES, where)
+    by_id = {h.id: h for h in keyword} | {h.id: h for h in vector}
+    fused = rrf([[h.id for h in keyword], [h.id for h in vector]])
+    return by_id[fused[0][0]] if fused else None
 
 
 def _trace_view(h: Hit) -> dict:

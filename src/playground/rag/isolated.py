@@ -150,19 +150,26 @@ def _serve() -> None:
         answers.write(json.dumps(answer) + "\n")
         answers.flush()
 
-    with open(os.devnull, "w") as nowhere:
-        send({"ready": True})
-        for line in sys.stdin:
-            request = json.loads(line)
-            limits = Limits(**request["limits"])
-            # C 코드 안에서 멈춰도 끝나도록 시그널이 아니라 faulthandler의 감시 스레드를 쓴다
-            faulthandler.dump_traceback_later(
-                limits.max_seconds + ORPHAN_SECONDS, exit=True, file=nowhere
-            )
-            try:
-                send(_answer(Path(request["path"]), limits))
-            finally:
-                faulthandler.cancel_dump_traceback_later()
+    send({"ready": True})
+    for line in sys.stdin:
+        request = json.loads(line)
+        limits = Limits(**request["limits"])
+        _die_after(limits.max_seconds + ORPHAN_SECONDS)
+        try:
+            send(_answer(Path(request["path"]), limits))
+        finally:
+            _die_after(None)
+
+
+def _die_after(seconds: float | None) -> None:
+    """seconds 뒤에 이 프로세스를 끝낸다. C 코드 안에서 멈춰 있어도 끝난다. None이면 취소"""
+    if hasattr(signal, "setitimer"):
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)  # 알람이 오면 OS가 끝낸다
+        signal.setitimer(signal.ITIMER_REAL, seconds or 0)
+    elif seconds is None:
+        faulthandler.cancel_dump_traceback_later()
+    else:  # Windows. 트레이스백을 만들다 죽기도 하지만 끝나는 것은 같다. 표준 오류로 나간다
+        faulthandler.dump_traceback_later(seconds, exit=True)
 
 
 def _answer(path: Path, limits: Limits) -> dict[str, Any]:

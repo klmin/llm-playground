@@ -149,15 +149,23 @@ def serve(setup: str, path: Path, limits: Limits) -> subprocess.CompletedProcess
     )
 
 
-def test_부모가_끝내지_못해도_자식은_상한_뒤에_스스로_끝난다(slow_pdf):
-    done = serve("isolated.ORPHAN_SECONDS = 0", slow_pdf, Limits(max_seconds=0.3))
-    assert done.returncode == 1
+ORPHAN = "isolated.ORPHAN_SECONDS = 0"
+# Windows에는 OS 타이머도 SIGALRM도 없다
+NO_TIMER = f"{ORPHAN}; import signal; del signal.setitimer, signal.SIGALRM"
+
+
+@pytest.mark.parametrize("setup", [ORPHAN, NO_TIMER])
+def test_부모가_끝내지_못해도_자식은_상한_뒤에_스스로_끝난다(slow_pdf, setup):
+    done = serve(setup, slow_pdf, Limits(max_seconds=0.3))
+    # 타이머가 없으면 1이거나, 파이썬 3.12에서는 segfault이기도 하다
+    assert done.returncode == -signal.SIGALRM if setup == ORPHAN else done.returncode != 0
     assert done.stdout.splitlines() == ['{"ready": true}']
 
 
-def test_다_읽고_쉬는_자식은_상한이_지나도_끝나지_않는다():
+@pytest.mark.parametrize("setup", [ORPHAN, NO_TIMER])
+def test_다_읽고_쉬는_자식은_상한이_지나도_끝나지_않는다(setup):
     child = subprocess.Popen(
-        [sys.executable, "-c", f"{SERVE}isolated.ORPHAN_SECONDS = 0\nisolated._serve()"],
+        [sys.executable, "-c", f"{SERVE}{setup}\nisolated._serve()"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
     with child:

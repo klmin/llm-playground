@@ -213,6 +213,26 @@ def test_참조_따라가기는_가리킨_문서의_청크를_바로_뒤에_넣�
     assert "보안팀" in hits[1].text
 
 
+RULES = ("분실 신고는 한 시간 안에 보안팀에 한다. 늦으면 접속을 막는다.", "분실 대비 암호")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("분실 신고는", 0),  # 벡터(길이)는 1번, 겹치는 낱말은 0번이 앞선다
+        ("컴퓨터 없어짐", 1),  # 겹치는 낱말이 없으면 벡터로
+    ],
+)
+def test_가리킨_문서에서는_벡터와_키워드로_고르고_갈리면_키워드를_따른다(query, expected):
+    store.replace_source("sec.md", [Chunk(text, "sec.md", i) for i, text in enumerate(RULES)])
+    store.replace_source("other.md", [Chunk("분실 신고는", "other.md", 0)])
+    col = store.collection()
+    [nearest] = store._vector_search(col, query, 1, {"source": "sec.md"})
+    assert nearest.index == 1
+    assert store._closest(col, query, {"source": "sec.md"}).index == expected
+    assert store._closest(col, query, {"source": "없음.md"}) is None
+
+
 def test_같은_제목의_문서가_폴더마다_있으면_참조한_청크의_폴더를_따라간다(tmp_path):
     for name, rule in (("a", "1시간 안에 보안팀에 신고"), ("b", "다음 날까지 총무팀에 신고")):
         folder = tmp_path / name
