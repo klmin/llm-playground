@@ -237,7 +237,7 @@ def evaluate(
         results.append(result)
 
     if with_judge:
-        _grade(items, results, judge_model, session_id, judge_provider)
+        grade_answers(items, results, judge_model, session_id, judge_provider)
     return results
 
 
@@ -278,13 +278,14 @@ def _score_retrieval(item: Item, result: Result) -> None:
     tracing.score("reciprocal_rank", 1 / rank if rank else 0.0, result.trace_id)
 
 
-def _grade(
+def grade_answers(
     items: list[Item],
-    results: list[Result],
+    results: Sequence[Result],
     judge_model: str | None,
     session_id: str | None,
     judge_provider: str | None = None,
 ) -> None:
+    """답이 있는 결과를 묶어서 채점해 verdict와 reason을 채운다."""
     by_id = {i.id: i for i in items}
     todo = [r for r in results if r.answer is not None]
     for start in range(0, len(todo), JUDGE_BATCH):
@@ -307,7 +308,7 @@ def _grade(
                 tracing.score("answer", SCORES[r.verdict], r.trace_id, comment=r.reason)
             else:
                 r.reason = "채점 결과에 빠짐"
-    print(f"\n채점: {sum(r.verdict is not None for r in results)}/{len(todo)}개")
+    print(f"\n채점: {sum(r.verdict is not None for r in todo)}/{len(todo)}개")
 
 
 def summarize(items: list[Item], results: list[Result]) -> dict[str, Any]:
@@ -364,10 +365,11 @@ def print_summary(summary: dict[str, Any], k: int) -> None:
 
 
 def save(
-    results: list[Result],
+    results: Sequence[Result],
     summary: dict[str, Any],
     config: dict[str, Any],
     spent: dict[str, Any] | None = None,
+    prefix: str = "",
 ) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
     data = {
@@ -377,7 +379,7 @@ def save(
         "results": [asdict(r) for r in results],
     }
     body = json.dumps(data, ensure_ascii=False, indent=2)
-    stamp = f"{datetime.now():%Y%m%d-%H%M%S-%f}"
+    stamp = f"{prefix}{datetime.now():%Y%m%d-%H%M%S-%f}"
     # 같은 시각에 저장해도 덮어쓰지 않는다 ("x": 파일이 이미 있으면 실패)
     for n in range(100):
         path = RESULTS_DIR / (f"{stamp}.json" if n == 0 else f"{stamp}-{n}.json")
@@ -407,6 +409,21 @@ def _short(r: Result) -> str:
     return f"{rank}, {r.reason}" if r.reason else rank
 
 
+def add_judge_arguments(parser: argparse.ArgumentParser) -> None:
+    """답을 채점할 회사와 모델 (agent-eval과 같이 쓴다)."""
+    parser.add_argument(
+        "--judge-provider",
+        choices=llm.PROVIDERS,
+        default=os.getenv("JUDGE_PROVIDER") or llm.PROVIDER,
+        help="채점할 회사 (기본: .env의 JUDGE_PROVIDER, 없으면 답한 회사 LLM_PROVIDER)",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default=os.getenv("JUDGE_MODEL"),
+        help="채점 모델 (기본: .env의 JUDGE_MODEL, 없으면 채점할 회사의 기본 모델)",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
@@ -427,17 +444,7 @@ def main() -> None:
     parser.add_argument("--min-hit", type=float, help="전체 검색 hit가 이보다 낮으면 실패 (0~1)")
     parser.add_argument("--min-mrr", type=float, help="전체 MRR이 이보다 낮으면 실패 (0~1)")
     parser.add_argument("--limit", type=int, help="앞에서부터 이 개수만 (호출 한도가 빠듯할 때)")
-    parser.add_argument(
-        "--judge-provider",
-        choices=llm.PROVIDERS,
-        default=os.getenv("JUDGE_PROVIDER") or llm.PROVIDER,
-        help="채점할 회사 (기본: .env의 JUDGE_PROVIDER, 없으면 답한 회사 LLM_PROVIDER)",
-    )
-    parser.add_argument(
-        "--judge-model",
-        default=os.getenv("JUDGE_MODEL"),
-        help="채점 모델 (기본: .env의 JUDGE_MODEL, 없으면 채점할 회사의 기본 모델)",
-    )
+    add_judge_arguments(parser)
     args = parser.parse_args()
 
     items = load_items(args.questions)[: args.limit]

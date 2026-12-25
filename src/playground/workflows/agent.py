@@ -9,11 +9,12 @@ rag-ask는 질문으로 한 번 검색하고 끝나지만, 여기서는 모델�
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 
 from playground import tracing
 from playground.llm import run_agent
 from playground.rag import acl
-from playground.rag.store import search
+from playground.rag.store import Hit, search
 
 SYSTEM = """너는 사용자의 문서 저장소를 검색해 답하는 도우미다.
 - 답하기 전에 search_docs 도구로 필요한 내용을 찾는다. 주제가 여럿이면 주제마다 검색한다.
@@ -29,9 +30,18 @@ def search_docs(query: str, k: int = 4) -> str:
         query: 찾을 내용을 짧은 검색어나 문장으로.
         k: 가져올 발췌 개수 (1~10).
     """
-    k = max(1, min(k, 10))
     # 사용자는 도구 인자가 아니라 요청의 맥락(acl.acting_as)에서 온다. 모델이 바꿀 수 없다
-    hits = search(query, k, scope=acl.scope_for(acl.current_user()))
+    hits = search(query, clamp(k), scope=acl.scope_for(acl.current_user()))
+    return render(hits)
+
+
+def clamp(k: int) -> int:
+    """모델이 정한 발췌 개수를 1~10으로."""
+    return max(1, min(k, 10))
+
+
+def render(hits: Sequence[Hit]) -> str:
+    """검색 결과를 모델이 읽을 글로."""
     if not hits:
         return "검색 결과 없음"
     return "\n\n".join(f"[source: {h.cited}]\n{h.text}" for h in hits)
