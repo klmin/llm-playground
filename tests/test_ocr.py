@@ -388,6 +388,64 @@ def test_쪽을_가로지르는_선은_안내와_두_단_본문을_나눈다():
     assert order(mixed, image) == expected
 
 
+def notebook(columns, count=12, pitch=lambda n: PITCH * n):
+    """가로선만 count개 그은 쪽. columns: 선의 (왼쪽, 오른쪽)들"""
+    image = paper(1400, 900)
+    for n in range(count):
+        for left, right in columns:
+            cv2.line(image, (left, 125 + pitch(n)), (right, 125 + pitch(n)), 60, 2)
+    return image
+
+
+def items(left, count=12, first=0):
+    """짧은 항목들. 줄글과 달리 단을 다 채운 줄이 없고, 표처럼 옆 단과 나란하다"""
+    widths = [120 + n * 53 % 340 for n in range(count)]
+    return [
+        Box(left + width / 2, 100 + PITCH * n, width, 40)
+        for n, width in enumerate(widths, start=first)
+    ]
+
+
+NOTE = [(50, 680), (720, 1350)]
+
+
+def test_줄_친_노트는_항목이_짧아도_단마다_읽는다():
+    boxes, expected = shuffled(items(60) + items(730))
+    image = notebook(NOTE)
+    for n in range(0, 12, 2):  # 글에 가려 줄의 왼쪽이 끊긴 곳
+        image[120 + PITCH * n : 130 + PITCH * n, 720 : 800 + 20 * n] = 240
+    assert order(boxes, image) == expected
+    assert order(boxes) != expected  # 줄이 없으면 표와 가릴 수 없다
+    # 첫 줄이 본문에서 떨어져 있어도 머리글로 떼지 않는다
+    boxes, expected = shuffled(items(60)[:1] + items(60)[4:] + items(730)[:1] + items(730)[4:])
+    assert order(boxes, image) == expected
+
+
+def test_노트에_붙인_그림의_선이_단_사이를_넘어도_단마다_읽는다():
+    boxes, expected = shuffled(items(60) + items(730))
+    image = notebook(NOTE)
+    cv2.line(image, (400, 740), (740, 740), 60, 2)
+    assert order(boxes, image) == expected
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        notebook([(50, 1350)]),  # 양옆이 트인 표
+        np.minimum(  # 행의 선은 이어져 있고, 그 사이의 선만 가운데서 끝난다
+            notebook([(50, 1350)]), notebook([(50, 680)], pitch=lambda n: PITCH * n + 25)
+        ),
+        notebook([(50, 450), (480, 880), (910, 1350)]),  # 열마다 끊어 그은 표
+        notebook(NOTE, pitch=lambda n: PITCH * n + 12 * (n % 3)),  # 행의 높이가 저마다 다르다
+        notebook(NOTE, count=9),
+    ],
+)
+def test_표의_가로선은_노트의_줄로_보지_않는다(image):
+    boxes = sorted(items(60) + items(730), key=lambda box: (box.y, box.x))
+    assert ocr._ruled_gutter(ocr.find_grid(image)) is None
+    assert order(boxes, image) == list(range(len(boxes)))
+
+
 def test_단_사이에_걸친_짧은_선은_쪽을_나누지_않는다():
     boxes = [*prose(100, 100, 16), *prose(760, 107, 16, each=3)]
     image = paper(1500, 1200)
