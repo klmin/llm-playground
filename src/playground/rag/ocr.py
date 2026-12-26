@@ -50,9 +50,13 @@ DET_PIXEL = 0.2  # 글이라고 볼 픽셀의 확률
 DET_SCORE = 0.4  # 자리 안의 평균 확률
 DET_GROW = 1.4  # 모델은 글보다 작게 칠하도록 배웠으므로 넓이/둘레의 이 배만큼 넓힌다
 DET_SIDE = 1600  # 쪽의 긴 변을 이만큼 줄여 넣는다
+DET_MERGED = 1.6  # 보통 자리보다 이 배 넘게 두꺼우면 여러 줄이 이어진 것일 수 있다
+DET_BRIDGE = 3  # 줄 사이를 잇는 다리는 가로로 이보다 짧다 (줄 두께의 배수)
 DET_MIN = 3  # 이보다 가는 자리는 선이나 얼룩이다
 
 # 글자 읽기
+STACKED = 1.5  # 자리의 높이가 폭의 이 배를 넘으면 글자가 세로로 늘어선 것이다
+STACKED_MIN = 0.6  # 글자 하나의 높이는 자리 폭의 이 배를 넘는다. "으"는 가운데가 비어 있다
 REC_HEIGHT = 48
 REC_SCORE = 0.5  # 글자 확률의 평균이 이보다 낮은 자리는 글이 아니라 그림이나 얼룩이다
 SURE = 0.8  # 글자 확률이 이보다 낮은 쪽은 돌아갔을 수 있다. 바로 선 쪽은 0.95, 돌아간 쪽은 0.5쯤
@@ -138,6 +142,7 @@ def pages(path: Path, numbers: Sequence[int]) -> Iterator[list[Line]]:
 def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     """흑백 쪽 그림의 줄들. scale: 1포인트의 픽셀 수"""
     image, found = upright(image)
+    found = unstack(image, found)
     lines = [(box, chars) for box, chars in found if chars]
     texts = [
         measure(image, box, chars, size)
@@ -147,7 +152,9 @@ def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     glyphs = [spaced(text, tight) for text in texts]
     height = image.shape[0]
     placed = []
-    for row in reading_order([text.box for text in texts], find_grid(image)):
+    grid = find_grid(image)
+    rows = reading_order([text.box for text in texts], grid)
+    for row in _vertical_words(rows, texts, glyphs, grid):
         # 한 줄의 자리들은 높이가 조금씩 달라도 같은 기준선에 둔다. PDF의 높이는 아래에서 잰다
         baseline = height - fmean(texts[i].box.y for i in row)
         for i in row:
@@ -180,6 +187,35 @@ def upright(image: np.ndarray) -> tuple[np.ndarray, list[tuple[Box, list[Char]]]
 def _sureness(lines: Sequence[tuple[Box, list[Char]]]) -> float:
     """줄마다 글자 확률의 평균. 글로 보이지 않아 버린 줄은 0이다"""
     return fmean([fmean(c.sure for c in chars) if chars else 0.0 for _, chars in lines] or [0.0])
+
+
+def _vertical_words(
+    rows: list[list[int]], texts: list[Text], glyphs: list[list[Glyph]], grid: Grid
+) -> Iterator[list[int]]:
+    """한 칸에 세로로 쓴 낱말을 한 줄로 잇는다. 옆 칸의 글과 겹치지 않게 글자들을 칸의 폭 안에
+    나란히 놓는다 (glyphs를 바꾼다). 칸이 다르면 표의 열이고, 칸을 모르면 그대로 둔다"""
+
+    def cell(row: list[int]) -> Cell | None:
+        """한글 한 글자뿐인 줄의 칸"""
+        box, chars = texts[row[0]].box, texts[row[0]].chars
+        if len(row) > 1 or len(chars) > 1 or not _hangul(chars[0].text):
+            return None
+        return grid.cell(grid.row(box.y), box.x, box.y)
+
+    for at, group in groupby(rows, cell):
+        stacked = list(group)
+        if at is None or len(stacked) == 1:
+            yield from stacked
+            continue
+        word = [i for row in stacked for i in row]
+        left = min(_left(texts[i].box) for i in word)
+        width = (max(_right(texts[i].box) for i in word) - left) / len(word)
+        for n, i in enumerate(word):
+            glyphs[i] = [
+                replace(glyph, start=left + n * width, end=left + (n + 1) * width)
+                for glyph in glyphs[i]
+            ]
+        yield word
 
 
 def render(path: Path, number: int) -> tuple[np.ndarray, float]:
@@ -247,7 +283,7 @@ def find_boxes(image: np.ndarray) -> list[Box]:
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     across, down = width / size[0], height / size[1]
     boxes = []
-    for contour in contours:
+    for contour in _separate(mask, contours):
         (cx, cy), (w, h), angle = cv2.minAreaRect(contour)
         if min(w, h) < DET_MIN or _likelihood(likely, contour) < DET_SCORE:
             continue
@@ -260,6 +296,37 @@ def find_boxes(image: np.ndarray) -> list[Box]:
         grow = DET_GROW * w * h / (w + h)
         boxes.append(Box(cx * across, cy * down, (w + grow) * across, (h + grow) * down, angle))
     return boxes
+
+
+def _separate(mask: np.ndarray, contours: Sequence[np.ndarray]) -> list[np.ndarray]:
+    """여러 줄이 이어진 자리를 줄마다 나눈다. 줄 간격이 좁으면 모델이 줄 끝의 글자를 위아래로도 이어
+    칠해, 문단이 통째로 한 자리가 되고 글로 읽히지 않아 버려진다"""
+    import cv2
+    import numpy as np
+
+    thick = [min(cv2.minAreaRect(contour)[1]) for contour in contours]
+    usual = median([t for t in thick if t >= DET_MIN] or [DET_MIN])
+    bridge = np.ones((1, round(DET_BRIDGE * usual)), np.uint8)
+    found = []
+    for contour, t in zip(contours, thick, strict=True):
+        lines: list[np.ndarray] = []
+        if t > DET_MERGED * usual:
+            x, y, w, h = cv2.boundingRect(contour)
+            shape = np.zeros((h, w), np.uint8)
+            cv2.fillPoly(shape, [contour - (x, y)], 1)
+            shape &= mask[y : y + h, x : x + w]  # 양끝이 다 이어졌으면 줄 사이가 빈 구멍이다
+            # 가장자리 밖은 칠해진 것으로 치므로 둘레를 비워 둔다
+            shape = cv2.copyMakeBorder(shape, 0, 0, w, w, cv2.BORDER_CONSTANT, value=0)
+            parts, _ = cv2.findContours(
+                cv2.morphologyEx(shape, cv2.MORPH_OPEN, bridge),
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE,
+                offset=(x - w, y),
+            )
+            # 큰 글자 하나는 줄보다 가는 획으로 나뉜다
+            lines = [part for part in parts if min(cv2.minAreaRect(part)[1]) > usual / 2]
+        found += lines if len(lines) > 1 else [contour]
+    return found
 
 
 def _likelihood(likely: np.ndarray, contour: np.ndarray) -> float:
@@ -322,6 +389,49 @@ def recognize(image: np.ndarray, boxes: list[Box]) -> list[list[Char]]:
         found = _decode(steps, models.chars)
         texts.append([Char(text, left + center * step, sure) for text, center, sure in found])
     return texts
+
+
+def unstack(image: np.ndarray, found: list[tuple[Box, list[Char]]]) -> list[tuple[Box, list[Char]]]:
+    """세로로 늘어선 글자들을 하나씩 나눠 읽는다. 세로로 쓴 칸이나, 폭을 맞추려 벌려 쓴 이름("총 무
+    과")이 줄마다 있는 목차에서는 모델이 위아래 글자를 한 자리로 찾는다"""
+    result = []
+    for box, chars in found:
+        parts = _stacked(image, box) if box.height > STACKED * box.width else []
+        result += zip(parts, recognize(image, parts), strict=True) if parts else [(box, chars)]
+    return result
+
+
+def _stacked(image: np.ndarray, box: Box) -> list[Box]:
+    """글자 사이의 빈 곳에서 자른 자리들"""
+    top, left = max(0, round(_top(box))), max(0, round(_left(box)))
+    cut = image[top : round(box.y + box.height / 2), left : round(_right(box))]
+    if not cut.size:
+        return []
+    ends: list[list[int]] = []  # 글자마다의 처음 줄과 끝 줄(뺌)
+    for blank, rows in groupby(enumerate(_blank_columns(cut.T)), lambda item: item[1]):
+        if blank:
+            continue
+        ys = [y for y, _ in rows]
+        if (
+            ends
+            and ys[-1] + 1 - ends[-1][0] <= box.width
+            and (
+                ys[-1] + 1 - ys[0] < STACKED_MIN * box.width
+                or ends[-1][1] - ends[-1][0] < STACKED_MIN * box.width
+            )
+        ):
+            ends[-1][1] = ys[-1] + 1
+        else:
+            ends.append([ys[0], ys[-1] + 1])
+    pad = 0.15 * box.width
+    return (
+        [
+            Box(box.x, top + (start + end) / 2, box.width, end - start + 2 * pad)
+            for start, end in ends
+        ]
+        if len(ends) > 1
+        else []
+    )
 
 
 def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float, float]]:
