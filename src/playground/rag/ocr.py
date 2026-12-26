@@ -97,6 +97,7 @@ RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
 RULED_LINES = 10  # 줄 친 노트로 보려면 단마다 줄이 이만큼은 있어야 한다
 RULED_EVEN = 0.8  # 그 줄 사이의 이 몫은 간격이 같아야 한다. 표의 행은 높이가 저마다 다르다
 RULE_ACROSS = 0.6  # 글이 있는 폭에서 이 몫보다 긴 선은 단을 넘는다
+ONE_CHAR = 1.3  # 자리의 폭이 높이의 이 배보다 좁으면 한 글자다
 CELL_FULL = 0.85  # 칸의 폭에서 이 몫을 채운 줄은 다음 줄로 이어질 수 있다
 TABLE_SNAP = 15  # 위쪽 선이 이만큼 어긋난 것까지 나란한 표다. 기운 쪽에서는 높이가 조금 다르다
 
@@ -807,10 +808,15 @@ def _level_cells(
     }
 
     def level(cell: Cell) -> bool:
-        """줄마다 떼어 읽어도 되는지. 폭을 채워 다음 줄로 넘어간 글은 떼지 않는다"""
-        *wrapped, _ = rows[cell]
-        width = CELL_FULL * (cell.right - cell.left)
-        return cell in listed or all(sum(boxes[i].width for i in row) < width for row in wrapped)
+        """줄마다 떼어 읽어도 되는지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 떼지 않는다"""
+        if cell in listed or len(rows[cell]) == 1:
+            return True
+        widths = [sum(boxes[i].width for i in row) for row in rows[cell]]
+        upright = all(
+            width < ONE_CHAR * boxes[row[0]].height
+            for width, row in zip(widths, rows[cell], strict=True)
+        )
+        return not upright and max(widths[:-1]) < CELL_FULL * (cell.right - cell.left)
 
     def beside(a: Cell, b: Cell) -> bool:
         top, other = boxes[rows[a][0][0]], boxes[rows[b][0][0]]

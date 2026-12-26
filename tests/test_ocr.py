@@ -782,10 +782,12 @@ def test_나란한_금액은_칸마다_읽지_않고_줄마다_읽는다():
     ("name", "first"),
     [
         ((280, (150, 200), False), [[0], [1], [2, 5], [3, 6], [4, 7]]),  # 폭을 채워 넘어간 글
+        ((40, (150, 200), False), [[0], [1], [2, 5], [3, 6], [4, 7]]),  # 세로로 쓴 "예산"
+        ((40, (150,), False), [[0, 1, 4], [2, 5], [3, 6]]),  # 한 글자뿐인 이름
         ((100, (200,), False), [[0], [1, 4], [2, 5], [3, 6]]),  # 세로 가운데에 둔 이름
     ],
 )
-def test_금액의_줄과_짝이_아닌_이름은_따로_읽는다(name, first):
+def test_이름은_금액의_줄과_짝일_때만_함께_읽는다(name, first):
     amounts = (100, ROWS, True)
     assert budget(name, amounts, amounts) == first
 
@@ -796,6 +798,19 @@ def test_금액이_아닌_칸은_칸마다_읽는다():
     assert budget(words, words, words) == apart
     assert budget(words, words, amounts) == apart  # 견줄 금액이 없다
     assert budget((100, (150,), True), (100, (150,), True), words) == [[0], [1], [2], [3], [4]]
+
+
+@pytest.mark.parametrize("widths", [(40, 100), (100, 280)])
+def test_이름의_줄마다_폭이_달라도_금액과_함께_읽는다(widths):
+    """한 글자뿐인 줄이 섞였거나 마지막 줄만 폭을 채운 이름"""
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    for x in (350, 600):
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    boxes = [Box(200, y, width, 40) for y, width in zip((150, 200), widths, strict=True)]
+    boxes += [Box(x, y, 100, 40) for x in (475, 725) for y in (150, 200)]
+    grid = ocr.find_grid(image)
+    assert ocr.reading_order(boxes, grid, {2, 3, 4, 5}) == [[0, 2, 4], [1, 3, 5]]
 
 
 def test_예산서의_재원별_금액을_옆_칸과_한_줄로_읽는다(monkeypatch):
@@ -809,6 +824,18 @@ def test_예산서의_재원별_금액을_옆_칸과_한_줄로_읽는다(monkey
     ]
     lines = [line.replace(" ", "") for line in read_page(monkeypatch, image, found)]
     assert lines == ["5,187385", "1,246△400"]
+
+
+def test_금액_옆에_세로로_쓴_이름은_한_낱말로_읽는다(monkeypatch):
+    image, found = framed(100, text="예산", bottom=250)
+    for x in (250, 400):
+        cv2.rectangle(image, (x - 110, 30), (x + 40, 250), 60, 2)
+        found += [
+            (Box(x - 30, box.y, 80, 30), [Char(c, x - 60 + 25 * n) for n, c in enumerate(text)])
+            for (box, _), text in zip(found[:2], ("1,0", "2,0"), strict=True)
+        ]
+    lines = [line.replace(" ", "") for line in read_page(monkeypatch, image, found)]
+    assert lines == ["예산", "1,01,0", "2,02,0"]
 
 
 def test_일부만_금액인_칸은_칸마다_읽는다():
