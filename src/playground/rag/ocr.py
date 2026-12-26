@@ -86,6 +86,8 @@ TABLE_LEVEL = 0.2  # 시작하는 높이가 이 안쪽이면 나란하다
 RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
 RULE_AROUND, RULE_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
 RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
+RULED_LINES = 10  # 줄 친 노트로 보려면 단마다 줄이 이만큼은 있어야 한다
+RULED_EVEN = 0.8  # 그 줄 사이의 이 몫은 간격이 같아야 한다. 표의 행은 높이가 저마다 다르다
 RULE_ACROSS = 0.6  # 글이 있는 폭에서 이 몫보다 긴 선은 단을 넘는다
 TABLE_SNAP = 15  # 위쪽 선이 이만큼 어긋난 것까지 나란한 표다. 기운 쪽에서는 높이가 조금 다르다
 
@@ -523,14 +525,40 @@ def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
         len(boxes) + n: [row for cell in table for row in _rows(boxes, cells[cell])]
         for n, table in enumerate(tables)
     }
-    head, body, foot = _margins(areas, free, list(inside))
+    ruled = _ruled_gutter(grid)
+    # 줄 친 노트의 첫 줄은 머리글이 아니라 단의 첫 줄이다
+    head, body, foot = _margins(areas, free, list(inside)) if ruled is None else ([], free, [])
     # 쪽을 가로지르는 선은 걸친 줄처럼 쪽을 위아래로 나눈다
     span = max(map(_right, areas), default=0) - min(map(_left, areas), default=0)
     for y, left, right in grid.rules(RULE_ACROSS * span):
         inside[len(areas)] = []
         areas.append(Box((left + right) / 2, y, right - left, 0))
-    ordered = [*head, *_by_column(areas, body, list(inside)), *foot]
+    ordered = [*head, *_by_column(areas, body, list(inside), ruled), *foot]
     return [row for line in ordered for row in inside.get(line[0], [line])]
+
+
+def _ruled_gutter(grid: Grid) -> float | None:
+    """줄 친 노트를 두 단으로 나눈 자리. 노트에는 짧은 항목을 적어 글만으로는 표와 가릴 수 없지만,
+    줄은 같은 간격으로 그어져 있고 단마다 같은 자리에서 끝난다. 왼쪽 끝은 글에 가려 들쭉날쭉하다"""
+    ends = _snapped([(right, (y, left)) for y, left, right in grid.rules(0)], RULE_SNAP)
+    columns = [
+        (end, [line for _, line in lines]) for end, lines in groupby(ends, lambda item: item[0])
+    ]
+    columns = [(end, lines) for end, lines in columns if _evenly_ruled({y for y, _ in lines})]
+    if len(columns) != 2:
+        return None
+    (end, _), (_, right) = columns
+    start = min(left for _, left in right)
+    # 표의 가로선은 오른쪽 끝까지 이어진다. 노트에 붙인 그림의 선은 단 사이를 넘기도 한다
+    return (end + start) / 2 if start > end else None
+
+
+def _evenly_ruled(heights: set[float]) -> bool:
+    if len(heights) < RULED_LINES:
+        return False
+    gaps = [below - above for above, below in pairwise(sorted(heights))]
+    usual = median(gaps)
+    return sum(abs(gap - usual) <= RULE_SNAP for gap in gaps) >= RULED_EVEN * len(gaps)
 
 
 def _margins(
@@ -591,15 +619,18 @@ def _around(cells: list[Cell]) -> Box:
     return Box((left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
 
 
-def _by_column(boxes: list[Box], free: list[int], tables: list[int]) -> list[list[int]]:
+def _by_column(
+    boxes: list[Box], free: list[int], tables: list[int], ruled: float | None = None
+) -> list[list[int]]:
     """줄들을 읽는 차례로. 두 단에 걸친 제목·문단·표는 쪽을 위아래로 나누고, 그 사이마다 왼쪽 단을
-    다 읽고 오른쪽 단을 읽는다. 세 단은 나눈 쪽을 다시 나눈다"""
+    다 읽고 오른쪽 단을 읽는다. 세 단은 나눈 쪽을 다시 나눈다.
+    ruled: 이미 아는 단 사이"""
     placed = [(min(_top(boxes[i]) for i in row), 0.0, row) for row in _rows(boxes, free)]
     # 나란한 표는 왼쪽부터
     for top, table in _snapped([(_top(boxes[i]), i) for i in tables], TABLE_SNAP):
         placed.append((top, _left(boxes[table]), [table]))
     lines = [line for _, _, line in sorted(placed, key=lambda item: item[:2])]
-    gutter = _gutter(boxes, free, tables)
+    gutter = _gutter(boxes, free, tables) if ruled is None else ruled
     if gutter is None:
         return lines
     found: list[list[int]] = []
