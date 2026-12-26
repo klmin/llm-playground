@@ -695,6 +695,59 @@ def test_긴_글줄이_기운_만큼_바로_세운다(angle):
         assert (box.x, box.y) == pytest.approx((expected.x, expected.y), abs=0.5)
 
 
+def dots(image, start, end, long=3, gap=4):
+    """start에서 end까지 가로나 세로로 그은 점선"""
+    (x0, y0), (x1, y1) = start, end
+    for x in range(x0, x1 + 1, long + gap) if x1 > x0 else [x0]:
+        for y in range(y0, y1 + 1, long + gap) if y1 > y0 else [y0]:
+            image[y : y + (long if y1 > y0 else 3), x : x + (long if x1 > x0 else 3)] = 60
+
+
+def table(rows, lines=(), size=(900, 500)):
+    """바깥 틀과 lines(세로선의 자리)만 이어진 선이고, 행 사이(rows)는 비워 둔 표"""
+    image = paper(*size)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    for x in lines:
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    boxes = [Box(x, y, 100, 40) for x in (150, 450, 750) for y in rows]
+    return image, boxes
+
+
+@pytest.mark.parametrize(("long", "gap"), [(3, 4), (12, 8)])
+def test_점선으로_나눈_행도_행마다_읽는다(long, gap):
+    image, boxes = table((150, 250, 350), lines=(300, 600))
+    assert order(boxes, image) == [0, 1, 2, 3, 4, 5, 6, 7, 8]  # 선이 없으면 열이 한 칸이다
+    for y in (200, 300):
+        dots(image, (54, y), (846, y), long, gap)
+    assert order(boxes, image) == [0, 3, 6, 1, 4, 7, 2, 5, 8]
+
+
+def test_점선으로_나눈_열도_칸이다():
+    image, _ = table(())
+    dots(image, (450, 104), (450, 396))
+    grid = ocr.find_grid(image)
+    left, right = (grid.cell(grid.row(250), x, 250) for x in (200, 700))
+    assert left and right and left != right
+
+
+@pytest.mark.parametrize(
+    "draw",
+    [
+        lambda image: dots(image, (320, 250), (580, 250)),  # 칸 안에 떠 있는 점선
+        lambda image: dots(image, (306, 250), (440, 250)),  # 한쪽만 닿은 것
+        lambda image: dots(image, (54, 250), (846, 250), long=3, gap=30),  # 드문드문한 점
+        lambda image: dots(image, (54, 60), (846, 60)),  # 표 밖
+        lambda image: [dots(image, (54, y), (846, y), 8) for y in range(240, 260)],  # 글자들
+    ],
+)
+def test_칸을_가로지르지_않는_점선은_표의_선이_아니다(draw):
+    image, _ = table((), lines=(300, 600))
+    before = ocr.find_grid(image)
+    draw(image)
+    after = ocr.find_grid(image)
+    assert after._across == before._across and after._down == before._down
+
+
 def test_끊겨서_조금_어긋난_선은_한_선이다():
     image = paper(900, 300)
     cv2.line(image, (50, 100), (400, 100), 60, 2)

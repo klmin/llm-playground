@@ -90,6 +90,9 @@ TABLE_LEVEL = 0.2  # 시작하는 높이가 이 안쪽이면 나란하다
 # 표의 선 (픽셀)
 RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
 RULE_AROUND, RULE_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
+DOT_LONG = 30  # 점선의 점이나 짧은 줄
+DOT_THIN = 6
+DOT_GAP = 15  # 점 사이. 표의 세로선이 지나는 곳에서는 점이 하나 빠져 더 벌어진다
 RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
 RULED_LINES = 10  # 줄 친 노트로 보려면 단마다 줄이 이만큼은 있어야 한다
 RULED_EVEN = 0.8  # 그 줄 사이의 이 몫은 간격이 같아야 한다. 표의 행은 높이가 저마다 다르다
@@ -610,7 +613,6 @@ def _pitch(chars: list[Char]) -> float | None:
 def find_grid(image: np.ndarray) -> Grid:
     """그림에 그어진 표의 선 (픽셀, 높이는 위에서 아래로)"""
     import cv2
-    import numpy as np
 
     # 쪽마다 밝기가 고르지 않으므로 둘레보다 어두운 곳을 잉크로 본다
     ink = cv2.adaptiveThreshold(
@@ -618,25 +620,57 @@ def find_grid(image: np.ndarray) -> Grid:
     )
     height, width = image.shape
     grid = Grid(height * width)
-    for across in (True, False):
-        kernel = np.ones((1, RULE_LENGTH) if across else (RULE_LENGTH, 1), np.uint8)
-        # 조금 기울어 계단처럼 끊긴 선을 잇고, 긴 것만 남긴다
-        joined = cv2.dilate(ink, np.ones((3, 1) if across else (1, 3), np.uint8))
-        lines = cv2.morphologyEx(joined, cv2.MORPH_OPEN, kernel)
-        _, _, stats, _ = cv2.connectedComponentsWithStats(lines)
-        found = [tuple(map(int, stat[:4])) for stat in stats[1:]]  # 0번은 바탕
-        if across:
-            for y, (x, _, w, _) in _snapped(
-                [(line[1] + line[3] / 2, line) for line in found], RULE_SNAP
-            ):
-                grid.add(x, y, x + w, y)
-        else:
-            for x, (_, y, _, h) in _snapped(
-                [(line[0] + line[2] / 2, line) for line in found], RULE_SNAP
-            ):
-                grid.add(x, y, x, y + h)
+    solid = [_long(ink, across) for across in (True, False)]
+    dotted = _dotted(ink, solid)
+    for across, lines, dots in zip((True, False), solid, dotted, strict=True):
+        found = [(at, (start, end)) for at, start, end in [*lines, *dots]]
+        for at, (start, end) in _snapped(found, RULE_SNAP):
+            grid.add(*((start, at, end, at) if across else (at, start, at, end)))
     grid.close_sides(TABLE_SNAP)
     return grid
+
+
+def _long(ink: np.ndarray, across: bool) -> list[tuple[float, int, int]]:
+    """긴 선들: 놓인 자리, 처음, 끝"""
+    import cv2
+    import numpy as np
+
+    kernel = np.ones((1, RULE_LENGTH) if across else (RULE_LENGTH, 1), np.uint8)
+    # 조금 기울어 계단처럼 끊긴 선을 잇고, 긴 것만 남긴다
+    joined = cv2.dilate(ink, np.ones((3, 1) if across else (1, 3), np.uint8))
+    lines = cv2.morphologyEx(joined, cv2.MORPH_OPEN, kernel)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(lines)
+    boxes = [tuple(map(int, stat[:4])) for stat in stats[1:]]  # 0번은 바탕
+    return [(y + h / 2, x, x + w) if across else (x + w / 2, y, y + h) for x, y, w, h in boxes]
+
+
+def _dotted(
+    ink: np.ndarray, solid: Sequence[list[tuple[float, int, int]]]
+) -> list[list[tuple[float, int, int]]]:
+    """점선으로 그은 표의 선들 (가로, 세로). 한글로 만든 표는 행 사이를 점선으로 긋곤 한다.
+    solid: 이어진 선들 (가로, 세로)"""
+    import cv2
+    import numpy as np
+
+    def joins(line: tuple[float, int, int], crossing: list[tuple[float, int, int]]) -> bool:
+        """직각으로 만나는 두 선 사이를 잇는지. 목차의 점선이나 글자의 획은 떠 있다"""
+        at, start, end = line
+        met = [
+            x
+            for x, low, high in crossing
+            if start - DOT_GAP <= x <= end + DOT_GAP and low - RULE_SNAP <= at <= high + RULE_SNAP
+        ]
+        return bool(met) and max(met) - min(met) >= RULE_LENGTH
+
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    found = []
+    for across, crossing in ((True, solid[1]), (False, solid[0])):
+        long, thin = (stats[:, 2], stats[:, 3]) if across else (stats[:, 3], stats[:, 2])
+        dots = (long <= DOT_LONG) & (thin <= DOT_THIN)
+        gap = np.ones((1, DOT_GAP) if across else (DOT_GAP, 1), np.uint8)
+        joined = cv2.morphologyEx(dots[labels].astype(np.uint8), cv2.MORPH_CLOSE, gap)
+        found.append([line for line in _long(joined, across) if joins(line, crossing)])
+    return found
 
 
 def _snapped[T](lines: list[tuple[float, T]], slack: float) -> list[tuple[float, T]]:
