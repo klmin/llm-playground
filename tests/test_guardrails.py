@@ -2,7 +2,7 @@
 
 import pytest
 
-from playground.guardrails import clip, find_secret, redact
+from playground.guardrails import Unfencer, clip, fence, find_secret, redact, unfence
 
 
 @pytest.mark.parametrize(
@@ -42,3 +42,30 @@ def test_길면_자르고_얼마나_잘랐는지_적는다():
     clipped = clip("가" * 15, 10)
     assert clipped.startswith("가" * 10)
     assert "5자를 잘랐습니다" in clipped
+
+
+ANSWER = f"연차는 15일입니다.\n{fence('출처: leave.md', 'search_docs')} 1 < 2 <자"
+
+
+def test_모델이_답에_옮겨_적은_자료_태그만_지운다():
+    assert unfence(ANSWER) == "연차는 15일입니다.\n\n출처: leave.md\n 1 < 2 <자"
+    assert unfence("<자료>인용</자료> <자료실> <b>") == "인용 <자료실> <b>"
+
+
+@pytest.mark.parametrize("size", [1, 2, 7, 1000])
+def test_스트리밍_조각_사이에서_나뉜_태그도_지우고_나머지는_다_내보낸다(size):
+    unfencer = Unfencer()
+    pieces = [unfencer.feed(ANSWER[i : i + size]) for i in range(0, len(ANSWER), size)]
+    assert "".join([*pieces, unfencer.close()]) == unfence(ANSWER)
+    assert not any("<자료" in piece for piece in pieces)
+
+
+def test_태그가_될_수_없는_글은_기다리지_않고_내보낸다():
+    unfencer = Unfencer()
+    assert [unfencer.feed(text) for text in ("a <", "b ", "<자료", "실> ")] == [
+        "a ",
+        "<b ",
+        "",
+        "<자료실> ",
+    ]
+    assert unfencer.feed("<자료 " + "가" * 200) != ""  # 닫히지 않는 태그를 끝없이 붙들지 않는다

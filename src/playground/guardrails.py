@@ -4,6 +4,7 @@
 - redact: 비밀값을 가린 사본. 예외 내용을 로그에 남기기 전에 쓴다
 - clip: 도구 결과 길이 제한. 큰 결과가 대화 기록에 쌓여 매 턴 다시 보내지는 비용을 막는다
 - fence: 도구 결과를 매번 다른 id의 태그로 감싼다. 모델이 자료와 지시를 구분하게 (인젝션 방어)
+- unfence, Unfencer: 모델이 답에 옮겨 적은 그 태그를 지운다
 
 정규식이라 완벽하지 않다. 흔한 형식을 잡아 실수를 줄이는 정도다.
 """
@@ -62,4 +63,34 @@ def fence(text: str, source: str) -> str:
     나온 것처럼 보이게 할 수 없다. 시스템 프롬프트가 "같은 id의 닫는 태그까지가 자료"라고 알린다.
     """
     tag = secrets.token_hex(4)
-    return f'<자료 id="{tag}" 출처="{source}">\n{text}\n</자료 id="{tag}">'
+    return f'<자료 id="{tag}" 도구="{source}">\n{text}\n</자료 id="{tag}">'
+
+
+_TAG = re.compile(r"</?자료(?:\s[^<>]*)?>")
+# 다음 조각까지 보아야 태그인지 아는 끝
+_TAG_START = re.compile(r"<(?:/?(?:자(?:료(?:\s[^<>]{0,100})?)?)?)?\Z")
+
+
+def unfence(text: str) -> str:
+    """모델이 답에 옮겨 적은 자료 태그를 지운다. 태그 사이의 글은 둔다."""
+    return _TAG.sub("", text)
+
+
+class Unfencer:
+    """스트리밍 조각에서 자료 태그를 지운다. 태그가 조각 사이에서 나뉘면 끝까지 받고 나서 정한다."""
+
+    def __init__(self) -> None:
+        self._held = ""
+
+    def feed(self, text: str) -> str:
+        """지금 내보낼 수 있는 글"""
+        text = unfence(self._held + text)
+        start = _TAG_START.search(text)
+        end = start.start() if start else len(text)
+        self._held = text[end:]
+        return text[:end]
+
+    def close(self) -> str:
+        """태그가 되지 못하고 남은 글"""
+        held, self._held = self._held, ""
+        return held
