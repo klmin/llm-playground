@@ -179,3 +179,16 @@ def test_요약은_종류마다_파일_수와_곳의_수를_센다():
 def test_자리를_거의_찾지_못하면_짝이_아닐_수_있다고_알린다(extracted, doubt):
     score = check._score([compare(Path("a.docx"), TRUTH, extracted)])
     assert ("서로 다른 문서" in score) == doubt
+
+
+def test_OCR은_색인용_환경_변수가_아니라_달라고_할_때만_켠다(docs, monkeypatch, capsys):
+    limits = []
+    real = check.read
+    monkeypatch.setattr(check, "read", lambda path, got: limits.append(got) or real(path, got))
+    monkeypatch.setenv("INGEST_MAX_OCR_PAGES", "50")
+    monkeypatch.setenv("INGEST_MAX_PAGES", "7")  # 다른 상한은 색인할 때와 같다
+    check.main([str(docs)])
+    assert limits and {(given.max_ocr_pages, given.max_pages) for given in limits} == {(0, 7)}
+    limits.clear()
+    check.main([str(docs), "--ocr", "3"])
+    assert 3 in {given.max_ocr_pages for given in limits}

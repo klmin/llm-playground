@@ -1,0 +1,370 @@
+"""스캔한 쪽 읽기. 모델 없이 그림과 글자 자리로 확인한다. 실제 모델은 OCR_MODEL_TEST=1이면 쓴다"""
+
+import os
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+cv2 = pytest.importorskip("cv2")
+pdfium = pytest.importorskip("pypdfium2")
+
+from playground.rag import ocr, readers  # noqa: E402
+from playground.rag.check import compare  # noqa: E402
+from playground.rag.ocr import Box, Char  # noqa: E402
+from playground.rag.pdf import Line  # noqa: E402
+from playground.rag.readers import Limits, OcrUnavailable, Unreadable  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+HANDBOOK = FIXTURES / "handbook.pdf"
+ON = Limits(max_ocr_pages=10)
+SIZE = 30  # 그림 속 글자 크기
+
+
+def paper(width=800, height=400):
+    return np.full((height, width), 240, np.uint8)
+
+
+def write(image, text, left=40, y=100, narrow=0.9):
+    """글자를 바둑판무늬로 그리고 (자리, 글자들)을 돌려준다. 공백은 글자 크기의 0.3배"""
+    chars, x = [], float(left)
+    for char in text:
+        if char == " ":
+            x += 0.3 * SIZE
+            continue
+        ink = SIZE * (0.55 if char == "1" else narrow)
+        start = round(x + (SIZE - ink) / 2)
+        rows, columns = np.ogrid[y - 12 : y + 12, start : round(start + ink)]
+        image[y - 12 : y + 12, start : round(start + ink)][(rows // 4 + columns // 4) % 2 == 0] = 20
+        chars.append(Char(char, x + SIZE / 2))
+        x += SIZE
+    return Box((left + x) / 2, y, x - left, 40), chars
+
+
+def spaced_text(image, box, chars, **tight):
+    return "".join(
+        glyph.text for glyph in ocr.spaced(ocr.measure(image, box, chars, SIZE), **tight)
+    )
+
+
+def test_글자_사이의_빈_폭으로_띄어쓰기를_살린다():
+    image = paper()
+    text = "연차는 다음 해 삼월까지 쓴다"
+    assert spaced_text(image, *write(image, text)) == text
+    assert spaced_text(255 - image, *write(paper(), text)) == text  # 어두운 바탕
+
+
+def test_자간이_넓은_쪽은_붙은_글자_사이의_폭만큼_기준을_높인다():
+    image = paper()
+    box, chars = write(image, "가나다라마바사아자차카타파하 가나다라마바사", narrow=0.7)
+    text = ocr.measure(image, box, chars, SIZE)
+    tight = ocr.tightness([text])
+    assert tight == pytest.approx(0.3, abs=0.05)
+    assert spaced_text(image, box, chars).count(" ") == 20  # 쪽을 보지 않으면 모두 띄운다
+    assert spaced_text(image, box, chars, tight=tight).count(" ") == 1
+    assert ocr.tightness([]) == ocr.TIGHT
+
+
+def test_숫자_뒤의_한글은_벌어져_있어도_붙이고_한글_뒤의_숫자는_띄운다():
+    def read(word, width):
+        chars = [Char(char, i * 30.0) for i, char in enumerate(word)]
+        text = ocr.Text(Box(15, 0, 60, 40), chars, 30.0, [(15.0, width)])
+        return "".join(glyph.text for glyph in ocr.spaced(text))
+
+    assert [read("3개", 0.35), read("전3", 0.35), read("5이", 0.5)] == ["3개", "전 3", "5 이"]
+
+
+def test_밑줄이_지나가도_띄어쓰기를_살린다():
+    image = paper()
+    drawn = write(image, "연차는 다음 해")
+    image[113:115, :] = 20
+    assert spaced_text(image, *drawn) == "연차는 다음 해"
+
+
+def test_폭이_좁은_1은_더_비어_보여도_띄우지_않는다():
+    image = paper()
+    assert spaced_text(image, *write(image, "연차는 1년마다 11일")) == "연차는 1년마다 11일"
+
+
+def test_넣은_공백_말고는_to_lines가_띄우지_않는다():
+    image = paper()
+    glyphs = ocr.spaced(ocr.measure(image, *write(image, "가나다 라마바", narrow=0.8), SIZE))
+    assert [line.text for line in ocr.to_lines(glyphs)] == ["가나다 라마바"]
+
+
+def test_CTC는_이어진_같은_글자를_하나로_빈칸으로_나뉜_것은_둘로_읽는다():
+    chars = ["", "가", "나", " "]
+    steps = np.full((8, 4), 0.01)
+    for at, char in enumerate([0, 1, 1, 0, 1, 3, 2, 0]):
+        steps[at, char] = 0.9
+    # 모델이 낸 공백은 버린다
+    assert ocr._decode(steps, chars) == [("가", 2.0), ("가", 4.5), ("나", 6.5)]
+    assert ocr._decode(steps * 0.3, chars) == []  # 글이 아닌 얼룩
+
+
+def test_글자_크기는_한글의_간격으로_재고_비슷하면_같은_크기로_묶는다():
+    def line(text, pitch, height, shake=0.0):
+        """shake: 모델이 알려 준 자리가 번갈아 어긋난 폭"""
+        chars, x = [], 0.0
+        for i, char in enumerate(text):
+            x += pitch * (0.35 if char == " " else 1)
+            if char != " ":
+                chars.append(Char(char, x + shake * (i % 2)))
+        return Box(0, 0, x, height), chars
+
+    lines = [
+        line("복리후생 제도 안내", 28.0, 38),
+        line("본문은 이보다 작은 글자다", 20.0, 27, shake=1.0),
+        line("자간이 조금 다르게 재진 줄", 21.0, 28),
+        line("다.", 20.0, 31),  # 짧은 줄은 높이로 어림해 가까운 크기로
+        line("표지", 60.0, 90),
+    ]
+    title, first, second, short, cover = ocr.font_sizes(lines)
+    assert title == pytest.approx(28.0)
+    assert first == second == short == pytest.approx(20.5, abs=0.5)
+    assert cover > 50
+    assert ocr.font_sizes([line("다.", 20.0, 40)]) == [40 * ocr.SIZE_SHARE]
+
+
+def test_옆_칸의_글이_두_줄_가운데에_있어도_두_줄을_섞지_않는다():
+    boxes = [Box(100, 100, 100, 40), Box(400, 88, 300, 40), Box(400, 112, 300, 40)]
+    rows = ocr.reading_order(boxes, ocr.Grid())
+    assert not any({1, 2} <= set(row) for row in rows)
+    level = [Box(300, 101, 100, 40), Box(100, 100, 100, 40)]  # 겹치지 않으면 한 줄
+    assert [sorted(row) for row in ocr.reading_order(level, ocr.Grid())] == [[0, 1]]
+
+
+def test_표는_선으로_칸을_찾아_행의_왼쪽_칸부터_읽는다():
+    image = paper(900, 500)
+    for y in (100, 200, 300):
+        cv2.line(image, (50, y), (850, y + 1), 60, 2)  # 조금 기운 선
+    for x in (50, 250, 850):
+        cv2.line(image, (x, 100), (x, 300), 60, 2)
+    boxes = [
+        Box(550, 130, 500, 40),  # 0: 첫 행 오른쪽 칸 첫 줄
+        Box(150, 150, 150, 40),  # 1: 첫 행 왼쪽 칸 (세로 가운데)
+        Box(550, 170, 500, 40),  # 2: 첫 행 오른쪽 칸 둘째 줄
+        Box(150, 250, 150, 40),  # 3
+        Box(550, 250, 500, 40),  # 4
+        Box(300, 400, 400, 40),  # 5: 표 아래
+        Box(300, 50, 400, 40),  # 6: 표 위
+    ]
+    order = [i for row in ocr.reading_order(boxes, ocr.find_grid(image)) for i in row]
+    assert order == [6, 1, 0, 2, 3, 4, 5]
+
+
+def test_글자의_획은_표의_선이_아니다():
+    image = paper()
+    write(image, "가나다라")
+    assert ocr.find_grid(image).row(100) == []
+
+
+@pytest.mark.parametrize("angle", [-2.0, 1.5])
+def test_긴_글줄이_기운_만큼_바로_세운다(angle):
+    turn = cv2.getRotationMatrix2D((400, 200), -angle, 1.0)
+    short = [Box(x, 200, 60, 40) for x in (120, 300, 480)]
+    flat = [Box(400, 100, 600, 40), Box(400, 300, 600, 40), *short]
+    tilted = [
+        Box(*(turn @ (b.x, b.y, 1.0)), b.width, b.height, angle if b.width > 100 else 30.0)
+        for b in flat
+    ]
+    image, boxes = ocr.straighten(paper(), tilted)
+    assert image.shape == (400, 800)
+    for box, expected in zip(boxes, flat, strict=True):
+        assert (box.x, box.y) == pytest.approx((expected.x, expected.y), abs=0.5)
+
+
+def test_끊겨서_조금_어긋난_선은_한_선이다():
+    image = paper(900, 300)
+    cv2.line(image, (50, 100), (400, 100), 60, 2)
+    cv2.line(image, (420, 103), (850, 103), 60, 2)
+    cv2.line(image, (50, 200), (850, 200), 60, 2)
+    for x in (50, 850):
+        cv2.line(image, (x, 100), (x, 200), 60, 2)
+    grid = ocr.find_grid(image)
+    left, right = (grid.cell(grid.row(150), x, 150) for x in (200, 700))
+    assert left is not None and left == right
+
+
+@pytest.mark.parametrize("angle", [-3.0, 0.0, 3.0])
+def test_찾은_글줄을_위에서_아래로_읽어_PDF의_높이로_둔다(monkeypatch, angle):
+    image = paper(800, 600)
+    cv2.rectangle(image, (100, 90), (700, 110), 20, -1)  # 긴 글줄
+    cv2.rectangle(image, (100, 290), (400, 310), 20, -1)  # 짧은 글줄
+    turn = cv2.getRotationMatrix2D((400, 300), angle, 1.0)
+    image = cv2.warpAffine(image, turn, (800, 600), borderValue=240)
+
+    def detect(x):
+        return (x[:, :1] < 0).astype(np.float32) * 0.9
+
+    def recognize(x):
+        steps = np.zeros((1, 11, 3), np.float32)
+        steps[0, :, 0] = 1
+        steps[0, 5] = (0, 1, 0) if x.shape[3] > 15 * ocr.REC_HEIGHT else (0, 0, 1)
+        return steps
+
+    monkeypatch.setattr(ocr, "load", lambda: ocr.Models(detect, recognize, ["", "긴", "짧"]))
+    assert all(box.width > box.height and abs(box.angle) < 5 for box in ocr.find_boxes(image))
+    lines = ocr.read(image, scale=2.0)
+    assert [line.text for line in lines] == ["긴", "짧"]
+    assert [line.height for line in lines] == pytest.approx([250, 150], abs=3)  # 아래에서 잰 포인트
+
+
+def scan(source: Path, path: Path, angle: float = 0.0) -> Path:
+    """글자 층이 있는 PDF를 그림만 있는 PDF로 (200dpi, 기울기, 잡음, JPEG)"""
+    noise = np.random.default_rng(0)
+    out = pdfium.PdfDocument.new()
+    with pdfium.PdfDocument(source) as document:
+        for number in range(len(document)):
+            image, scale = ocr.render(source, number)
+            height, width = image.shape
+            turn = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
+            image = cv2.warpAffine(image, turn, (width, height), borderValue=255)
+            image = image * 0.88 + 20 + noise.normal(0, 8, image.shape)
+            jpeg = path.with_suffix(f".{number}.jpg")
+            cv2.imwrite(str(jpeg), image.clip(0, 255), [cv2.IMWRITE_JPEG_QUALITY, 60])
+            picture = pdfium.PdfImage.new(out)
+            picture.load_jpeg(jpeg, inline=True)
+            size = width / scale, height / scale
+            picture.set_matrix(pdfium.PdfMatrix().scale(*size))
+            page = out.new_page(*size)
+            page.insert_obj(picture)
+            page.gen_content()
+    out.save(path)
+    return path
+
+
+def fake_pages(monkeypatch, *texts):
+    """OCR이 쪽마다 texts를 읽은 것처럼. 부른 쪽 번호들을 돌려준다"""
+    asked = []
+
+    def pages(path, numbers):
+        asked.extend(numbers)
+        for number in numbers:
+            yield [Line(texts[number], 10.0, 700.0)] if texts[number] else []
+
+    monkeypatch.setattr(ocr, "pages", pages)
+    return asked
+
+
+def test_글자가_없는_쪽만_OCR로_읽고_꺼져_있으면_읽지_않는다(tmp_path, monkeypatch):
+    mixed = tmp_path / "섞임.pdf"
+    out = pdfium.PdfDocument.new()
+    out.import_pages(pdfium.PdfDocument(HANDBOOK))
+    out.new_page(595, 842)
+    out.save(mixed)
+    last = len(out) - 1
+    asked = fake_pages(monkeypatch, *[""] * last, "스캔한 쪽의 글")
+    before = readers.read(mixed)
+    assert asked == []
+    steps = []
+    monkeypatch.setattr(readers, "progress", lambda: steps.append(1))
+    after = readers.read(mixed, ON)
+    assert asked == [last]
+    assert after == [*before, readers.Page("스캔한 쪽의 글", last + 1)]
+    assert len(steps) == 2  # OCR 앞에서, 그리고 쪽마다 알린다
+
+
+def test_스캔에_찍힌_짧은_글자는_OCR이_훨씬_많이_읽었을_때만_바꾼다(monkeypatch):
+    stamp = [Line("대외비 - 3 -", 10.0, 20.0)]
+    read = {"대외비 - 3 - 스캔한 본문이 길게 이어진다": {0}, "대외비 -3-": set()}
+    for text, replaced in read.items():
+        fake_pages(monkeypatch, text)
+        drawn = [stamp]
+        assert readers._read_scans(Path("a.pdf"), drawn, ON) == replaced
+        assert (drawn[0] is stamp) == (not replaced)
+
+
+def test_OCR할_쪽이_많으면_글자가_있는_쪽만_읽고_모두_스캔이면_건너뛴다(monkeypatch):
+    asked = fake_pages(monkeypatch, *["글"] * 4)
+    text = [Line("글자가 있는 쪽은 OCR을 켜기 전처럼 그대로 읽는다", 10.0, 700.0)]
+    few = Limits(max_ocr_pages=2)
+    assert readers._read_scans(Path("a.pdf"), [text, [], [], []], few) == set()
+    with pytest.raises(Unreadable, match="OCR할 쪽이 너무 많습니다"):
+        readers._read_scans(Path("a.pdf"), [[], [], []], few)
+    assert asked == []
+
+
+def test_뽑은_글이_상한을_넘으면_남은_쪽은_OCR하지_않는다(monkeypatch):
+    read = []
+
+    def pages(path, numbers):
+        for number in numbers:
+            read.append(number)
+            yield [Line("가" * 60, 10.0, 700.0)]
+
+    monkeypatch.setattr(ocr, "pages", pages)
+    text = [Line("나" * 30, 10.0, 700.0)]
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        # 글자 층 30자 + 60자 + 60자
+        readers._read_scans(Path("a.pdf"), [text, [], [], [], []], replace(ON, max_chars=100))
+    assert read == [1, 2]
+
+
+def test_OCR한_쪽은_낱말_가운데서_바뀐_줄로_보고_잇지_않는다(monkeypatch):
+    full = "가" * 30
+    lines = [Line(full, 10.0, h, 0.0, 300.0, ends_blank=h == 700.0) for h in (700.0, 685.0, 670.0)]
+    monkeypatch.setattr(readers, "_strip_running", lambda pages, running: pages)
+    monkeypatch.setattr("playground.rag.pdf.Pdf.pages", lambda self, count: iter([lines, []]))
+    monkeypatch.setattr(ocr, "pages", lambda path, numbers: iter([lines]))
+    drawn, scanned = readers.read(FIXTURES / "travel.pdf", ON)
+    assert drawn.text == f"{full}\n{full}{full}"
+    assert scanned.text == f"{full}\n{full}\n{full}"
+
+
+def test_한_쪽을_못_읽어도_다른_쪽은_읽는다(monkeypatch):
+    def render(path, number):
+        if number == 0:
+            raise ValueError("깨진 그림")
+        return paper(), 1.0
+
+    monkeypatch.setattr(ocr, "load", lambda: None)
+    monkeypatch.setattr(ocr, "render", render)
+    monkeypatch.setattr(ocr, "read", lambda image, scale: ["줄"])
+    assert list(ocr.pages(Path("a.pdf"), [0, 1])) == [[], ["줄"]]
+
+
+def test_너무_큰_그림은_풀지_않는다(tmp_path, monkeypatch):
+    path = scan(FIXTURES / "travel.pdf", tmp_path / "scan.pdf")
+    image, scale = ocr.render(path, 0)
+    assert max(image.shape) == pytest.approx(792 * scale, abs=2)
+    monkeypatch.setattr(ocr, "MAX_PIXELS", image.size // 2)
+    with pytest.raises(ValueError, match="그림이 너무 큽니다"):
+        ocr.render(path, 0)
+
+
+def test_아주_큰_쪽은_줄여_그린다(tmp_path):
+    out = pdfium.PdfDocument.new()
+    out.new_page(14_400, 7_200)
+    out.save(tmp_path / "도면.pdf")
+    image, scale = ocr.render(tmp_path / "도면.pdf", 0)
+    assert max(image.shape) == ocr.MAX_SIDE and scale == ocr.MAX_SIDE / 14_400
+
+
+def test_모델을_못_받으면_파일을_건너뛰지_않고_오류로_멈춘다(tmp_path, monkeypatch):
+    def offline(*args, **kwargs):
+        raise OSError("네트워크 없음")
+
+    ocr.load.cache_clear()
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    path = scan(FIXTURES / "travel.pdf", tmp_path / "scan.pdf")
+    with pytest.raises(OcrUnavailable, match="네트워크 없음"):
+        readers.read(path, ON)
+
+
+@pytest.mark.skipif(not os.getenv("OCR_MODEL_TEST"), reason="실제 모델을 받아 쓴다")
+def test_실제_모델로_스캔한_PDF를_글자_층이_있는_것처럼_읽는다(tmp_path):
+    ocr.load.cache_clear()
+    path = scan(HANDBOOK, tmp_path / "scan.pdf", angle=0.7)
+    with pytest.raises(Unreadable, match="INGEST_MAX_OCR_PAGES"):
+        readers.read(path)
+    expected, found = readers.read(HANDBOOK), readers.read(path, ON)
+    assert [page.number for page in found] == [page.number for page in expected]
+    truth, text = ("\n".join(page.text for page in pages) for pages in (expected, found))
+    assert text.splitlines()[0] == truth.splitlines()[0]  # "# 제목"
+    # OCR은 낱말 가운데서 바뀐 줄을 잇지 않으므로 낱말이 아니라 글자와 띄어쓰기를 견준다
+    result = compare(path, truth, text)
+    assert result.found / result.places > 0.95
+    wrong = [spot for spot in result.mistakes if "띄어쓰기" in spot.kind]
+    assert result.spaces > 80 and len(wrong) <= 3, wrong

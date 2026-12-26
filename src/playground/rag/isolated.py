@@ -9,6 +9,8 @@
   파일에서 새로 띄운다
 - 주고받는 것은 한 줄에 JSON 하나다. 자식은 남이 올린 파일을 다루므로, 받는 쪽에서 코드를 실행할 수
   있는 pickle(multiprocessing)을 쓰지 않는다. multiprocessing은 자식에서 __main__도 다시 불러온다
+- OCR은 쪽마다 1초쯤 걸려 파일 하나의 상한으로 잴 수 없다. 자식이 쪽마다 나아갔다고 알리면
+  (readers.progress) 시간을 처음부터 다시 잰다
 - 자식을 띄우지 못한 것은 파일 탓이 아니므로 Unreadable이 아니라 RuntimeError다. Unreadable이면
   파일마다 색인에서 지워 색인이 통째로 빈다
 - 파서가 없는 .md·.txt는 이 프로세스에서 바로 읽는다
@@ -30,7 +32,7 @@ from typing import Any
 
 from playground.rag import readers
 from playground.rag.chunking import Page
-from playground.rag.readers import Limits, Unreadable
+from playground.rag.readers import Limits, OcrUnavailable, Unreadable
 
 START_FAILED = "파일을 읽는 프로세스를 띄우지 못했습니다"
 START_SECONDS = 30  # 자식이 파이썬을 띄우고 준비를 알릴 때까지
@@ -38,7 +40,7 @@ ORPHAN_SECONDS = 5  # 부모가 먼저 죽어 끝낼 사람이 없으면 상한�
 
 # 자식이 이름으로 알리고 부모가 같은 예외로 다시 낸다
 ERRORS: dict[str, type[Exception]] = {
-    e.__name__: e for e in (Unreadable, FileNotFoundError, IsADirectoryError)
+    e.__name__: e for e in (Unreadable, OcrUnavailable, FileNotFoundError, IsADirectoryError)
 }
 
 
@@ -95,7 +97,17 @@ class _Parser:
     def _exchange(
         self, process: subprocess.Popen[str], request: dict[str, Any] | None, seconds: float
     ) -> tuple[dict[str, Any] | None, bool]:
-        """request를 보내고 (답, 시간이 넘었는지). 시간이 넘거나 자식이 죽으면 답이 None이다"""
+        """request를 보내고 (답, 시간이 넘었는지). 시간이 넘거나 자식이 죽으면 답이 None이다.
+        나아갔다는 알림을 받을 때마다 시간을 다시 잰다"""
+        while True:
+            answer, timed_out = self._send_and_wait(process, request, seconds)
+            if answer is None or "progress" not in answer:
+                return answer, timed_out
+            request = None
+
+    def _send_and_wait(
+        self, process: subprocess.Popen[str], request: dict[str, Any] | None, seconds: float
+    ) -> tuple[dict[str, Any] | None, bool]:
         expired = threading.Event()
 
         def expire() -> None:
@@ -154,7 +166,14 @@ def _serve() -> None:
     for line in sys.stdin:
         request = json.loads(line)
         limits = Limits(**request["limits"])
-        _die_after(limits.max_seconds + ORPHAN_SECONDS)
+        seconds = limits.max_seconds + ORPHAN_SECONDS
+
+        def progress(seconds: float = seconds) -> None:
+            _die_after(seconds)
+            send({"progress": True})
+
+        readers.progress = progress
+        _die_after(seconds)
         try:
             send(_answer(Path(request["path"]), limits))
         finally:

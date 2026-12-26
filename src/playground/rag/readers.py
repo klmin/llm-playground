@@ -3,7 +3,8 @@
     .md .txt   그대로 (UTF-8)
     .pdf       쪽마다 글자 자리로 줄과 띄어쓰기를 살린다 (rag/pdf.py, pdfminer.six). 쪽 번호를
                청크에 남겨 "문서 p.3"으로 인용한다. 쪽마다 되풀이되는 머리글·바닥글은 처음
-               한 번만 남긴다 (_strip_running)
+               한 번만 남긴다 (_strip_running). 스캔해서 글자가 없는 쪽은 OCR을 켰을 때 그림에서
+               읽는다 (rag/ocr.py)
     .docx      본문 순서대로 문단과 표를 읽는다 (python-docx). 제목 스타일은 "# 제목"으로 바꿔
                참조 따라가기(references.doc_title)가 문서 이름을 알아보게 한다
     .hwp .hwpx 한글 문서. 본문 순서대로 문단과 표를 읽는다 (rag/hwp.py, olefile·lxml)
@@ -15,7 +16,7 @@
 올린 파일 하나가 작업자의 메모리·시간·임베딩 비용을 다 쓰지 못하게 상한(Limits)을 둔다.
 넘으면 Unreadable로 그 파일만 건너뛴다. 환경 변수로 바꾼다
     INGEST_MAX_MB=50  INGEST_MAX_PAGES=1000  INGEST_MAX_UNZIPPED_MB=200  INGEST_MAX_CHARS=2000000
-    INGEST_MAX_SECONDS=60
+    INGEST_MAX_SECONDS=60  INGEST_MAX_OCR_PAGES=0
 - 파일 크기: 읽기 전에 본다 (모든 형식)
 - 쪽 수: PDF를 열고 글을 뽑기 전에 본다. 수천 쪽 PDF는 쪽마다 파싱하느라 오래 걸린다
 - 풀었을 때 크기: DOCX·HWPX는 zip이라 작은 파일이 풀면 수 GB가 될 수 있다(압축 폭탄). 열기 전에
@@ -24,9 +25,10 @@
 - 뽑은 글자 수: 쪽 수가 적어도 글이 아주 많으면 청크·임베딩 비용이 커진다. 다 읽은 뒤에
   세면 메모리는 이미 쓴 뒤라, 읽으면서 센다: 텍스트는 상한 + 1자까지만 읽고, PDF는 글자마다,
   DOCX·HWP는 문단·표 행마다 세다가 넘으면 멈춘다
+- OCR할 쪽 수: 쪽마다 1초쯤 걸린다. 0이면 OCR을 하지 않는다
 - 이미 파서가 막는 것: python-docx는 XML 엔티티를 펼치지 않는다(billion laughs).
 - 걸리는 시간: 여기서는 보지 않는다. 색인은 rag/isolated.py로 읽어 다른 프로세스에서 파싱하고,
-  상한을 넘으면 그 프로세스를 끝낸다
+  상한을 넘으면 그 프로세스를 끝낸다. OCR은 쪽마다 시간을 다시 잰다 (progress)
 
 새 형식은 (Path, Limits) → list[Page] 함수를 만들어 READERS에 넣으면 ingest와 증분 색인이
 함께 읽는다.
@@ -34,6 +36,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import zipfile
@@ -50,6 +53,8 @@ from playground.rag.chunking import Page
 if TYPE_CHECKING:
     from playground.rag.pdf import Line
 
+log = logging.getLogger(__name__)
+
 MB = 1024 * 1024
 
 
@@ -61,6 +66,7 @@ class Limits:
     max_pages: int = 1_000  # PDF
     max_unzipped: int = 200 * MB  # DOCX·HWPX(zip), HWP 본문, PDF 스트림을 풀었을 때
     max_chars: int = 2_000_000  # 뽑은 글 (청크 400자로 약 5천 개)
+    max_ocr_pages: int = 0  # 그림에서 글자를 읽을 쪽. 0이면 OCR을 하지 않는다
     max_seconds: float = 60  # 파싱 (rag/isolated.py). 1000쪽이나 200만 자 PDF가 20초 안쪽이다
 
     @classmethod
@@ -74,6 +80,7 @@ class Limits:
             max_pages=int(number("INGEST_MAX_PAGES", cls.max_pages)),
             max_unzipped=int(number("INGEST_MAX_UNZIPPED_MB", cls.max_unzipped, MB)),
             max_chars=int(number("INGEST_MAX_CHARS", cls.max_chars)),
+            max_ocr_pages=int(number("INGEST_MAX_OCR_PAGES", cls.max_ocr_pages)),
             max_seconds=number("INGEST_MAX_SECONDS", cls.max_seconds),
         )
 
@@ -83,6 +90,16 @@ Reader = Callable[[Path, Limits], list[Page]]
 
 class Unreadable(Exception):
     """색인할 글을 뽑을 수 없는 파일. 메시지는 사람이 읽을 이유"""
+
+
+class OcrUnavailable(RuntimeError):
+    """OCR 패키지나 모델이 없다. 파일 탓이 아니므로 Unreadable이 아니다: Unreadable이면 켠 설정이
+    잘못됐을 때 스캔한 문서가 모두 색인에서 빠진다"""
+
+
+def progress() -> None:
+    """오래 걸리는 일(OCR)이 한 단계 나아갈 때마다 부른다. isolated의 자식이 바꿔 끼워 시간을 다시
+    잰다"""
 
 
 def read(path: Path, limits: Limits | None = None) -> list[Page]:
@@ -97,7 +114,7 @@ def read(path: Path, limits: Limits | None = None) -> list[Page]:
         pages = reader(path, limits)
         _check_chars(sum(len(p.text) for p in pages), limits)
         return pages
-    except (Unreadable, FileNotFoundError, IsADirectoryError):
+    except (Unreadable, OcrUnavailable, FileNotFoundError, IsADirectoryError):
         raise  # 파일이 없을 때는 부르는 쪽이 지운 파일로 다룬다
     except Exception as e:  # 깨진 파일은 파서마다 다른 예외를 낸다
         raise Unreadable(f"{type(e).__name__}: {e}") from e
@@ -149,15 +166,22 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         reason = f"풀었을 때 너무 큽니다 (압축 폭탄일 수 있습니다, 상한 {limit})"
         raise Unreadable(reason) from e
     joins = pdf.marks_spaces(drawn)
+    scanned = _read_scans(path, drawn, limits)
     # 쪽마다 (줄, 줄 뒤에 올 글)
-    drawn = [list(zip(lines, pdf.breaks(lines, joins), strict=True)) for lines in drawn]
+    # OCR은 줄 끝에 공백이 있었는지 모르므로 낱말 가운데서 바뀐 줄을 잇지 않는다
+    drawn = [
+        list(zip(lines, pdf.breaks(lines, joins and i not in scanned), strict=True))
+        for i, lines in enumerate(drawn)
+    ]
     pages = [
         Page("".join(line.text + end for line, end in lines).strip(), n)
         for n, lines in enumerate(drawn, start=1)
         if lines
     ]
     if not pages:
-        raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR이 필요합니다)")
+        if limits.max_ocr_pages:
+            raise Unreadable("글자 층이 없고 OCR로도 글자를 찾지 못했습니다")
+        raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR을 켭니다: INGEST_MAX_OCR_PAGES)")
     running = _running(pages)
     pages = _strip_running(pages, running)
     # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
@@ -165,6 +189,40 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
     if pages and pages[0].number == 1 and (title := find_title(runs)):
         pages[0] = Page(mark_title(pages[0].text, title), 1)
     return pages
+
+
+FEW_CHARS = 20  # 쪽의 글자가 이보다 적으면 그림이나 스캔한 쪽일 수 있다
+
+
+def _read_scans(path: Path, drawn: list[list[Line]], limits: Limits) -> set[int]:
+    """글자가 거의 없는 쪽을 그림에서 읽어 바꾸고, 바꾼 쪽들을 돌려준다. 스캔한 쪽에도 문서
+    시스템이 찍은 쪽 번호나 "대외비"가 글자로 있을 수 있다. 원래 글자가 정확하므로 OCR이 훨씬 많이
+    읽었을 때만 바꾼다 (글이 정말 적은 표지는 그대로 둔다)"""
+
+    def chars(lines: list[Line]) -> int:
+        return sum(len(_squash(line.text)) for line in lines)
+
+    scans = [i for i, lines in enumerate(drawn) if chars(lines) < FEW_CHARS]
+    if not scans or not limits.max_ocr_pages:
+        return set()
+    if len(scans) < len(drawn) and len(scans) > limits.max_ocr_pages:
+        # 글자가 있는 쪽은 OCR을 켜지 않았을 때처럼 읽는다
+        log.warning("%s: OCR할 쪽이 많아(%d쪽) 글자가 있는 쪽만 읽습니다", path.name, len(scans))
+        return set()
+    _check("OCR할 쪽이 너무 많습니다", len(scans), limits.max_ocr_pages, lambda n: f"{n:,}쪽")
+    from playground.rag import ocr
+
+    replaced = set()
+    total = sum(len(line.text) for lines in drawn for line in lines)
+    progress()
+    for i, lines in zip(scans, ocr.pages(path, scans), strict=True):
+        if chars(lines) > 2 * chars(drawn[i]):
+            total += sum(len(line.text) for line in lines) - sum(len(ln.text) for ln in drawn[i])
+            _check_chars(total, limits)  # 넘으면 남은 쪽은 읽지 않는다
+            drawn[i] = lines
+            replaced.add(i)
+        progress()
+    return replaced
 
 
 def _hide_running(lines: list[tuple[Line, str]], running: set[str]) -> list[Run]:
