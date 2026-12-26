@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from google.genai import types
 from openai.types.chat import ChatCompletionChunk
 
+from openai_fakes import response, stream
 from playground import llm
 from playground.workflows import api, graph_agent
 from playground.workflows.agent_tools import local_tool
@@ -123,7 +124,7 @@ def test_gemini_스트리밍도_차단과_잘림을_확인한다(monkeypatch, ch
         stream_chat()
 
 
-# ---------------------------------------------------------------- OpenAI
+# ---------------------------------------------------------------- 로컬 (Chat Completions)
 
 
 def openai_chunk(content=None, *, tool=None, finish=None, refusal=None, usage=None):
@@ -147,8 +148,8 @@ def openai_chunk(content=None, *, tool=None, finish=None, refusal=None, usage=No
     )
 
 
-def use_openai(monkeypatch, chunks):
-    monkeypatch.setattr(llm, "PROVIDER", "openai")
+def use_local(monkeypatch, chunks):
+    monkeypatch.setattr(llm, "PROVIDER", "local")
     sent = {}
 
     def create(**kwargs):
@@ -159,8 +160,8 @@ def use_openai(monkeypatch, chunks):
     return sent
 
 
-def test_openai_스트리밍은_나눠_온_도구_인자를_이어_붙인다(monkeypatch):
-    sent = use_openai(
+def test_로컬_스트리밍은_나눠_온_도구_인자를_이어_붙인다(monkeypatch):
+    sent = use_local(
         monkeypatch,
         [
             openai_chunk("찾아"),
@@ -187,8 +188,52 @@ def test_openai_스트리밍은_나눠_온_도구_인자를_이어_붙인다(mon
         ([openai_chunk("끊")], llm.ModelUnavailableError, "끊겼"),  # 종료 사유 없이 끝남
     ],
 )
-def test_openai_스트리밍도_종료_사유를_확인한다(monkeypatch, chunks, error, match):
-    use_openai(monkeypatch, chunks)
+def test_로컬_스트리밍도_종료_사유를_확인한다(monkeypatch, chunks, error, match):
+    use_local(monkeypatch, chunks)
+    with pytest.raises(error, match=match):
+        stream_chat()
+
+
+# ---------------------------------------------------------------- OpenAI (Responses)
+
+
+def use_openai(monkeypatch, events):
+    monkeypatch.setattr(llm, "PROVIDER", "openai")
+    sent = {}
+
+    def create(**kwargs):
+        sent.update(kwargs)
+        return events
+
+    monkeypatch.setattr(llm, "_openai", lambda: NS(responses=NS(create=create)))
+    return sent
+
+
+def test_openai_스트리밍은_조각을_넘기고_끝에_온_응답을_쓴다(monkeypatch):
+    end = response("찾아볼게요", [("call_1", "find", '{"query": "연차"}')])
+    sent = use_openai(monkeypatch, stream("찾아", "볼게요", end=end))
+    turn, pieces = stream_chat()
+    assert sent["stream"] is True
+    assert (pieces, turn.text) == (["찾아", "볼게요"], "찾아볼게요")
+    assert turn.tool_calls == [llm.ToolCall("call_1", "find", {"query": "연차"})]
+
+
+@pytest.mark.parametrize(
+    ("events", "error", "match"),
+    [
+        (stream(end=response(refusal="안 돼요")), llm.LLMError, "거절"),
+        (stream("잘", end=response("잘", stopped="max_output_tokens")), llm.LLMError, "잘렸"),
+        (stream("끊"), llm.ModelUnavailableError, "끊겼"),  # 끝을 알리는 이벤트 없이 끝남
+        (stream("끊", error="과부하"), llm.ModelUnavailableError, "과부하"),
+        (
+            stream(end=response(error=("server_error", "고장"))),
+            llm.ModelUnavailableError,
+            "고장",
+        ),
+    ],
+)
+def test_openai_스트리밍도_끝난_사유를_확인한다(monkeypatch, events, error, match):
+    use_openai(monkeypatch, events)
     with pytest.raises(error, match=match):
         stream_chat()
 
@@ -234,7 +279,7 @@ def test_글을_내보내기_전에_막혔을_때만_다른_모델로_넘긴다(
 
     def broken_after(n):
         def chunks():
-            yield from [openai_chunk("앞부분")][:n]
+            yield from stream(*["앞부분"][:n])
             raise openai.APIConnectionError(request=request)
 
         return chunks()
@@ -245,9 +290,9 @@ def test_글을_내보내기_전에_막혔을_때만_다른_모델로_넘긴다(
         tried.append(kwargs["model"])
         if kwargs["model"] == "main":
             return broken_after(attempt["sent_before_error"])
-        return iter([openai_chunk("다른 모델"), openai_chunk(finish="stop")])
+        return stream("다른 모델", end=response("다른 모델"))
 
-    monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=create))))
+    monkeypatch.setattr(llm, "_openai", lambda: NS(responses=NS(create=create)))
 
     attempt = {"sent_before_error": 0}
     turn, pieces = stream_chat()
@@ -356,9 +401,9 @@ def test_스트림을_읽다_끊긴_전송_오류도_다른_모델로_넘긴다(
     def create(**kwargs):
         if kwargs["model"] == "main":
             return cut()
-        return iter([openai_chunk("다른 모델"), openai_chunk(finish="stop")])
+        return stream("다른 모델", end=response("다른 모델"))
 
-    monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=create))))
+    monkeypatch.setattr(llm, "_openai", lambda: NS(responses=NS(create=create)))
     turn, pieces = stream_chat()
     assert (pieces, turn.model) == (["다른 모델"], "backup")
 

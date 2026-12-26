@@ -8,6 +8,7 @@ import openai
 import pytest
 from openai.types.chat import ChatCompletion
 
+from openai_fakes import response
 from playground import llm
 
 
@@ -48,7 +49,13 @@ class Models:
     def __init__(self, monkeypatch, **by_model):
         self.by_model = {m: list(r) for m, r in by_model.items()}
         self.called: list[str] = []
-        monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=self.create))))
+        monkeypatch.setattr(
+            llm,
+            "_openai",
+            lambda: NS(
+                chat=NS(completions=NS(create=self.create)), responses=NS(create=self.create)
+            ),
+        )
 
     def create(self, **kwargs):
         model = kwargs["model"]
@@ -132,19 +139,17 @@ def test_한도에_막힌_모델은_잠시_건너뛴다(monkeypatch):
 
 
 def test_chat은_실제로_답한_모델을_알려준다(monkeypatch):
-    Models(monkeypatch, main=[status_error(openai.RateLimitError, 429)], backup=[completion("답")])
+    Models(monkeypatch, main=[status_error(openai.RateLimitError, 429)], backup=[response("답")])
     turn = llm.chat([llm.user_message("?")], system="", tools=[])
     assert (turn.text, turn.model) == ("답", "backup")
 
 
 def test_직접_도는_에이전트는_넘긴_모델로_이어_간다(monkeypatch):
-    call = completion(
-        tool_calls=[("c1", "find", json.dumps({"query": "연차"}))], finish_reason="tool_calls"
-    )
+    call = response(tool_calls=[("c1", "find", json.dumps({"query": "연차"}))])
     models = Models(
         monkeypatch,
         main=[call, status_error(openai.RateLimitError, 429)],
-        backup=[completion("15일")],
+        backup=[response("15일")],
     )
     seen = []
     answer = llm.run_agent(
@@ -215,12 +220,10 @@ def test_Gemini_연결_실패도_넘길_수_있는_오류다(error):
 
 
 def test_넘긴_모델이_막히면_원래_모델로_돌아간다(monkeypatch):
-    call = completion(
-        tool_calls=[("c1", "find", json.dumps({"query": "연차"}))], finish_reason="tool_calls"
-    )
+    call = response(tool_calls=[("c1", "find", json.dumps({"query": "연차"}))])
     models = Models(
         monkeypatch,
-        main=[status_error(openai.InternalServerError, 503), completion("15일")],
+        main=[status_error(openai.InternalServerError, 503), response("15일")],
         backup=[call, status_error(openai.RateLimitError, 429)],
     )
     assert llm.run_agent("연차?", system="", tools=[find]) == "15일"

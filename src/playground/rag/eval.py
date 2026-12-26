@@ -196,7 +196,12 @@ def judge_batch(
         provider=provider,
     )
     wanted = {item.id for item, _ in pairs}
-    return {g["id"]: g for g in data.get("grades", []) if g.get("id") in wanted}
+    # 형식을 지키지 않는 모델도 있다. 판정이 없으면 채점되지 않은 것으로, 이유는 없어도 된다
+    return {
+        g["id"]: {"reason": "", **g}
+        for g in data.get("grades", [])
+        if g.get("id") in wanted and g.get("verdict") in SCORES
+    }
 
 
 def evaluate(

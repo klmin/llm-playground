@@ -364,6 +364,7 @@ def tool_results_message(results: list[tuple[ToolCall, str, bool]]) -> dict[str,
 
 
 _FROM = "_from"  # 로컬로 넘겨 받은 모델 메시지 표시. 보낼 때는 뺀다
+_ITEMS = "_items"  # OpenAI Responses가 준 출력 그대로(추론 포함). OpenAI에 돌려보낼 때만 쓴다
 
 
 def _as_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -557,18 +558,23 @@ def gemini_usage(response: Any) -> dict[str, int]:
 
 
 def openai_usage(response: Any) -> dict[str, int]:
-    """OpenAI 응답의 토큰 수. prompt_tokens에는 캐시분이, completion_tokens에는 추론 토큰이
-    들어 있어서 Langfuse가 더할 때 두 번 세지 않게 나눠 둔다."""
+    """OpenAI 응답의 토큰 수. 입력에는 캐시분이, 출력에는 추론 토큰이 들어 있어서 Langfuse가
+    더할 때 두 번 세지 않게 나눠 둔다. Chat Completions와 Responses는 필드 이름이 다르다."""
     usage = getattr(response, "usage", None)
     if usage is None:
         return {}
-    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None) or 0
-    details = getattr(usage, "completion_tokens_details", None)
+    asked, answered = (
+        ("input_tokens", "output_tokens")
+        if hasattr(usage, "input_tokens")
+        else ("prompt_tokens", "completion_tokens")
+    )
+    cached = getattr(getattr(usage, f"{asked}_details", None), "cached_tokens", None) or 0
+    details = getattr(usage, f"{answered}_details", None)
     reasoning = getattr(details, "reasoning_tokens", None) or 0
     counts = {
-        "input": (usage.prompt_tokens or 0) - cached,
+        "input": (getattr(usage, asked) or 0) - cached,
         "input_cached": cached,
-        "output": (usage.completion_tokens or 0) - reasoning,
+        "output": (getattr(usage, answered) or 0) - reasoning,
         "output_reasoning": reasoning,
     }
     return {k: n for k, n in counts.items() if n}
@@ -1036,7 +1042,7 @@ def _openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list
         if message.get("role") == _TOOL_RESULTS:
             out.extend(message["messages"])
         else:
-            out.append({k: v for k, v in message.items() if k != _FROM})
+            out.append({k: v for k, v in message.items() if k not in (_FROM, _ITEMS)})
     return out
 
 
@@ -1159,11 +1165,10 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen, provider=None)
         **_openai_effort(effort, provider),
     }
     if schema is not None:
-        # strict는 모든 속성이 required이고 additionalProperties가 false인 스키마만 받는다.
-        # 다른 회사와 같은 스키마를 쓰려고 끄고, 결과는 호출하는 쪽(json.loads)에서 확인한다
+        # strict가 아니면 모델이 required 속성을 빠뜨리기도 한다
         params["response_format"] = {
             "type": "json_schema",
-            "json_schema": {"name": "answer", "schema": schema, "strict": False},
+            "json_schema": {"name": "answer", "schema": schema, "strict": _can_be_strict(schema)},
         }
     response = _openai_create(gen, provider=provider, **params)
     text = _openai_check(response).content or ""
@@ -1171,9 +1176,26 @@ def _openai_ask(messages, effort, max_tokens, schema, model, gen, provider=None)
     return text
 
 
+def _can_be_strict(schema: Any) -> bool:
+    """OpenAI의 strict는 모든 속성이 required이고 additionalProperties가 false여야 받는다"""
+    if isinstance(schema, list):
+        return all(map(_can_be_strict, schema))
+    if not isinstance(schema, dict):
+        return True
+    if schema.get("type") == "object" and not (
+        schema.get("additionalProperties") is False
+        and set(schema.get("required", [])) == set(schema.get("properties", {}))
+    ):
+        return False
+    return all(map(_can_be_strict, schema.values()))
+
+
 def _openai_chat(
     messages, system, tools, effort, max_tokens, gen, model, on_text=None, provider=None
 ) -> Turn:
+    """OpenAI는 Responses로, 로컬 서버는 Chat Completions로 한 턴을 받는다"""
+    if not _is_local(provider):
+        return _responses_chat(messages, system, tools, effort, max_tokens, gen, model, on_text)
     params: dict[str, Any] = {
         "model": model,
         "messages": _openai_messages(system, messages),
@@ -1201,14 +1223,7 @@ def _openai_chat(
     for call in message.tool_calls or []:
         if call.type != "function":
             raise LLMError(f"모르는 도구 호출 종류입니다 ({call.type})")
-        try:
-            args = json.loads(call.function.arguments or "{}")
-        except ValueError:
-            args = None
-        if not isinstance(args, dict):
-            # 모델이 늘 올바른 JSON을 만들지는 않는다. 엉뚱한 인자로 도구를 부르지 않는다
-            raise LLMError(f"도구 {call.function.name}의 인자가 JSON 객체가 아닙니다")
-        calls.append(ToolCall(call.id, call.function.name, args))
+        calls.append(_tool_call(call.id, call.function.name, call.function.arguments))
     record: dict[str, Any] = {"role": "assistant", "content": message.content}
     if message.tool_calls:
         record["tool_calls"] = [
@@ -1222,8 +1237,123 @@ def _openai_chat(
     return Turn(message.content or "", calls, record)
 
 
+def _tool_call(id_: str, name: str, arguments: str) -> ToolCall:
+    try:
+        args = json.loads(arguments or "{}")
+    except ValueError:
+        args = None
+    if not isinstance(args, dict):
+        # 모델이 늘 올바른 JSON을 만들지는 않는다. 엉뚱한 인자로 도구를 부르지 않는다
+        raise LLMError(f"도구 {name}의 인자가 JSON 객체가 아닙니다")
+    return ToolCall(id_, name, args)
+
+
+# OpenAI의 새 모델은 Chat Completions에서 추론과 도구를 함께 쓰지 못한다(400). 기록은 로컬로 넘길 수
+# 있게 Chat Completions 형식으로 두고, Responses의 출력은 _ITEMS에 함께 남긴다
+
+
+def _responses_chat(messages, system, tools, effort, max_tokens, gen, model, on_text) -> Turn:
+    params: dict[str, Any] = {
+        "model": model,
+        "input": _responses_input(messages),
+        "max_output_tokens": max_tokens,
+        "reasoning": {"effort": effort},
+        # 대화를 OpenAI에 저장하지 않는다. 추론은 암호화된 채로 받아 다음 턴에 돌려준다
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+    }
+    if system:
+        params["instructions"] = system
+    if tools:
+        params["tools"] = [
+            {
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.input_schema,
+                "strict": False,  # 선택 인자가 있는 도구도 받게
+            }
+            for t in tools
+        ]
+    with _openai_errors(model):
+        if on_text is None:
+            response = _client("openai").responses.create(**params)
+        else:
+            stream = _client("openai").responses.create(**params, stream=True)
+            response = _responses_collect(stream, on_text, model)
+    _used(gen, "openai", model, openai_usage(response))
+    text = _responses_text(response, model)
+    calls = [
+        _tool_call(item.call_id, item.name, item.arguments)
+        for item in response.output
+        if item.type == "function_call"
+    ]
+    record: dict[str, Any] = {"role": "assistant", "content": text or None}
+    if calls:
+        record["tool_calls"] = [_openai_call(c.id, c.name, c.args) for c in calls]
+    record[_ITEMS] = [item.model_dump(mode="json", exclude_none=True) for item in response.output]
+    return Turn(text, calls, record)
+
+
+def _responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """대화 기록을 Responses의 입력으로. 모델이 쓴 것은 받은 그대로 돌려준다"""
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == _TOOL_RESULTS:
+            out.extend(
+                {
+                    "type": "function_call_output",
+                    "call_id": result["tool_call_id"],
+                    "output": result["content"],
+                }
+                for result in message["messages"]
+            )
+        elif _ITEMS in message:
+            out.extend(message[_ITEMS])
+        else:  # 사용자 메시지이거나, Chat Completions로 받던 때의 기록
+            if message.get("content"):
+                out.append({"role": message["role"], "content": message["content"]})
+            out.extend(
+                {"type": "function_call", "call_id": call["id"], **call["function"]}
+                for call in message.get("tool_calls", [])
+            )
+    return out
+
+
+def _responses_collect(stream: Any, on_text: TextCallback, model: str) -> Any:
+    """글 조각은 on_text로 넘기고, 마지막에 오는 완성된 응답을 돌려준다"""
+    for event in stream:
+        if event.type == "response.output_text.delta":
+            on_text(event.delta)
+        elif event.type in ("response.completed", "response.incomplete", "response.failed"):
+            return event.response
+        elif event.type == "error":
+            raise ModelUnavailableError(f"{model}을(를) 쓸 수 없습니다: {event.message}")
+    raise ModelUnavailableError(f"{model}의 응답 스트림이 끝나지 않고 끊겼습니다")
+
+
+def _responses_text(response: Any, model: str) -> str:
+    """거절, 잘림, 필터, 실패면 LLMError. 아니면 답의 글"""
+    if error := response.error:
+        message = f"{model}이(가) 답하지 못했습니다 ({error.code}): {error.message}"
+        if error.code == "rate_limit_exceeded":
+            raise RateLimitError(message)
+        raise (ModelUnavailableError if error.code == "server_error" else LLMError)(message)
+    parts = [p for item in response.output if item.type == "message" for p in item.content]
+    if any(part.type == "refusal" for part in parts):
+        raise LLMError("모델이 응답을 거절했습니다")
+    if response.status == "incomplete":
+        reason = response.incomplete_details and response.incomplete_details.reason
+        if reason == "max_output_tokens":
+            raise LLMError("max_tokens에 걸려 답이 잘렸습니다. max_tokens를 늘려 보세요")
+        raise LLMError(f"모델이 답을 끝내지 못했습니다 ({reason})")
+    if response.status != "completed" or not response.output:
+        raise LLMError(f"모델 응답이 비어 있습니다 (status={response.status})")
+    return "".join(part.text for part in parts)
+
+
 class _UsageSum:
-    """에이전트 루프의 턴마다 토큰을 더한다 (_openai_create가 gen.update로 넘긴다)."""
+    """에이전트 루프의 턴마다 토큰을 더한다 (_used가 gen.update로 넘긴다)."""
 
     def __init__(self) -> None:
         self.usage: dict[str, int] = {}

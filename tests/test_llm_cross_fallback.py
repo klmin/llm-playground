@@ -6,6 +6,7 @@ from types import SimpleNamespace as NS
 import pytest
 from openai.types.chat import ChatCompletion
 
+from openai_fakes import response
 from playground import llm
 
 
@@ -336,7 +337,7 @@ def test_agent_does_not_restart_after_tools_ran(monkeypatch):
 
 def test_openai_agent_continues_on_local_mid_loop(monkeypatch):
     cloud = [
-        completion(tool_calls=[("c1", "lookup", json.dumps({"city": "부산"}))]),
+        response(tool_calls=[("c1", "lookup", json.dumps({"city": "부산"}))], reasoning=True),
         llm.RateLimitError("한도"),
     ]
 
@@ -347,9 +348,11 @@ def test_openai_agent_continues_on_local_mid_loop(monkeypatch):
         return item
 
     monkeypatch.setattr(llm, "PROVIDER", "openai")
-    monkeypatch.setattr(llm, "_openai", lambda: NS(chat=NS(completions=NS(create=cloud_create))))
+    monkeypatch.setattr(llm, "_openai", lambda: NS(responses=NS(create=cloud_create)))
     local = Local(monkeypatch, completion("부산 2위"))
 
     assert llm.run_agent("q", system="s", tools=[lookup]) == "부산 2위"
     # 기록 형식이 같아 처음부터 다시 돌지 않고, 실행한 도구 결과를 그대로 넘긴다
-    assert local.requests[0]["messages"][-1]["content"] == "부산 4,683,000"
+    sent = local.requests[0]["messages"]
+    assert sent[-1]["content"] == "부산 4,683,000"
+    assert set(sent[-2]) == {"role", "content", "tool_calls"}  # OpenAI만 읽는 추론은 뺀다
