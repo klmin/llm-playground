@@ -124,6 +124,42 @@ def test_줄_끝에서_이어진_여러_줄은_줄마다_나눈다(monkeypatch):
     assert painted(monkeypatch, *lines, left, right, *apart) == expected
 
 
+@pytest.mark.parametrize("n", [0, 1, 3])
+def test_이어진_문단의_짧은_줄도_남긴다(monkeypatch, n):
+    lines = [(40, 20 + 25 * i, 60 if i == n else 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    boxes = painted(monkeypatch, *lines, (40, 20, 55, 105), *apart)
+    assert boxes == painted(monkeypatch, *lines, *apart)
+    assert len(boxes) == 7 and boxes[n].width < 100
+
+
+def test_끊긴_줄의_끝을_짧은_줄로_보지_않는다(monkeypatch):
+    lines = [(40, 20 + 25 * i, 575 if i == 1 else 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    ends = [(40, 20, 55, 105), (585, 20, 600, 105)]
+    assert len(painted(monkeypatch, *lines, *ends, *apart)) == 7
+
+
+@pytest.mark.parametrize(
+    "crumbs",
+    [
+        [(300, 32, 330, 45), (310, 30, 315, 32)],  # 높이 솟은 글자가 윗줄에 살짝 닿았다
+        [(300, 105, 310, 109)],  # 마지막 줄 아래로 삐져나왔다
+    ],
+)
+def test_부스러기의_높이를_줄_간격으로_보지_않는다(monkeypatch, crumbs):
+    lines = [(40, 20 + 25 * i, 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    assert len(painted(monkeypatch, *lines, (40, 20, 55, 105), *crumbs, *apart)) == 7
+
+
+def test_첫_줄_위로_삐져나온_부스러기는_줄에_넣지_않는다(monkeypatch):
+    lines = [(40, 20 + 25 * i, 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    crumbed = painted(monkeypatch, *lines, (40, 20, 55, 105), (300, 13, 310, 20), *apart)
+    assert crumbed == painted(monkeypatch, *lines, *apart)
+
+
 @pytest.mark.parametrize(
     "title",
     [
@@ -164,6 +200,16 @@ def test_세로로_늘어선_글자는_하나씩_나눠_읽는다(read_height):
     assert found[0] == line  # 가로로 쓴 자리는 그대로
     assert [text[0].text for _, text in found[1:]] == ["60", "100", "140", "180"]
     assert [box.x for box, _ in found[1:]] == [box.x for box in chars]
+
+
+@pytest.mark.parametrize("sure", [0.9, 0.0])
+def test_나눠_읽은_글자가_더_확실할_때만_나눈다(monkeypatch, sure):
+    image = paper(400, 400)
+    image[40:58, 97:103] = image[72:80, 97:103] = 20  # "!"
+    whole = (Box(100, 60, 12, 44), [Char("!", 100, sure)] if sure else [])
+    monkeypatch.setattr(ocr, "recognize", lambda _, boxes: [[Char("1", 100, 0.8)] for _ in boxes])
+    found = ocr.unstack(image, [whole])
+    assert found == [whole] if sure else len(found) == 2
 
 
 def test_가운데가_빈_글자는_둘로_나누지_않는다(read_height):

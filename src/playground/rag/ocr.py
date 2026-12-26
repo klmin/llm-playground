@@ -317,17 +317,41 @@ def _separate(mask: np.ndarray, contours: Sequence[np.ndarray]) -> list[np.ndarr
             cv2.fillPoly(shape, [contour - (x, y)], 1)
             shape &= mask[y : y + h, x : x + w]  # 양끝이 다 이어졌으면 줄 사이가 빈 구멍이다
             # 가장자리 밖은 칠해진 것으로 치므로 둘레를 비워 둔다
-            shape = cv2.copyMakeBorder(shape, 0, 0, w, w, cv2.BORDER_CONSTANT, value=0)
+            shape = cv2.copyMakeBorder(shape, 1, 1, w, w, cv2.BORDER_CONSTANT, value=0)
+            long = cv2.morphologyEx(shape, cv2.MORPH_OPEN, bridge)
             parts, _ = cv2.findContours(
-                cv2.morphologyEx(shape, cv2.MORPH_OPEN, bridge),
+                long | _short_lines(shape, long, usual),
                 cv2.RETR_EXTERNAL,
                 cv2.CHAIN_APPROX_SIMPLE,
-                offset=(x - w, y),
+                offset=(x - w, y - 1),
             )
             # 큰 글자들은 줄보다 가는 획으로 나뉜다
             lines = [part for part in parts if min(cv2.minAreaRect(part)[1]) > usual / 2]
         found += lines if len(lines) > 1 else [contour]
     return found
+
+
+def _short_lines(shape: np.ndarray, long: np.ndarray, usual: float) -> np.ndarray:
+    """다리와 함께 걷힌 짧은 줄. 다리는 높이가 줄 간격뿐이고, 짧은 줄이 든 조각은 그보다 높다.
+    long: 다리를 걷어 낸 줄들"""
+    import cv2
+    import numpy as np
+
+    # 긴 줄의 바로 옆은 짧은 줄이 아니라 그 줄의 끝이다
+    taken = cv2.dilate(long, np.ones((1, 2 * round(DET_BRIDGE * usual) + 1), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(shape & (1 - taken))
+    pieces = []
+    for n, (x, y, w, h) in enumerate(stats[1:, :4].tolist(), start=1):
+        above, below = (bool(taken[at, x : x + w].any()) for at in (y - 1, y + h))
+        if h > usual / 4:  # 줄 가장자리의 부스러기가 아니다
+            pieces.append((n, y, h, above, below))
+    gap = min((h for _, _, h, above, below in pieces if above and below), default=round(2 * usual))
+    short = np.zeros_like(shape)
+    for n, y, h, above, below in pieces:
+        top, bottom = y + gap * above, y + h - gap * below
+        if bottom > top:
+            short[top:bottom] |= (labels[top:bottom] == n).astype(np.uint8)
+    return short
 
 
 def _likelihood(likely: np.ndarray, contour: np.ndarray) -> float:
@@ -396,9 +420,11 @@ def unstack(image: np.ndarray, found: list[tuple[Box, list[Char]]]) -> list[tupl
     """세로로 늘어선 글자들을 하나씩 나눠 읽는다. 세로로 쓴 칸이나, 폭을 맞추려 벌려 쓴 이름("총 무
     과")이 줄마다 있는 목차에서는 모델이 위아래 글자를 한 자리로 찾는다"""
     result = []
-    for box, chars in found:
-        parts = _stacked(image, box) if box.height > STACKED * box.width else []
-        result += zip(parts, recognize(image, parts), strict=True) if parts else [(box, chars)]
+    for whole in found:
+        parts = _stacked(image, whole[0]) if whole[0].height > STACKED * whole[0].width else []
+        apart = list(zip(parts, recognize(image, parts), strict=True))
+        # "!"나 "i"는 한 글자인데도 가운데가 비어 있다
+        result += apart if _sureness(apart) > _sureness([whole]) else [whole]
     return result
 
 
