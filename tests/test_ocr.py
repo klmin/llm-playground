@@ -1,6 +1,7 @@
 """스캔한 쪽 읽기. 모델 없이 그림과 글자 자리로 확인한다. 실제 모델은 OCR_MODEL_TEST=1이면 쓴다"""
 
 import os
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -154,6 +155,201 @@ def test_표는_선으로_칸을_찾아_행의_왼쪽_칸부터_읽는다():
     assert order == [6, 1, 0, 2, 3, 4, 5]
 
 
+PITCH = 50  # 줄 간격. 자리 높이는 40
+
+
+def prose(left, top, count, width=600, each=4):
+    """단 하나: each줄짜리 문단들. 마지막 줄은 짧고, 문단 사이는 조금 벌어진다"""
+    lines = []
+    for n in range(count):
+        long = width if (n + 1) % each else width * 0.4
+        y = top + n * PITCH + n // each * 15
+        lines.append(Box(left + long / 2, y, long, 40))
+    return lines
+
+
+def order(boxes, image=None):
+    grid = ocr.Grid() if image is None else ocr.find_grid(image)
+    return [i for row in ocr.reading_order(boxes, grid) for i in row]
+
+
+def shuffled(boxes):
+    """(위에서 아래로 섞인 자리들, 원래 차례)"""
+    mixed = sorted(boxes, key=lambda box: (box.y, box.x))
+    return mixed, [mixed.index(box) for box in boxes]
+
+
+def test_두_단은_제목_다음에_왼쪽_단부터_읽는다():
+    title = Box(700, 60, 900, 60)
+    mixed, expected = shuffled([title, *prose(100, 150, 14), *prose(760, 157, 12, each=3)])
+    assert order(mixed) == expected
+
+
+def test_세_단도_왼쪽_단부터_읽는다():
+    columns = [
+        line for left in (100, 620, 1140) for line in prose(left, 150, 16, 460, 3 + left // 500)
+    ]
+    mixed, expected = shuffled(columns)
+    assert order(mixed) == expected
+
+
+def test_다_찬_줄이_드문_세_단은_나눈_쪽을_다시_나눠_찾는다():
+    # 이웃한 두 단을 함께 보면 맨 끝까지 찬 줄이 여섯 중 하나뿐이다
+    columns = [prose(100 + 520 * n, 150 + 17 * n, 16, 460, 2) for n in range(3)]
+    for column, short in zip(columns, (0, 2, 4), strict=True):
+        for n in (short, short + 8):
+            column[n] = replace(column[n], x=column[n].x - 90, width=280)
+    mixed, expected = shuffled([line for column in columns for line in column])
+    assert order(mixed) == expected
+
+
+def test_문단_사이가_벌어지지_않은_두_단도_나눈다():
+    mixed, expected = shuffled([*prose(100, 150, 12, each=99), *prose(760, 157, 12, each=99)])
+    assert order(mixed) == expected
+
+
+def test_걸친_줄에서_떨어져_나온_자리는_그_줄에_둔다():
+    wide, piece = Box(600, 640, 1000, 40), Box(1230, 635, 200, 40)
+    boxes = [*prose(100, 150, 9), *prose(760, 157, 9, each=3), wide, piece]
+    boxes += [*prose(100, 700, 9), *prose(760, 707, 9, each=5)]
+    assert {18, 19} in [set(row) for row in ocr.reading_order(boxes, ocr.Grid())]
+
+
+def test_두_단에_걸친_문단은_단을_위아래로_나눈다():
+    wide = Box(730, 640, 1260, 40)
+    tail = Box(200, 688, 200, 40)
+    mixed, expected = shuffled(
+        [*prose(100, 150, 9), *prose(760, 157, 9, each=3), wide, tail]
+        + [*prose(100, 760, 9), *prose(760, 767, 9, each=5)]
+    )
+    assert order(mixed) == expected
+
+
+def test_양쪽_끝에_찍힌_머리글과_바닥글은_단의_글이_아니다():
+    head = [Box(200, 50, 200, 40), Box(1260, 50, 200, 40)]
+    foot = [Box(200, 1100, 200, 40), Box(1300, 1100, 60, 40)]
+    boxes = [*head, *prose(100, 200, 14), *prose(760, 207, 14, each=3), *foot]
+    mixed, expected = shuffled(boxes)
+    assert order(mixed) == expected
+
+
+def test_단_안의_표는_그_단에서_읽는다():
+    image = paper(1500, 1200)
+    for y in (420, 480, 540):
+        cv2.line(image, (100, y), (700, y), 60, 2)
+    for x in (100, 400, 700):
+        cv2.line(image, (x, 420), (x, 540), 60, 2)
+    cells = [Box(x, y, 150, 40) for y in (450, 510) for x in (250, 550)]
+    left = [*prose(100, 150, 5), *cells, *prose(100, 600, 6)]
+    mixed, expected = shuffled([*left, *prose(760, 157, 16, each=3)])
+    assert order(mixed, image) == expected
+
+
+def test_엇갈려_놓인_두_글은_위에서_아래로_읽는다():
+    upper, lower = prose(760, 150, 8), prose(100, 650, 8, each=3)
+    assert order([*upper, *lower]) == list(range(16))
+    # 조금만 나란해도 단이 아니다
+    assert order([*upper, *prose(100, 510, 8, each=3)])[:6] == list(range(6))
+
+
+def test_두_단_사이의_엇갈려_놓인_글도_위에서_아래로_읽는다():
+    columns = [*prose(100, 150, 9), *prose(760, 157, 9, each=3)]
+    wide = Box(730, 700, 1260, 40)
+    apart = [*prose(760, 760, 3), *prose(100, 920, 3)]
+    mixed, expected = shuffled([*columns, wide, *apart])
+    assert order(mixed) == expected
+
+
+def ruled(xs, ys, size=(1500, 1200)):
+    image = paper(*size)
+    for y in ys:
+        cv2.line(image, (xs[0], y), (xs[-1], y), 60, 2)
+    for x in xs:
+        cv2.line(image, (x, ys[0]), (x, ys[-1]), 60, 2)
+    return image
+
+
+def test_표에_이어진_글은_머리글이나_바닥글이_아니다():
+    cells = [Box(x, y, 150, 40) for y in (450, 510) for x in (250, 550)]
+    image = ruled((100, 400, 700), (420, 480, 540))
+    below = [*cells, *(Box(400, y, 600, 40) for y in (590, 740, 790))]
+    assert order(below, image) == list(range(7))
+    above = [*(Box(400, y, 600, 40) for y in (170, 220, 370)), *cells]
+    assert order(above, image) == list(range(7))
+
+
+def test_빈_칸으로_떨어진_칸들도_한_표로_읽는다():
+    image = ruled((100, 400, 700, 1000), (100, 200, 300, 400))
+    cells = [Box(250, 150, 150, 40), Box(250, 250, 150, 40)]
+    cells += [Box(850, 250, 150, 40), Box(250, 350, 150, 40)]
+    assert order(cells, image) == [0, 1, 2, 3]
+
+
+def test_나란한_두_표는_따로_읽는다():
+    image = np.minimum(ruled((100, 700), (100, 200, 300)), ruled((800, 1400), (100, 200, 300)))
+    cells = [Box(x, y, 150, 40) for x in (400, 1100) for y in (150, 250)]
+    assert order(cells, image) == [0, 1, 2, 3]
+    assert order(cells[::-1], image) == [3, 2, 1, 0]
+    # 기운 쪽이라 오른쪽 표가 조금 위에 있다
+    image = np.minimum(ruled((100, 700), (110, 210, 310)), ruled((800, 1400), (100, 200, 300)))
+    assert order(cells, image) == [0, 1, 2, 3]
+
+
+def test_위아래_두_표_사이의_글은_그_사이에서_읽는다():
+    upper, lower = ruled((100, 400, 700), (100, 200)), ruled((100, 400, 700), (400, 500))
+    cells = [Box(x, 150, 150, 40) for x in (250, 550)]
+    between = Box(400, 300, 600, 40)
+    cells += [between, *(Box(x, 450, 150, 40) for x in (250, 550))]
+    assert order(cells, np.minimum(upper, lower)) == list(range(5))
+
+
+def test_선이_서로_닿지_않게_그어진_표도_한_표로_읽는다():
+    image = paper(1500, 1200)
+    for x in (100, 400, 700):
+        cv2.line(image, (x, 100), (x, 300), 60, 2)
+    for y in (100, 200, 300):
+        for x in (100, 400):
+            cv2.line(image, (x + 20, y), (x + 280, y), 60, 2)
+    cells = [Box(x, y, 150, 40) for y in (150, 250) for x in (250, 550)]
+    assert order(cells, image) == [0, 1, 2, 3]
+
+
+def rows_of(cells):
+    """표의 행마다 (왼쪽 줄들, 오른쪽 줄들)의 폭 → 자리들. 행마다 위를 맞춘다"""
+    boxes, top = [], 150
+    for left, right in cells:
+        for x, widths in ((100, left), (760, right)):
+            boxes += [Box(x + w / 2, top + n * PITCH, w, 40) for n, w in enumerate(widths)]
+        top += max(len(left), len(right)) * PITCH + 20
+    return boxes
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        # 항목마다 다른 곳에서 끝난다
+        [([w], [v]) for w, v in zip(range(200, 600, 40), range(640, 240, -40), strict=True)],
+        # 양쪽 칸이 모두 단처럼 꽉 찬 긴 글이지만 나란히 시작한다
+        [([600, 600, 200], [600, 300]), ([600, 250], [600, 600, 600, 90])] * 3,
+        # 좁은 열
+        [([250, 250], [600, 300]), ([250], [600, 600, 600, 90])] * 4,
+        [([250], [300])] * 12,
+    ],
+)
+def test_선_없는_표는_단으로_나누지_않는다(cells):
+    boxes = rows_of(cells)
+    by_height = sorted(range(len(boxes)), key=lambda i: (boxes[i].y, boxes[i].x))
+    assert order(boxes) == by_height
+
+
+def test_흩어진_글이_아주_많은_쪽도_금방_끝난다():
+    spots = np.random.default_rng(0).uniform((100, 100, 20), (1500, 2200, 40), (1500, 3))
+    boxes = [Box(x, y, width, 20) for x, y, width in spots.tolist()]
+    start = time.monotonic()
+    assert sorted(order(boxes)) == list(range(1500))
+    assert time.monotonic() - start < 5
+
+
 def test_글자의_획은_표의_선이_아니다():
     image = paper()
     write(image, "가나다라")
@@ -305,12 +501,23 @@ def test_뽑은_글이_상한을_넘으면_남은_쪽은_OCR하지_않는다(mon
 def test_OCR한_쪽은_낱말_가운데서_바뀐_줄로_보고_잇지_않는다(monkeypatch):
     full = "가" * 30
     lines = [Line(full, 10.0, h, 0.0, 300.0, ends_blank=h == 700.0) for h in (700.0, 685.0, 670.0)]
-    monkeypatch.setattr(readers, "_strip_running", lambda pages, running: pages)
+    monkeypatch.setattr(readers, "_strip_running", lambda pages, *_: pages)
     monkeypatch.setattr("playground.rag.pdf.Pdf.pages", lambda self, count: iter([lines, []]))
     monkeypatch.setattr(ocr, "pages", lambda path, numbers: iter([lines]))
     drawn, scanned = readers.read(FIXTURES / "travel.pdf", ON)
     assert drawn.text == f"{full}\n{full}{full}"
     assert scanned.text == f"{full}\n{full}\n{full}"
+
+
+def test_일찍_끝난_오른쪽_단의_되풀이되는_본문은_바닥글로_지우지_않는다(monkeypatch):
+    left = [Line(f"왼쪽 단의 본문 {chr(0xAC00 + n)}", 10.0, 700.0 - 15 * n) for n in range(14)]
+    right = [Line(f"오른쪽 단의 본문 {chr(0xAC00 + n)}", 10.0, 697.0 - 15 * n) for n in range(10)]
+    foot = Line("사내 한정", 10.0, 20.0)
+    monkeypatch.setattr("playground.rag.pdf.Pdf.pages", lambda self, count: iter([[], []]))
+    monkeypatch.setattr(ocr, "pages", lambda path, numbers: iter([[*left, *right, foot]] * 2))
+    first, second = readers.read(FIXTURES / "travel.pdf", ON)
+    assert second.text.endswith(f"{right[-2].text}\n{right[-1].text}")
+    assert first.text.endswith(foot.text)
 
 
 def test_한_쪽을_못_읽어도_다른_쪽은_읽는다(monkeypatch):
