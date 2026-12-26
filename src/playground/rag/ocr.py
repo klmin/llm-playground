@@ -83,6 +83,7 @@ TABLE_LEVEL = 0.2  # 시작하는 높이가 이 안쪽이면 나란하다
 RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
 RULE_AROUND, RULE_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
 RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
+RULE_ACROSS = 0.6  # 글이 있는 폭에서 이 몫보다 긴 선은 단을 넘는다
 TABLE_SNAP = 15  # 위쪽 선이 이만큼 어긋난 것까지 나란한 표다. 기운 쪽에서는 높이가 조금 다르다
 
 # 글자 크기
@@ -466,6 +467,7 @@ def find_grid(image: np.ndarray) -> Grid:
                 [(line[0] + line[2] / 2, line) for line in found], RULE_SNAP
             ):
                 grid.add(x, y, x, y + h)
+    grid.close_sides(TABLE_SNAP)
     return grid
 
 
@@ -493,6 +495,11 @@ def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
         for n, table in enumerate(tables)
     }
     head, body, foot = _margins(areas, free, list(inside))
+    # 쪽을 가로지르는 선은 걸친 줄처럼 쪽을 위아래로 나눈다
+    span = max(map(_right, areas), default=0) - min(map(_left, areas), default=0)
+    for y, left, right in grid.rules(RULE_ACROSS * span):
+        inside[len(areas)] = []
+        areas.append(Box((left + right) / 2, y, right - left, 0))
     ordered = [*head, *_by_column(areas, body, list(inside)), *foot]
     return [row for line in ordered for row in inside.get(line[0], [line])]
 
@@ -582,7 +589,9 @@ def _bands(boxes: list[Box], inside: list[int], x: float) -> list[tuple[list[int
     crossing = [boxes[i] for i in inside if _crosses(boxes[i], x)]
 
     def across(box: Box) -> bool:  # 걸친 줄에서 떨어져 나온 자리도 그 줄과 함께 둔다
-        return any(abs(box.y - c.y) < SAME_ROW * min(box.height, c.height) for c in crossing)
+        return box in crossing or any(
+            abs(box.y - c.y) < SAME_ROW * min(box.height, c.height) for c in crossing
+        )
 
     bands: list[tuple[list[int], ...]] = []
     for whole, group in groupby(
@@ -627,7 +636,8 @@ def _gutter(
     beside = []
     for x in candidates.values():
         pairs = [band for band in _bands(boxes, inside, x) if len(band) == 2 and all(band)]
-        beside.append((sum(len(side) for pair in pairs for side in pair), x, pairs))
+        # 흩어진 몇 줄보다 길게 이어진 곳을 고르게 제곱한다
+        beside.append((sum(sum(map(len, pair)) ** 2 for pair in pairs), x, pairs))
     # 나란한 자리가 많은 곳부터. 그곳이 표면 조금 비낀 다른 곳도 표의 일부다
     most = max((count for count, *_ in beside), default=0)
     for count, x, pairs in sorted(beside, key=lambda item: -item[0]):

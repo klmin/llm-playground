@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pdfminer.psparser import KWD, LIT
 from pypdf import PdfWriter
 from pypdf.generic import (
     ArrayObject,
@@ -401,6 +402,67 @@ def test_그린_선과_사각형에서_칸을_찾는다():
     assert drawn.row(130) == []
     device.begin_page(page, (1, 0, 0, 1, 0, 0))
     assert device.take()[1].row(90) == []  # 쪽마다 새로
+
+
+# 한글이 만든 PDF
+
+
+def write_hancom_pdf(path: Path, content: bytes, unicodes: dict[int, str]) -> Path:
+    """한글 2020처럼 글꼴 이름의 공백을 그대로 적고 CID 글꼴의 종류를 Type1로 적은 한 쪽 PDF.
+    글자 폭은 모두 글꼴 크기와 같다"""
+    pairs = b"".join(b"<%04x> <%s>\n" % (cid, code.encode()) for cid, code in unicodes.items())
+    cmap = b"1 begincodespacerange\n<0000> <ffff>\nendcodespacerange\n"
+    cmap += b"%d beginbfchar\n%sendbfchar\n" % (len(unicodes), pairs)
+    name = "/BaseFont /G마켓 산스 Bold".encode("cp949")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R"
+        b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+        b"<< /Type /Font /Subtype /Type0 " + name + b"\n/Encoding /Identity-H"
+        b" /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>",
+        b"<< /Type /Font " + name + b"\n/CIDToGIDMap /Identity /Subtype /Type1 /CIDSystemInfo"
+        b" << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >>"
+        b" /FontDescriptor << /Type /FontDescriptor /Ascent 800 /Descent -200 >>"
+        b" /W [0 [1000 1000 1000 1000 1000 1000]] >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(cmap), cmap),
+    ]
+    data, starts = b"%PDF-1.4\n", []
+    for n, body in enumerate(objects, 1):
+        starts.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    rows = b"".join(b"%010d 00000 n \n" % start for start in starts)
+    trailer = b"trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(data)
+    path.write_bytes(data + b"xref\n0 8\n0000000000 65535 f \n" + rows + trailer)
+    return path
+
+
+HANGUL = {1: "c9c1", 2: "c5c5", 3: "acc4", 4: "ace0", 5: "ffff"}  # 직업계고, 글자가 아닌 것
+
+
+def test_글꼴_이름에_공백이_있어도_문서를_읽는다(tmp_path):
+    path = write_hancom_pdf(tmp_path / "a.pdf", b"BT /F1 10 Tf 20 150 Td <0001> Tj ET", HANGUL)
+    assert [page.text for page in read(path)] == ["직"]
+
+
+def test_사전의_끝에_값_없이_남은_키는_버린다():
+    key, value, left = LIT("Type"), LIT("Font"), LIT("Name")
+    assert pdf._entries([key, value, KWD(b"Bold"), left]) == [key, value]
+
+
+def test_종류를_잘못_적은_CID_글꼴도_글자_폭을_안다(tmp_path):
+    # 글자마다 조금씩 당겨 적는다. 폭을 0으로 알면 글자가 거꾸로 선다
+    content = b"BT /F1 10 Tf 20 150 Td [<0001> 80 <0002> 80 <0003> 80 <0004>] TJ ET"
+    path = write_hancom_pdf(tmp_path / "a.pdf", content, HANGUL)
+    [[line]] = pdf.Pdf(path, MB).pages(lambda count: None)
+    assert (line.text, round(line.right - line.left, 1)) == ("직업계고", 37.6)
+
+
+def test_글자가_아니라고_적힌_것은_글에_넣지_않는다(tmp_path):
+    content = b"BT /F1 10 Tf 20 150 Td <00010002> Tj ET BT /F1 10 Tf 40 150 Td <00050003> Tj ET"
+    path = write_hancom_pdf(tmp_path / "a.pdf", content, HANGUL)
+    assert "\uffff" not in read(path)[0].text
 
 
 # 압축 폭탄
