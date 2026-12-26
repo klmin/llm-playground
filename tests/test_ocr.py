@@ -245,6 +245,56 @@ def test_단_안의_표는_그_단에서_읽는다():
     assert order(mixed, image) == expected
 
 
+def ruled(xs, ys, size=(1500, 1200)):
+    image = paper(*size)
+    for y in ys:
+        cv2.line(image, (xs[0], y), (xs[-1], y), 60, 2)
+    for x in xs:
+        cv2.line(image, (x, ys[0]), (x, ys[-1]), 60, 2)
+    return image
+
+
+def test_표에_이어진_글은_머리글이나_바닥글이_아니다():
+    cells = [Box(x, y, 150, 40) for y in (450, 510) for x in (250, 550)]
+    image = ruled((100, 400, 700), (420, 480, 540))
+    below = [*cells, *(Box(400, y, 600, 40) for y in (590, 740, 790))]
+    assert order(below, image) == list(range(7))
+    above = [*(Box(400, y, 600, 40) for y in (170, 220, 370)), *cells]
+    assert order(above, image) == list(range(7))
+
+
+def test_빈_칸으로_떨어진_칸들도_한_표로_읽는다():
+    image = ruled((100, 400, 700, 1000), (100, 200, 300, 400))
+    cells = [Box(250, 150, 150, 40), Box(250, 250, 150, 40)]
+    cells += [Box(850, 250, 150, 40), Box(250, 350, 150, 40)]
+    assert order(cells, image) == [0, 1, 2, 3]
+
+
+def test_나란한_두_표는_따로_읽는다():
+    image = np.minimum(ruled((100, 700), (100, 200, 300)), ruled((800, 1400), (100, 200, 300)))
+    cells = [Box(x, y, 150, 40) for x in (400, 1100) for y in (150, 250)]
+    assert order(cells, image) == [0, 1, 2, 3]
+
+
+def test_위아래_두_표_사이의_글은_그_사이에서_읽는다():
+    upper, lower = ruled((100, 400, 700), (100, 200)), ruled((100, 400, 700), (400, 500))
+    cells = [Box(x, 150, 150, 40) for x in (250, 550)]
+    between = Box(400, 300, 600, 40)
+    cells += [between, *(Box(x, 450, 150, 40) for x in (250, 550))]
+    assert order(cells, np.minimum(upper, lower)) == list(range(5))
+
+
+def test_선이_서로_닿지_않게_그어진_표도_한_표로_읽는다():
+    image = paper(1500, 1200)
+    for x in (100, 400, 700):
+        cv2.line(image, (x, 100), (x, 300), 60, 2)
+    for y in (100, 200, 300):
+        for x in (100, 400):
+            cv2.line(image, (x + 20, y), (x + 280, y), 60, 2)
+    cells = [Box(x, y, 150, 40) for y in (150, 250) for x in (250, 550)]
+    assert order(cells, image) == [0, 1, 2, 3]
+
+
 def rows_of(cells):
     """표의 행마다 (왼쪽 줄들, 오른쪽 줄들)의 폭 → 자리들. 행마다 위를 맞춘다"""
     boxes, top = [], 150

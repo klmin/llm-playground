@@ -248,6 +248,20 @@ class Grid:
             return None
         return cell
 
+    def frames(self, slack: float) -> list[list[tuple[float, float, float]]]:
+        """서로 닿은 선들의 묶음(표)마다 그 세로선들. slack은 끊겨도 닿은 것으로 볼 틈"""
+        found: list[list[tuple[float, float, float]]] = [[down] for down in self._down]
+        for y, left, right in self._across:
+            met, rest = [], []
+            for frame in found:
+                touched = any(
+                    left - slack <= x <= right + slack and low - slack <= y <= high + slack
+                    for x, low, high in frame
+                )
+                (met if touched else rest).append(frame)
+            found = [*rest, [down for frame in met for down in frame]] if met else rest
+        return found
+
 
 def to_lines(glyphs: list[Glyph], grid: Grid | None = None) -> list[Line]:
     """그린 차례의 글자들을 줄로. 공백만 있는 줄은 뺀다"""

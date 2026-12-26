@@ -479,19 +479,19 @@ def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
         cells.setdefault(grid.cell(grid.row(box.y), box.x, box.y), []).append(i)
     free = cells.pop(None, [])
     # 표는 통째로 한 자리로 놓고 차례를 정한 다음 칸의 줄들로 바꾼다
-    tables = _tables([cell for cell in cells if cell])
+    tables = _tables([cell for cell in cells if cell], grid)
     areas = [*boxes, *(_around(table) for table in tables)]
     inside = {
         len(boxes) + n: [row for cell in table for row in _rows(boxes, cells[cell])]
         for n, table in enumerate(tables)
     }
-    head, body, foot = _margins(areas, free)
+    head, body, foot = _margins(areas, free, list(inside))
     ordered = [*head, *_by_column(areas, body, list(inside)), *foot]
     return [row for line in ordered for row in inside.get(line[0], [line])]
 
 
 def _margins(
-    boxes: list[Box], free: list[int]
+    boxes: list[Box], free: list[int], tables: list[int]
 ) -> tuple[list[list[int]], list[int], list[list[int]]]:
     """(맨 윗줄, 가운데 자리들, 맨 아랫줄). 양쪽 끝에 찍힌 머리글·바닥글이 단의 글로 읽히지 않게,
     본문에서 떨어진 한 줄을 떼어 둔다"""
@@ -501,7 +501,7 @@ def _margins(
         ordered = _rows(boxes, free)[::below]
         if len(ordered) < 3:
             break
-        edge, rest = ordered[0], [boxes[i] for row in ordered[1:] for i in row]
+        edge, rest = ordered[0], [boxes[i] for i in [*free, *tables] if i not in ordered[0]]
         height = median(boxes[i].height for i in edge)
         gap = min(
             below * (b.y - boxes[i].y) - (b.height + boxes[i].height) / 2
@@ -514,12 +514,22 @@ def _margins(
     return head, free, foot
 
 
-def _tables(cells: list[Cell]) -> list[list[Cell]]:
-    """맞닿은 칸끼리 표로. 칸은 행의 왼쪽부터. Grid는 높이를 아래에서 재므로 bottom이 그림에서는
-    위쪽이다"""
+def _tables(cells: list[Cell], grid: Grid) -> list[list[Cell]]:
+    """맞닿은 칸끼리 표로. cells에는 글이 있는 칸만 있으므로, 빈 칸을 사이에 둔 칸은 이어진 선으로
+    묶는다. 칸은 행의 왼쪽부터. Grid는 높이를 아래에서 재므로 bottom이 그림에서는 위쪽이다"""
+    frames = grid.frames(RULE_SNAP)
+    drawn = {
+        cell: {
+            n
+            for n, frame in enumerate(frames)
+            for x, low, high in frame
+            if x == cell.left and low <= cell.top and high >= cell.bottom
+        }
+        for cell in cells
+    }
 
     def touch(a: Cell, b: Cell) -> bool:
-        return (
+        return bool(drawn[a] & drawn[b]) or (
             max(a.left, b.left) - min(a.right, b.right) <= RULE_SNAP
             and max(a.bottom, b.bottom) - min(a.top, b.top) <= RULE_SNAP
         )
