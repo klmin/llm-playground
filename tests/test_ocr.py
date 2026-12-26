@@ -100,8 +100,72 @@ def test_CTC는_이어진_같은_글자를_하나로_빈칸으로_나뉜_것은_
     for at, char in enumerate([0, 1, 1, 0, 1, 3, 2, 0]):
         steps[at, char] = 0.9
     # 모델이 낸 공백은 버린다
-    assert ocr._decode(steps, chars) == [("가", 2.0), ("가", 4.5), ("나", 6.5)]
+    assert ocr._decode(steps, chars) == [("가", 2.0, 0.9), ("가", 4.5, 0.9), ("나", 6.5, 0.9)]
     assert ocr._decode(steps * 0.3, chars) == []  # 글이 아닌 얼룩
+
+
+@pytest.fixture
+def directions(monkeypatch):
+    """왼쪽 위에 검은 표시가 있어야 바로 선 쪽. 줄마다의 (바로 섰을 때, 돌아갔을 때) 확률을 정하면
+    읽은 줄 수가 쌓이는 목록을 준다. 0이면 글로 보이지 않는 줄이다"""
+
+    def set_lines(*sure):
+        read = []
+
+        def recognize(image, boxes):
+            read.append(len(boxes))
+            turned = int(image[0, 0] != 0)
+            found = [sure[round(box.y)][turned] for box in boxes]
+            return [[Char("가", 0, p), Char("나", 9, p)] if p else [] for p in found]
+
+        boxes = [Box(50, i, 90 - i, 1) for i in range(len(sure))]
+        monkeypatch.setattr(ocr, "find_boxes", lambda image: boxes)
+        monkeypatch.setattr(ocr, "recognize", recognize)
+        return read
+
+    return set_lines
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
+def test_옆으로_눕거나_뒤집힌_쪽은_바로_세워_읽는다(directions, turns):
+    page = paper(60, 40)
+    page[0, 0] = 0
+    read = directions(*[(0.95, 0.6)] * 20)
+    image, found = ocr.upright(np.rot90(page, turns))
+    assert np.array_equal(image, page)
+    assert len(found) == 20 and found[0][1][0].sure == 0.95
+    # 바로 선 쪽은 한 번만, 돌아간 쪽은 방향마다 몇 줄씩 보고 다시 읽는다
+    assert read == ([20] if turns == 0 else [20, *[ocr.SAMPLE] * 4, 20])
+
+
+def test_글로_보이지_않아_버린_줄이_많은_쪽도_돌려_본다(directions):
+    page = paper(60, 40)
+    page[0, 0] = 0
+    directions(*[(0.9, 0.95)] * 3, *[(0.9, 0)] * 3)  # 돌아간 쪽에서도 몇 줄은 그럴듯하다
+    assert np.array_equal(ocr.upright(np.rot90(page, 2))[0], page)
+
+
+def test_방향은_긴_줄로_가린다(directions):
+    page = paper(60, 40)
+    page[0, 0] = 0
+    directions(*[(0.95, 0.5)] * ocr.SAMPLE, *[(0.3, 0.9)] * 12)
+    assert np.array_equal(ocr.upright(np.rot90(page, 2))[0], page)
+
+
+def test_글자마다_모델이_낸_확률을_남긴다(monkeypatch):
+    steps = np.array([[[0.1, 0.9], [0.8, 0.2], [0.3, 0.7]]])
+    monkeypatch.setattr(ocr, "load", lambda: ocr.Models(None, lambda x: steps, ["", "가"]))
+    [chars] = ocr.recognize(paper(), [Box(100, 100, 90, 40)])
+    assert [char.sure for char in chars] == [0.9, 0.7]
+
+
+def test_바로_섰지만_흐린_쪽은_그대로_둔다(directions):
+    page = paper(60, 40)
+    page[0, 0] = 0
+    read = directions((0.6, 0.4), (0.7, 0.5))
+    assert np.array_equal(ocr.upright(page)[0], page) and len(read) == 5
+    read = directions()
+    assert ocr.upright(page)[1] == [] and len(read) == 1  # 빈 쪽은 돌려 보지 않는다
 
 
 def test_글자_크기는_한글의_간격으로_재고_비슷하면_같은_크기로_묶는다():
@@ -619,3 +683,14 @@ def test_실제_모델로_스캔한_PDF를_글자_층이_있는_것처럼_읽는
     assert result.found / result.places > 0.95
     wrong = [spot for spot in result.mistakes if "띄어쓰기" in spot.kind]
     assert result.spaces > 80 and len(wrong) <= 3, wrong
+
+
+@pytest.mark.skipif(not os.getenv("OCR_MODEL_TEST"), reason="실제 모델을 받아 쓴다")
+def test_실제_모델로_돌아간_쪽도_바로_선_쪽과_같게_읽는다():
+    ocr.load.cache_clear()
+    page, scale = ocr.render(HANDBOOK, 0)
+    expected = [line.text for line in ocr.read(page, scale)]
+    assert expected
+    for turns in (1, 2, 3):
+        turned = np.rot90(page, turns).copy()
+        assert [line.text for line in ocr.read(turned, scale)] == expected
