@@ -82,6 +82,7 @@ TABLE_LEVEL = 0.2  # 시작하는 높이가 이 안쪽이면 나란하다
 RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
 RULE_AROUND, RULE_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
 RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
+TABLE_SNAP = 15  # 위쪽 선이 이만큼 어긋난 것까지 나란한 표다. 기운 쪽에서는 높이가 조금 다르다
 
 # 글자 크기
 SAME_SIZE = 1.12  # 이 배 안쪽이면 같은 크기로 본다. 그림에서 잰 크기는 조금씩 다르다
@@ -455,19 +456,24 @@ def find_grid(image: np.ndarray) -> Grid:
         _, _, stats, _ = cv2.connectedComponentsWithStats(lines)
         found = [tuple(map(int, stat[:4])) for stat in stats[1:]]  # 0번은 바탕
         if across:
-            for y, (x, _, w, _) in _snapped([(line[1] + line[3] / 2, line) for line in found]):
+            for y, (x, _, w, _) in _snapped(
+                [(line[1] + line[3] / 2, line) for line in found], RULE_SNAP
+            ):
                 grid.add(x, y, x + w, y)
         else:
-            for x, (_, y, _, h) in _snapped([(line[0] + line[2] / 2, line) for line in found]):
+            for x, (_, y, _, h) in _snapped(
+                [(line[0] + line[2] / 2, line) for line in found], RULE_SNAP
+            ):
                 grid.add(x, y, x, y + h)
     return grid
 
 
-def _snapped[T](lines: list[tuple[float, T]]) -> list[tuple[float, T]]:
-    """끊겨서 따로 찾은 한 선의 자리를 같게. 같은 칸의 글이 같은 칸으로 묶이게 한다"""
+def _snapped[T](lines: list[tuple[float, T]], slack: float) -> list[tuple[float, T]]:
+    """slack 안쪽으로 어긋난 자리를 같게. 끊겨서 따로 찾은 한 선이 같은 자리에 놓여야 같은 칸의
+    글이 같은 칸으로 묶인다"""
     snapped: list[tuple[float, T]] = []
     for at, line in sorted(lines, key=lambda item: item[0]):
-        near = snapped and at - snapped[-1][0] <= RULE_SNAP
+        near = snapped and at - snapped[-1][0] <= slack
         snapped.append((snapped[-1][0] if near else at, line))
     return snapped
 
@@ -551,8 +557,11 @@ def _around(cells: list[Cell]) -> Box:
 def _by_column(boxes: list[Box], free: list[int], tables: list[int]) -> list[list[int]]:
     """줄들을 읽는 차례로. 두 단에 걸친 제목·문단·표는 쪽을 위아래로 나누고, 그 사이마다 왼쪽 단을
     다 읽고 오른쪽 단을 읽는다. 세 단은 나눈 쪽을 다시 나눈다"""
-    lines = [*_rows(boxes, free), *([table] for table in tables)]
-    lines.sort(key=lambda line: min(_top(boxes[i]) for i in line))
+    placed = [(min(_top(boxes[i]) for i in row), 0.0, row) for row in _rows(boxes, free)]
+    # 나란한 표는 왼쪽부터
+    for top, table in _snapped([(_top(boxes[i]), i) for i in tables], TABLE_SNAP):
+        placed.append((top, _left(boxes[table]), [table]))
+    lines = [line for _, _, line in sorted(placed, key=lambda item: item[:2])]
     gutter = _gutter(boxes, free, tables)
     if gutter is None:
         return lines

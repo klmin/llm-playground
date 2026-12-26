@@ -274,6 +274,10 @@ def test_나란한_두_표는_따로_읽는다():
     image = np.minimum(ruled((100, 700), (100, 200, 300)), ruled((800, 1400), (100, 200, 300)))
     cells = [Box(x, y, 150, 40) for x in (400, 1100) for y in (150, 250)]
     assert order(cells, image) == [0, 1, 2, 3]
+    assert order(cells[::-1], image) == [3, 2, 1, 0]
+    # 기운 쪽이라 오른쪽 표가 조금 위에 있다
+    image = np.minimum(ruled((100, 700), (110, 210, 310)), ruled((800, 1400), (100, 200, 300)))
+    assert order(cells, image) == [0, 1, 2, 3]
 
 
 def test_위아래_두_표_사이의_글은_그_사이에서_읽는다():
