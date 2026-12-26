@@ -37,6 +37,7 @@ from pdfminer.pdftypes import (
     LITERALS_RUNLENGTH_DECODE,
     PDFStream,
 )
+from pdfminer.psparser import LIT, PSLiteral
 from pdfminer.utils import apply_matrix_pt, apply_matrix_rect
 
 # 깨진 PDF마다 경고를 여러 줄 남긴다. 건너뛴 이유는 Unreadable로 한 번 알리므로 오류만 둔다
@@ -137,7 +138,7 @@ class Pdf:
 
     def pages(self, count: Callable[[int], None]) -> Iterator[list[Line]]:
         """count는 글자를 읽을 때마다 지금까지의 글자 수를 받는다. 예외를 내면 읽기를 멈춘다"""
-        resources = PDFResourceManager()
+        resources = _Fonts()
         device = _GlyphDevice(resources, count)
         interpreter = PDFPageInterpreter(resources, device)
         for page in self._pages:
@@ -247,6 +248,32 @@ class Grid:
         if (cell.right - cell.left) * (above - below) > FRAME * self._area:
             return None
         return cell
+
+    def close_sides(self, slack: float) -> None:
+        """바깥 세로선이 없는 표의 양옆을 막는다: 이어진 두 가로선이 같은 자리에서 시작하거나
+        끝나는데 그 사이에 세로선이 없는 곳"""
+        for frame in self.frames(slack):
+            rows = sorted(
+                (y, left, right)
+                for y, left, right in self._across
+                if any(
+                    left - slack <= x <= right + slack and low - slack <= y <= high + slack
+                    for x, low, high in frame
+                )
+            )
+            for side in (1, 2):
+                for n, row in enumerate(rows):
+                    x = row[side]
+                    below = next((r[0] for r in rows[n + 1 :] if abs(r[side] - x) <= slack), None)
+                    if below is None:
+                        continue
+                    middle = (row[0] + below) / 2
+                    if not any(abs(d - x) <= slack and a <= middle <= b for d, a, b in frame):
+                        self.add(x, row[0], x, below)
+
+    def rules(self, width: float) -> list[tuple[float, float, float]]:
+        """width보다 긴 가로선들: 높이, 왼쪽, 오른쪽"""
+        return [rule for rule in self._across if rule[2] - rule[1] > width]
 
     def frames(self, slack: float) -> list[list[tuple[float, float, float]]]:
         """서로 닿은 선들의 묶음(표)마다 그 세로선들. slack은 끊겨도 닿은 것으로 볼 틈"""
@@ -474,8 +501,10 @@ class _GlyphDevice(PDFTextDevice):
     ) -> float:
         advance = font.char_width(cid) * fontsize * scaling
         try:
-            text = font.to_unichr(cid)
+            text = font.to_unichr(cid).replace("\uffff", "")  # 글자가 아니라는 표시
         except PDFUnicodeNotDefined:
+            text = ""
+        if not text:
             return advance  # 무슨 글자인지 알 수 없다
         self._total += len(text)
         self._count(self._total)
@@ -531,10 +560,33 @@ class _Parser(PDFParser):
     def push(self, *objs) -> None:
         super().push(*((pos, self._bounded(obj)) for pos, obj in objs))
 
+    def end_type(self, type_: str) -> tuple[int, list]:
+        pos, objs = super().end_type(type_)
+        return pos, _entries(objs) if type_ == "d" else objs
+
     def _bounded(self, obj: object) -> object:
         if type(obj) is not PDFStream:
             return obj
         return _Stream(obj.attrs, obj.rawdata, obj.decipher, self._budget)
+
+
+def _entries(objs: list) -> list:
+    """사전의 키와 값들에서 키 자리에 온 이름 아닌 것을 뺀다. 한글은 글꼴 이름의 공백을 그대로 써서
+    (/BaseFont /G마켓 산스 Bold) 뒤 낱말들이 따로 읽히고, pdfminer는 짝이 맞지 않으면 문서를
+    통째로 거부한다"""
+    found: list = []
+    for obj in objs:
+        if len(found) % 2 or isinstance(obj, PSLiteral):
+            found.append(obj)
+    return found[: len(found) // 2 * 2]
+
+
+class _Fonts(PDFResourceManager):
+    def get_font(self, objid: object, spec):
+        # 한글은 이름에 공백이 있는 글꼴의 종류를 Type1로 잘못 적는다. CID 글꼴로 읽어야 폭을 안다
+        if "CIDSystemInfo" in spec:
+            spec = {**spec, "Subtype": LIT("CIDFontType2")}
+        return super().get_font(objid, spec)
 
 
 class _Stream(PDFStream):

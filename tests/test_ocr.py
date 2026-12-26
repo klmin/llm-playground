@@ -314,6 +314,50 @@ def test_선이_서로_닿지_않게_그어진_표도_한_표로_읽는다():
     assert order(cells, image) == [0, 1, 2, 3]
 
 
+def test_쪽을_가로지르는_선은_안내와_두_단_본문을_나눈다():
+    # 회의록: 선 위에는 왼쪽에 차례, 오른쪽 아래에 사회자가 있고 선 아래가 두 단이다
+    notice = [Box(300, 100 + n * PITCH, 400, 40) for n in range(4)] + [Box(1250, 270, 200, 40)]
+    boxes = [*notice, *prose(100, 400, 12), *prose(760, 407, 12, each=3)]
+    image = paper(1500, 1200)
+    cv2.line(image, (100, 340), (1360, 340), 60, 2)
+    mixed, expected = shuffled(boxes)
+    assert order(mixed, image) == expected
+
+
+def test_단_사이에_걸친_짧은_선은_쪽을_나누지_않는다():
+    boxes = [*prose(100, 100, 16), *prose(760, 107, 16, each=3)]
+    image = paper(1500, 1200)
+    cv2.line(image, (660, 520), (790, 520), 60, 2)
+    mixed, expected = shuffled(boxes)
+    assert order(mixed, image) == expected
+
+
+def test_단_사이는_이어서_나란한_줄이_많은_곳이다():
+    # 차례의 쪽 번호가 단 사이에서 조금 비낀 곳을 더 나란해 보이게 해도, 길게 이어진 두 단을 찾는다
+    contents = []
+    for n in range(5):
+        y = 100 + n * 2 * PITCH
+        contents += [Box(400, y, 600, 40), Box(1330, y, 60, 40), Box(730, y + PITCH, 1260, 40)]
+    boxes = [*contents, *prose(100, 660, 16, width=500), *prose(800, 667, 16, width=560, each=3)]
+    mixed, expected = shuffled(boxes)
+    assert order(mixed) == expected
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_양옆에_세로선이_없는_표도_행마다_읽는다(closed):
+    ys = range(100, 701, 60)
+    image = paper(1500, 1200)
+    for y in ys:
+        cv2.line(image, (100, y), (1400, y), 60, 2)
+    for x in (500, 900):
+        cv2.line(image, (x, 100), (x, 700), 60, 2)
+    if closed:  # 제목 줄만 옆이 막혀 있다
+        for x in (100, 1400):
+            cv2.line(image, (x, 100), (x, 160), 60, 2)
+    cells = [Box(x, y + 30, 340, 40) for y in ys[:-1] for x in (300, 700, 1150)]
+    assert order(cells, image) == list(range(30))
+
+
 def rows_of(cells):
     """표의 행마다 (왼쪽 줄들, 오른쪽 줄들)의 폭 → 자리들. 행마다 위를 맞춘다"""
     boxes, top = [], 150
