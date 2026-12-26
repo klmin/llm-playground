@@ -104,7 +104,7 @@ docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 �
   | 쪽 수 | 1000쪽 (`INGEST_MAX_PAGES`) | PDF를 열고 글을 뽑기 전 |
   | 풀었을 때 크기 | 200MB (`INGEST_MAX_UNZIPPED_MB`) | DOCX·HWPX(zip)를 열기 전. 압축 폭탄을 막는다. zipfile은 목록에 적힌 크기보다 많이 풀지 않아 목록 합으로 본다. HWP는 본문을 풀면서 구역들의 합으로 세다가 넘으면 멈춘다. PDF는 스트림(그림 제외)마다 상한까지만 풀어 보고 합을 센다 |
   | 뽑은 글자 수 | 200만 자 (`INGEST_MAX_CHARS`) | 읽으면서 센다(다 읽은 뒤에 세면 메모리는 이미 쓴 뒤다). 텍스트는 상한 + 1자까지만 읽고, PDF는 글자마다, DOCX·HWP·HWPX는 문단·표 행마다 세다가 넘으면 멈춘다. 청크 400자로 약 5천 개라 임베딩 비용의 상한이기도 하다 |
-  | 파싱 시간 | 60초 (`INGEST_MAX_SECONDS`) | 파서로 푸는 형식(`.md`·`.txt` 제외)마다. 1000쪽이나 200만 자 PDF가 20초 안쪽이다 |
+  | 파싱 시간 | 60초 (`INGEST_MAX_SECONDS`) | 파서로 푸는 형식(`.md`·`.txt` 제외)마다. 1000쪽이나 200만 자 PDF가 20초 안쪽이다. 재 본 실제 공문서 37개(많게는 896쪽) 가운데 그림이 가장 많은 316쪽이 31초였다 |
   | OCR할 쪽 | 0쪽, 곧 끔 (`INGEST_MAX_OCR_PAGES`) | 글자가 거의 없는 쪽의 수. 아래 「스캔한 PDF」 |
 
   파서가 이미 막는 것도 있다: python-docx는 XML 엔티티를 펼치지 않는다(billion laughs).

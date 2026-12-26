@@ -6,12 +6,16 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pdfminer.pdfdevice import PDFDevice
+from pdfminer.pdfinterp import PDFPageInterpreter
+from pdfminer.pdftypes import PDFStream
 from pdfminer.psparser import KWD, LIT
 from pypdf import PdfWriter
 from pypdf.generic import (
     ArrayObject,
     DictionaryObject,
     NameObject,
+    NumberObject,
     StreamObject,
 )
 
@@ -463,6 +467,80 @@ def test_글자가_아니라고_적힌_것은_글에_넣지_않는다(tmp_path):
     content = b"BT /F1 10 Tf 20 150 Td <00010002> Tj ET BT /F1 10 Tf 40 150 Td <00050003> Tj ET"
     path = write_hancom_pdf(tmp_path / "a.pdf", content, HANGUL)
     assert "\uffff" not in read(path)[0].text
+
+
+# 그리기 명령 읽기
+
+
+def drawn(interpreter: type[PDFPageInterpreter], *contents: bytes) -> list:
+    """그리면서 연산자들이 받은 인자들"""
+    args = []
+
+    class Recorder(interpreter):
+        def pop(self, n):
+            args.append(super().pop(n))
+            return args[-1]
+
+    streams = [PDFStream({}, content) for content in contents]
+    for n, stream in enumerate(streams, 1):
+        stream.set_objid(n, 0)
+    recorder = Recorder(pdf._Fonts(), PDFDevice(pdf._Fonts()))
+    recorder.render_contents({}, streams)
+    # 그림 스트림은 같아도 다른 객체라 글로 견준다
+    shown = [[str(a) if isinstance(a, PDFStream) else a for a in popped] for popped in args]
+    return [popped for popped in shown if popped] + [
+        recorder.graphicstate.linewidth,
+        recorder.textstate.matrix,
+    ]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        [b"1 0 0 -1.5 +2 .5 cm\n10 20 m 5. 6 l"],
+        [b"BT /F1 12 Tf[(a b) -20 <41>]TJ ET 3 w"],
+        [b"BT (1 0 0 rg) Tj%1 w\n2 w (x)' 1 2 (y)\" T* ET W*n f*"],
+        [b"BT 14 TL T* 2 w ET"],
+        [b"1 m 5 6 7 l 8 XX 9 w"],  # 모자란 인자, 남는 인자, 모르는 연산자
+        [b"BI /W 1 /H 1 ID \x00 1 0 m EI 3 w"],
+        [b"BI /W 1 /H 1 ID \x00 EI\n3 w 4 w"],
+        [b"1 2 3 4 5 6 7 8 9 l true w null 4 w"],
+        [b"1-2 m " + b"9" * 5000 + b" w 1 w"],
+        [b" " * 65534 + b"12 34 m 5 w"],  # 읽는 단위(64KB)의 경계에 걸린 낱말
+        [b" " * 65529 + b"1 2 3 4 re 5 w"],
+        [b" " * 65527 + b"1 2 3 4 re 5 w"],
+        [b"3 w 4", b"5 l 6 w"],  # 스트림의 경계
+        [b"7 w"],
+        [b""],
+    ],
+)
+def test_그리기_명령을_한_번에_읽어도_pdfminer와_같은_것을_그린다(contents):
+    assert drawn(pdf._Interpreter, *contents) == drawn(PDFPageInterpreter, *contents)
+
+
+def test_자기를_다시_그리는_양식은_한_번만_그린다(tmp_path):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=300)
+    font = {"/Type": "/Font", "/Subtype": "/Type1", "/BaseFont": "/Helvetica"}
+    font = DictionaryObject({NameObject(k): NameObject(v) for k, v in font.items()})
+    form = StreamObject()
+    form._data = TEXT + b" /X Do"
+    form.update({NameObject("/Type"): NameObject("/XObject")})
+    form.update({NameObject("/Subtype"): NameObject("/Form")})
+    form[NameObject("/BBox")] = ArrayObject([NumberObject(n) for n in (0, 0, 300, 300)])
+    shape = writer._add_object(form)
+    resources = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+            NameObject("/XObject"): DictionaryObject({NameObject("/X"): shape}),
+        }
+    )
+    form[NameObject("/Resources")] = page[NameObject("/Resources")] = resources
+    contents = StreamObject()
+    contents._data = b"/X Do"
+    page[NameObject("/Contents")] = writer._add_object(contents)
+    writer.write(tmp_path / "a.pdf")
+    assert read(tmp_path / "a.pdf")[0].text.strip() == "Travel policy"
 
 
 # 압축 폭탄
