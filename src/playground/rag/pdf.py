@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import unicodedata
 import zlib
 from bisect import bisect
@@ -27,7 +28,7 @@ from pdfminer.lzw import LZWDecoder
 from pdfminer.pdfdevice import PDFTextDevice
 from pdfminer.pdfdocument import PDFDocument, PDFPasswordIncorrect
 from pdfminer.pdffont import PDFUnicodeNotDefined
-from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
+from pdfminer.pdfinterp import PDFContentParser, PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
 from pdfminer.pdftypes import (
@@ -36,8 +37,9 @@ from pdfminer.pdftypes import (
     LITERALS_LZW_DECODE,
     LITERALS_RUNLENGTH_DECODE,
     PDFStream,
+    stream_value,
 )
-from pdfminer.psparser import LIT, PSLiteral
+from pdfminer.psparser import LIT, PSEOF, PSKeyword, PSLiteral
 from pdfminer.utils import apply_matrix_pt, apply_matrix_rect
 
 # 깨진 PDF마다 경고를 여러 줄 남긴다. 건너뛴 이유는 Unreadable로 한 번 알리므로 오류만 둔다
@@ -140,7 +142,7 @@ class Pdf:
         """count는 글자를 읽을 때마다 지금까지의 글자 수를 받는다. 예외를 내면 읽기를 멈춘다"""
         resources = _Fonts()
         device = _GlyphDevice(resources, count)
-        interpreter = PDFPageInterpreter(resources, device)
+        interpreter = _Interpreter(resources, device)
         for page in self._pages:
             interpreter.process_page(page)
             yield to_lines(*device.take())
@@ -579,6 +581,72 @@ def _entries(objs: list) -> list:
         if len(found) % 2 or isinstance(obj, PSLiteral):
             found.append(obj)
     return found[: len(found) // 2 * 2]
+
+
+# 그리기 명령 대부분은 수 몇 개와 연산자다. 뒤에 구분하는 글자가 보여야 연산자가 끝난 것이다
+_OPERATION = re.compile(
+    rb"[ \t\r\n\f]*((?:[-+]?(?:\d{1,30}(?:\.\d*)?|\.\d+)[ \t\r\n\f]+){0,6})([A-Za-z]+\*?)"
+    rb"(?=[ \t\r\n\f/\[(<])"
+)
+# 파서의 상태를 바꾸거나 값인 낱말
+_NOT_OPERATORS = {b"BI", b"ID", b"EI", b"true", b"false", b"null"}
+
+
+class _Content(PDFContentParser):
+    BUFSIZ = 1 << 16
+
+    def operation(self) -> tuple[list[float], bytes] | None:
+        """이어지는 것이 수와 연산자뿐이면 한 번에 읽는다. 아니면 None이고 nextobject로 읽는다.
+        pdfminer는 낱말마다 여러 단계를 거쳐, 그림을 선으로 그린 쪽의 시간이 거의 다 여기에 든다"""
+        if self.results or self._tokens or self.context or self.curstack:
+            return None
+        found = _OPERATION.match(self.buf, self.charpos)
+        if not found or found[2] in _NOT_OPERATORS:
+            return None
+        self.charpos = found.end()
+        return [float(number) for number in found[1].split()], found[2]
+
+
+class _Interpreter(PDFPageInterpreter):
+    def execute(self, streams) -> None:
+        """pdfminer의 execute와 같되 흔한 명령은 _Content.operation으로 읽고, 연산자의 메서드를 한
+        번만 찾는다"""
+        self.stream_ids.clear()
+        contents = []
+        for stream in map(stream_value, streams):
+            # 자기를 다시 그리는 스트림은 끝나지 않는다
+            if stream.objid is not None and stream.objid not in self.parent_stream_ids:
+                contents.append(stream)
+                self.stream_ids.add(stream.objid)
+        operators: dict[bytes, tuple[Callable | None, int]] = {}
+        try:
+            parser = _Content(contents)
+            while True:
+                if operation := parser.operation():
+                    numbers, name = operation
+                    self.argstack.extend(numbers)
+                else:
+                    _, obj = parser.nextobject()
+                    if not isinstance(obj, PSKeyword):
+                        self.push(obj)
+                        continue
+                    name = obj.name
+                if name not in operators:
+                    operators[name] = self._operator(name)
+                draw, count = operators[name]
+                if draw is None:
+                    continue
+                args = self.pop(count)
+                if len(args) == count:
+                    draw(*args)
+        except PSEOF:
+            return
+
+    def _operator(self, operator: bytes) -> tuple[Callable | None, int]:
+        """연산자를 그리는 메서드와 인자 수"""
+        name = operator.decode("latin-1").replace("*", "_a").replace('"', "_w").replace("'", "_q")
+        draw = getattr(self, f"do_{name}", None)
+        return draw, draw.__code__.co_argcount - 1 if draw else 0
 
 
 class _Fonts(PDFResourceManager):
