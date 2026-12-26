@@ -165,6 +165,20 @@ def test_한도에_걸리면_그때까지만_평가하고_묶어서_채점한다
     assert ev.summarize(items, results)["전체"]["answer_score"] == 1.0
 
 
+def test_채점_모델이_형식을_어겨도_평가를_이어_간다(monkeypatch):
+    items = [Item(str(n), "single", f"q{n}", "a", ["근거"]) for n in range(3)]
+    grades = [
+        {"id": "0", "verdict": "correct"},  # 이유를 빠뜨렸다
+        {"id": "1", "reason": "판정을 빠뜨렸다"},
+        {"id": "2", "verdict": "아마도", "reason": "없는 판정"},
+    ]
+    monkeypatch.setattr(ev, "answer", lambda *a, **k: ("답", fake_hits("근거 있음")))
+    monkeypatch.setattr(llm, "ask_json", lambda *a, **k: {"grades": grades})
+    results = ev.evaluate(items, k=4, with_judge=True)
+    assert [r.verdict for r in results] == ["correct", None, None]
+    assert [r.reason for r in results] == ["", "채점 결과에 빠짐", "채점 결과에 빠짐"]
+
+
 def test_저장소의_평가_세트는_읽힌다():
     items = load_items(DEFAULT_QUESTIONS)
     assert len({i.id for i in items}) == len(items)
