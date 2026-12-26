@@ -5,7 +5,8 @@
 
 1. 쪽을 그린다 (render)
 2. 글이 있는 자리를 찾고, 글줄이 기운 만큼 쪽을 돌려 바로 세운다 (find_boxes, straighten)
-3. 자리마다 글자와 그 가로 자리를 읽는다 (recognize)
+3. 자리마다 글자와 그 가로 자리를 읽는다 (recognize). 옆으로 누웠거나 뒤집힌 쪽은 돌려 다시 읽는다
+   (upright)
 4. 단으로 나뉜 쪽은 단마다, 표는 선을 찾아 칸마다 모아 읽는다 (find_grid, reading_order)
 5. 띄어쓰기는 그림에서 글자 사이의 빈 폭을 재서 정한다 (spaced). 모델은 글자는 잘 읽지만 한글
    띄어쓰기는 셋 중 하나밖에 내지 않는다
@@ -13,7 +14,7 @@
 결과는 글자마다 자리가 있는 pdf.Glyph라, 줄·제목·머리글을 찾는 일은 글자 층이 있는 PDF와 같은
 코드(pdf.to_lines, readers._pdf)가 한다.
 
-못 하는 것: 옆으로 누웠거나 뒤집힌 쪽, 단마다 서너 줄만 남은 쪽의 단 나누기, 손글씨
+못 하는 것: 단마다 서너 줄만 남은 쪽의 단 나누기, 손글씨
 """
 
 from __future__ import annotations
@@ -54,6 +55,8 @@ DET_MIN = 3  # 이보다 가는 자리는 선이나 얼룩이다
 # 글자 읽기
 REC_HEIGHT = 48
 REC_SCORE = 0.5  # 글자 확률의 평균이 이보다 낮은 자리는 글이 아니라 그림이나 얼룩이다
+SURE = 0.8  # 글자 확률이 이보다 낮은 쪽은 돌아갔을 수 있다. 바로 선 쪽은 0.95, 돌아간 쪽은 0.5쯤
+SAMPLE = 8  # 어느 쪽이 위인지 볼 때 읽는 줄. 긴 것부터
 TRIM = 0.8  # 찾은 자리는 위아래가 헐렁하다. 줄이지 않으면 작은 마침표를 놓친다
 MARGIN = 0.15  # 줄 끝의 마침표가 잘리지 않게 양옆으로 넓힌다 (자리 높이의 배수)
 
@@ -107,6 +110,7 @@ class Box:
 class Char:
     text: str
     x: float  # 글자 가운데의 가로 자리
+    sure: float = 1.0  # 모델이 낸 확률
 
 
 @dataclass(frozen=True)
@@ -131,8 +135,7 @@ def pages(path: Path, numbers: Sequence[int]) -> Iterator[list[Line]]:
 
 def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     """흑백 쪽 그림의 줄들. scale: 1포인트의 픽셀 수"""
-    image, boxes = straighten(image, find_boxes(image))
-    found = zip(boxes, recognize(image, boxes), strict=True)
+    image, found = upright(image)
     lines = [(box, chars) for box, chars in found if chars]
     texts = [
         measure(image, box, chars, size)
@@ -151,6 +154,30 @@ def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
                 for g in glyphs[i]
             ]
     return to_lines(placed)
+
+
+def upright(image: np.ndarray) -> tuple[np.ndarray, list[tuple[Box, list[Char]]]]:
+    """바로 세운 쪽과 자리마다의 글자. 모델은 돌아간 쪽에서도 글자를 내지만 확률이 낮다. 그런 쪽만
+    네 방향으로 몇 줄씩 읽어 보고, 가장 잘 읽히는 방향으로 돌린다"""
+    import numpy as np
+
+    def attempt(turns: int, most: int | None = None):
+        turned = np.rot90(image, turns).copy()
+        turned, boxes = straighten(turned, find_boxes(turned))
+        if most:
+            boxes = sorted(boxes, key=lambda box: -box.width)[:most]
+        return turned, list(zip(boxes, recognize(turned, boxes), strict=True))
+
+    first = attempt(0)
+    if not first[1] or _sureness(first[1]) >= SURE:
+        return first
+    best = max(range(4), key=lambda turns: _sureness(attempt(turns, SAMPLE)[1]))
+    return attempt(best) if best else first
+
+
+def _sureness(lines: Sequence[tuple[Box, list[Char]]]) -> float:
+    """줄마다 글자 확률의 평균. 글로 보이지 않아 버린 줄은 0이다"""
+    return fmean([fmean(c.sure for c in chars) if chars else 0.0 for _, chars in lines] or [0.0])
 
 
 def render(path: Path, number: int) -> tuple[np.ndarray, float]:
@@ -291,12 +318,12 @@ def recognize(image: np.ndarray, boxes: list[Box]) -> list[list[Char]]:
         steps = models.recognize(x)[0]
         step = cut.shape[1] / len(steps)  # 칸 하나의 폭
         found = _decode(steps, models.chars)
-        texts.append([Char(text, left + center * step) for text, center in found])
+        texts.append([Char(text, left + center * step, sure) for text, center, sure in found])
     return texts
 
 
-def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float]]:
-    """칸마다의 글자 확률에서 (글자, 가운데 칸)들. 이어진 칸의 같은 글자는 하나다 (CTC)"""
+def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float, float]]:
+    """칸마다의 글자 확률에서 (글자, 가운데 칸, 확률)들. 이어진 칸의 같은 글자는 하나다 (CTC)"""
     best = steps.argmax(1)
     runs: list[tuple[int, int, int]] = []  # 글자 번호, 처음 칸, 끝 칸(뺌)
     start = 0
@@ -305,11 +332,13 @@ def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float]]:
             if best[start]:
                 runs.append((int(best[start]), start, end))
             start = end
-    if not runs or fmean(float(steps[start, char]) for char, start, _ in runs) < REC_SCORE:
+    found = [
+        (chars[char], (start + end) / 2, float(steps[start, char])) for char, start, end in runs
+    ]
+    if not found or fmean(sure for *_, sure in found) < REC_SCORE:
         return []
-    found = [(chars[char], (start + end) / 2) for char, start, end in runs]
     # 띄어쓰기는 그림에서 재므로 모델이 낸 공백은 쓰지 않는다
-    return [(text, center) for text, center in found if text.strip()]
+    return [char for char in found if char[0].strip()]
 
 
 @dataclass(frozen=True)
