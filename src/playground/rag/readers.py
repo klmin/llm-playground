@@ -213,9 +213,12 @@ def _read_scans(path: Path, drawn: list[list[Line]], limits: Limits) -> set[int]
     from playground.rag import ocr
 
     replaced = set()
+    total = sum(len(line.text) for lines in drawn for line in lines)
     progress()
     for i, lines in zip(scans, ocr.pages(path, scans), strict=True):
         if chars(lines) > 2 * chars(drawn[i]):
+            total += sum(len(line.text) for line in lines) - sum(len(ln.text) for ln in drawn[i])
+            _check_chars(total, limits)  # 넘으면 남은 쪽은 읽지 않는다
             drawn[i] = lines
             replaced.add(i)
         progress()

@@ -1,8 +1,10 @@
-"""문서를 색인하기 전에 글이 제대로 뽑히는지 점검한다. 색인·모델·네트워크를 쓰지 않는다.
+"""문서를 색인하기 전에 글이 제대로 뽑히는지 점검한다. 색인·모델·네트워크를 쓰지 않는다
+(--ocr를 줄 때만 OCR 모델을 쓴다).
 
     uv run rag-check ~/규정                  # 폴더나 파일. 의심스러운 곳의 수와 쪽
     uv run rag-check ~/규정 --show           # 의심스러운 곳의 글도 보기
     uv run rag-check ~/규정 --text 뽑은글    # 색인할 글을 파일로 저장해 눈으로 보기
+    uv run rag-check ~/규정 --ocr 100        # 스캔한 PDF도 읽어 보기 (모델이 없으면 내려받는다)
 
 1. 신호: 정답 없이 글만 보고 의심스러운 곳을 찾는다 (find_spots). 짐작이라 맞는 글도 걸릴 수 있고
    걸리지 않았다고 다 맞는 것도 아니다
@@ -20,12 +22,12 @@ import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from playground.rag.chunking import Page
 from playground.rag.isolated import read
-from playground.rag.readers import FEW_CHARS, Unreadable, line_key, supported
+from playground.rag.readers import FEW_CHARS, Limits, Unreadable, line_key, supported
 
 ORIGINALS = (".docx", ".hwpx", ".hwp", ".md", ".txt")  # PDF의 짝으로 볼 형식, 앞의 것 먼저
 # 요약에 그대로 적을 다른 형식. "2024.인사평가"처럼 확장자가 이름의 일부일 수 있어 아는 것만 적는다
@@ -184,11 +186,13 @@ def _gaps(text: str) -> dict[str, str]:
     return {p: before[i] for i, p in enumerate(places, start=WINDOW) if count[p] == 1}
 
 
-def check(path: Path) -> Report:
+def check(path: Path, ocr: int = 0) -> Report:
+    """ocr: OCR할 쪽의 상한. 색인할 때 쓰는 INGEST_MAX_OCR_PAGES는 따르지 않는다: 점검은 켜 달라고
+    할 때만 모델을 읽거나 내려받는다"""
     start = time.monotonic()
     report = Report(path)
     try:
-        report.pages = read(path)
+        report.pages = read(path, replace(Limits.from_env(), max_ocr_pages=ocr))
         report.spots = find_spots(report.pages, path.suffix.lower())
     except (Unreadable, OSError) as e:
         report.unreadable = str(e) or type(e).__name__
@@ -196,14 +200,14 @@ def check(path: Path) -> Report:
     return report
 
 
-def check_all(paths: list[Path]) -> Iterator[Report]:
+def check_all(paths: list[Path], ocr: int = 0) -> Iterator[Report]:
     """파일마다 점검하고, 짝이 있는 PDF는 원본과 대조한다. 폴더가 커도 바로 보이고 글을 다 들고 있지
     않게 하나씩 낸다 (짝의 원본은 다시 읽는다)"""
     twins: dict[Path, list[Path]] = defaultdict(list)
     for path in paths:
         twins[path.with_suffix("")].append(path)
     for path in paths:
-        report = check(path)
+        report = check(path, ocr)
         original = find_original(path, twins[path.with_suffix("")])
         if original and report.pages and (truth := check(original).pages):
             report.comparison = compare(original, _joined(truth), _joined(report.pages))
@@ -325,6 +329,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("paths", nargs="+", type=Path, help="폴더나 파일")
     parser.add_argument("--show", action="store_true", help="의심스러운 곳의 글도 보인다")
     parser.add_argument("--text", type=Path, metavar="폴더", help="색인할 글을 이 폴더에 저장한다")
+    parser.add_argument("--ocr", type=int, default=0, metavar="쪽수", help="스캔한 쪽도 읽는다")
     args = parser.parse_args(argv)
     for path in args.paths:
         if not path.exists():
@@ -333,7 +338,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("--text는 점검할 폴더 밖이어야 합니다 (저장한 글이 문서로 색인된다)")
     files, skipped = collect(args.paths)
     reports = []
-    for n, report in enumerate(check_all(files), start=1):
+    for n, report in enumerate(check_all(files, args.ocr), start=1):
         print(describe(report, args.show), flush=True)
         if args.text and report.pages:  # 폴더가 달라 이름이 같은 파일도 있어 번호를 붙인다
             save_text(report, args.text / f"{n:03}-{report.path.name}.txt")

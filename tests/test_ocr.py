@@ -1,6 +1,7 @@
 """스캔한 쪽 읽기. 모델 없이 그림과 글자 자리로 확인한다. 실제 모델은 OCR_MODEL_TEST=1이면 쓴다"""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -283,6 +284,22 @@ def test_OCR할_쪽이_많으면_글자가_있는_쪽만_읽고_모두_스캔이
     with pytest.raises(Unreadable, match="OCR할 쪽이 너무 많습니다"):
         readers._read_scans(Path("a.pdf"), [[], [], []], few)
     assert asked == []
+
+
+def test_뽑은_글이_상한을_넘으면_남은_쪽은_OCR하지_않는다(monkeypatch):
+    read = []
+
+    def pages(path, numbers):
+        for number in numbers:
+            read.append(number)
+            yield [Line("가" * 60, 10.0, 700.0)]
+
+    monkeypatch.setattr(ocr, "pages", pages)
+    text = [Line("나" * 30, 10.0, 700.0)]
+    with pytest.raises(Unreadable, match="뽑은 글이 너무 깁니다"):
+        # 글자 층 30자 + 60자 + 60자
+        readers._read_scans(Path("a.pdf"), [text, [], [], [], []], replace(ON, max_chars=100))
+    assert read == [1, 2]
 
 
 def test_OCR한_쪽은_낱말_가운데서_바뀐_줄로_보고_잇지_않는다(monkeypatch):
