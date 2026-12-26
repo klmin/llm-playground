@@ -748,6 +748,96 @@ def test_칸을_가로지르지_않는_점선은_표의_선이_아니다(draw):
     assert after._across == before._across and after._down == before._down
 
 
+def budget(*columns, split=None):
+    """한 행을 세 칸으로 나눈 표. columns: 칸마다 (폭, 높이들, 금액인지).
+    split: 첫 칸만 합친 두 행의 경계"""
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    if split:
+        cv2.line(image, (350, split), (850, split), 60, 2)
+    for x in (350, 600):
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    boxes, amounts = [], set()
+    for x, (width, rows, amount) in zip((200, 475, 725), columns, strict=True):
+        amounts |= set(range(len(boxes), len(boxes) + len(rows))) if amount else set()
+        boxes += [Box(x, y, width, 40) for y in rows]
+    return ocr.reading_order(boxes, ocr.find_grid(image), amounts)
+
+
+ROWS = (150, 200, 250)
+
+
+def test_나란한_금액은_칸마다_읽지_않고_줄마다_읽는다():
+    amounts = (100, ROWS, True)
+    assert budget((100, (150,), False), amounts, amounts) == [[0, 1, 4], [2, 5], [3, 6]]
+    # 이름 칸의 줄이 금액의 줄 사이에 있어도 된다
+    sparse = (100, (150, 250), True)
+    assert budget((100, ROWS, False), sparse, sparse) == [[0, 3, 5], [1], [2, 4, 6]]
+    # 좁은 칸을 가득 채운 금액, 사이에 있는 빈 칸
+    assert budget((100, (150,), False), (240, ROWS, True), amounts) == [[0, 1, 4], [2, 5], [3, 6]]
+    assert budget(amounts, (100, (), True), amounts) == [[0, 3], [1, 4], [2, 5]]
+
+
+@pytest.mark.parametrize(
+    ("name", "first"),
+    [
+        ((280, (150, 200), False), [[0], [1], [2, 5], [3, 6], [4, 7]]),  # 폭을 채워 넘어간 글
+        ((100, (200,), False), [[0], [1, 4], [2, 5], [3, 6]]),  # 세로 가운데에 둔 이름
+    ],
+)
+def test_금액의_줄과_짝이_아닌_이름은_따로_읽는다(name, first):
+    amounts = (100, ROWS, True)
+    assert budget(name, amounts, amounts) == first
+
+
+def test_금액이_아닌_칸은_칸마다_읽는다():
+    words, amounts = (100, ROWS, False), (100, ROWS, True)
+    apart = [[n] for n in range(9)]
+    assert budget(words, words, words) == apart
+    assert budget(words, words, amounts) == apart  # 견줄 금액이 없다
+    assert budget((100, (150,), True), (100, (150,), True), words) == [[0], [1], [2], [3], [4]]
+
+
+def test_예산서의_재원별_금액을_옆_칸과_한_줄로_읽는다(monkeypatch):
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    cv2.line(image, (450, 100), (450, 400), 60, 2)
+    texts = {(250, 150): "5,187", (250, 200): "1,246", (650, 150): "385", (650, 200): "△400"}
+    found = [
+        (Box(x, y, 100, 40), [Char(c, x - 40 + 20 * n) for n, c in enumerate(text)])
+        for (x, y), text in texts.items()
+    ]
+    lines = [line.replace(" ", "") for line in read_page(monkeypatch, image, found)]
+    assert lines == ["5,187385", "1,246△400"]
+
+
+def test_일부만_금액인_칸은_칸마다_읽는다():
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    cv2.line(image, (450, 100), (450, 400), 60, 2)
+    boxes = [Box(x, y, 100, 40) for x in (250, 650) for y in ROWS]
+    grid = ocr.find_grid(image)
+    apart = [[n] for n in range(6)]
+    assert ocr.reading_order(boxes, grid, {0, 1, 3, 4, 5}) == apart  # 2번은 글이다
+    assert ocr.reading_order(boxes, grid, set(range(6))) == [[0, 3], [1, 4], [2, 5]]
+
+
+def test_여러_행에_걸친_칸은_옆_행과_섞지_않는다():
+    amounts = (100, (150, 200, 330), True)
+    upper = (100, (150, 200), True)
+    found = budget(amounts, upper, upper, split=260)
+    assert found == [[0], [1], [2], [3, 5], [4, 6]]
+
+
+@pytest.mark.parametrize(
+    ("text", "amount"),
+    [("5,187,590", True), ("△400,352", True), ("국5,187,590", True), ("0", True)]
+    + [("국", False), ("2021년도 추경", False), ("제3조", False), ("...", False)],
+)
+def test_금액은_거의_숫자다(text, amount):
+    assert ocr._is_amount([Char(c, 0, 1.0) for c in text]) == amount
+
+
 def test_끊겨서_조금_어긋난_선은_한_선이다():
     image = paper(900, 300)
     cv2.line(image, (50, 100), (400, 100), 60, 2)

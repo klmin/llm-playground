@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from itertools import groupby, pairwise
@@ -97,6 +97,7 @@ RULE_SNAP = 5  # 이만큼 어긋난 것까지 같은 선이다
 RULED_LINES = 10  # 줄 친 노트로 보려면 단마다 줄이 이만큼은 있어야 한다
 RULED_EVEN = 0.8  # 그 줄 사이의 이 몫은 간격이 같아야 한다. 표의 행은 높이가 저마다 다르다
 RULE_ACROSS = 0.6  # 글이 있는 폭에서 이 몫보다 긴 선은 단을 넘는다
+CELL_FULL = 0.85  # 칸의 폭에서 이 몫을 채운 줄은 다음 줄로 이어질 수 있다
 TABLE_SNAP = 15  # 위쪽 선이 이만큼 어긋난 것까지 나란한 표다. 기운 쪽에서는 높이가 조금 다르다
 
 # 글자 크기
@@ -157,7 +158,8 @@ def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     height = image.shape[0]
     placed = []
     grid = find_grid(image)
-    rows = reading_order([text.box for text in texts], grid)
+    amounts = {i for i, (_, chars) in enumerate(lines) if _is_amount(chars)}
+    rows = reading_order([text.box for text in texts], grid, amounts)
     for row in _vertical_words(rows, texts, glyphs, grid):
         # 한 줄의 자리들은 높이가 조금씩 달라도 같은 기준선에 둔다. PDF의 높이는 아래에서 잰다
         baseline = height - fmean(texts[i].box.y for i in row)
@@ -683,8 +685,9 @@ def _snapped[T](lines: list[tuple[float, T]], slack: float) -> list[tuple[float,
     return snapped
 
 
-def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
-    """자리의 번호를 줄마다 모아 읽는 차례로. 단으로 나뉜 쪽은 단마다, 표는 칸마다 모아 읽는다"""
+def reading_order(boxes: list[Box], grid: Grid, amounts: Collection[int] = ()) -> list[list[int]]:
+    """자리의 번호를 줄마다 모아 읽는 차례로. 단으로 나뉜 쪽은 단마다, 표는 칸마다 모아 읽는다.
+    amounts: 금액이 적힌 자리"""
     cells: dict[Cell | None, list[int]] = {}
     for i, box in enumerate(boxes):
         cells.setdefault(grid.cell(grid.row(box.y), box.x, box.y), []).append(i)
@@ -693,7 +696,11 @@ def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
     tables = _tables([cell for cell in cells if cell], grid)
     areas = [*boxes, *(_around(table) for table in tables)]
     inside = {
-        len(boxes) + n: [row for cell in table for row in _rows(boxes, cells[cell])]
+        len(boxes) + n: [
+            row
+            for group in _level_cells(boxes, table, cells, amounts)
+            for row in _rows(boxes, [i for cell in group for i in cells[cell]])
+        ]
         for n, table in enumerate(tables)
     }
     ruled = _ruled_gutter(grid)
@@ -782,6 +789,52 @@ def _tables(cells: list[Cell], grid: Grid) -> list[list[Cell]]:
         tables = [table for table in tables if table not in near]
         tables.append([cell, *(other for table in near for other in table)])
     return [sorted(table, key=lambda cell: (cell.bottom, cell.left)) for table in tables]
+
+
+def _level_cells(
+    boxes: list[Box],
+    table: list[Cell],
+    cells: dict[Cell | None, list[int]],
+    amounts: Collection[int],
+) -> list[list[Cell]]:
+    """함께 줄마다 읽을 칸끼리. 예산서는 한 칸에 금액을 여러 줄 적고 옆 칸의 같은 높이에 견줄 금액을
+    적으므로, 칸마다 읽으면 어느 줄의 금액인지 알 수 없다. 나머지 칸은 하나씩 읽는다"""
+    rows = {cell: _rows(boxes, cells[cell]) for cell in table}
+    listed = {
+        cell
+        for cell in table
+        if len(rows[cell]) > 1 and all(any(i in amounts for i in row) for row in rows[cell])
+    }
+
+    def level(cell: Cell) -> bool:
+        """줄마다 떼어 읽어도 되는지. 폭을 채워 다음 줄로 넘어간 글은 떼지 않는다"""
+        *wrapped, _ = rows[cell]
+        width = CELL_FULL * (cell.right - cell.left)
+        return cell in listed or all(sum(boxes[i].width for i in row) < width for row in wrapped)
+
+    def beside(a: Cell, b: Cell) -> bool:
+        top, other = boxes[rows[a][0][0]], boxes[rows[b][0][0]]
+        return abs(a.top - b.top) <= RULE_SNAP and abs(top.y - other.y) < SAME_ROW * min(
+            top.height, other.height
+        )
+
+    groups: list[list[Cell]] = []
+    for cell in table:
+        if groups and beside(groups[-1][-1], cell) and level(groups[-1][-1]) and level(cell):
+            groups[-1].append(cell)
+        else:
+            groups.append([cell])
+    return [
+        part
+        for group in groups
+        for part in ([group] if len(listed.intersection(group)) > 1 else [[c] for c in group])
+    ]
+
+
+def _is_amount(chars: Sequence[Char]) -> bool:
+    text = "".join(char.text for char in chars)
+    figures = sum(char.isdigit() or char in ",." for char in text)
+    return any(map(str.isdigit, text)) and figures > len(text) / 2
 
 
 def _around(cells: list[Cell]) -> Box:
