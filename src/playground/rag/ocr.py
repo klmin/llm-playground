@@ -6,15 +6,14 @@
 1. 쪽을 그린다 (render)
 2. 글이 있는 자리를 찾고, 글줄이 기운 만큼 쪽을 돌려 바로 세운다 (find_boxes, straighten)
 3. 자리마다 글자와 그 가로 자리를 읽는다 (recognize)
-4. 표의 선을 찾아 칸마다 모아 읽는다 (find_grid, reading_order)
+4. 단으로 나뉜 쪽은 단마다, 표는 선을 찾아 칸마다 모아 읽는다 (find_grid, reading_order)
 5. 띄어쓰기는 그림에서 글자 사이의 빈 폭을 재서 정한다 (spaced). 모델은 글자는 잘 읽지만 한글
    띄어쓰기는 셋 중 하나밖에 내지 않는다
 
 결과는 글자마다 자리가 있는 pdf.Glyph라, 줄·제목·머리글을 찾는 일은 글자 층이 있는 PDF와 같은
 코드(pdf.to_lines, readers._pdf)가 한다.
 
-못 하는 것: 옆으로 누웠거나 뒤집힌 쪽, 선 없이 여러 단으로 나뉜 쪽(왼쪽·오른쪽 단의 줄이 섞인다),
-손글씨
+못 하는 것: 옆으로 누웠거나 뒤집힌 쪽, 단마다 서너 줄만 남은 쪽의 단 나누기, 손글씨
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
 from statistics import fmean, median
 from typing import TYPE_CHECKING
@@ -66,6 +65,18 @@ TIGHT = 0.12  # 한글이 적어 기본 간격을 잴 수 없는 쪽
 ONE_GAP = 0.06  # "1"은 폭이 좁아 양옆이 이만큼 더 비어 보인다
 UNIT_GAP = 0.2  # 워드프로세서는 숫자와 한글 사이를 벌린다. "3개월"처럼 숫자 뒤의 한글은 대개 붙는다
 SAME_ROW = 0.5  # 가운데 높이가 이보다 가까운 자리들은 한 줄이다 (자리 높이의 배수)
+
+# 단 나누기. 길이는 자리 높이의 배수
+COLUMN_LINES = 4  # 단마다 줄이 이만큼은 있어야 한다
+COLUMN_MAX_LINES = 300  # 자리가 이보다 많은 쪽은 글이 아니라 도면이다. 단을 찾는 데 오래 걸린다
+COLUMN_WIDTH = 10  # 이보다 좁으면 표의 열이다
+COLUMN_END = 1.5  # 단의 끝에서 이 안쪽까지 온 줄은 다 찬 줄이다
+COLUMN_BESIDE = 0.9  # 단 사이는 나란한 자리가 가장 많은 곳에 가깝다
+COLUMN_FULL = 0.25  # 다 찬 줄이 이만큼은 있어야 줄글이다
+MARGIN_GAP = 1.5  # 본문에서 이보다 떨어진 맨 위·아래 줄은 머리글·바닥글이다
+PARAGRAPH_GAP = 1.1  # 줄 사이가 보통의 이 배보다 넓으면 문단이 바뀐 곳이다
+TABLE_ROWS, TABLE_SHARE = 3, 0.6  # 왼쪽 문단 시작이 이만큼 있고 이 비율로 오른쪽과 나란하면 표다
+TABLE_LEVEL = 0.2  # 시작하는 높이가 이 안쪽이면 나란하다
 
 # 표의 선 (픽셀)
 RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
@@ -462,18 +473,178 @@ def _snapped[T](lines: list[tuple[float, T]]) -> list[tuple[float, T]]:
 
 
 def reading_order(boxes: list[Box], grid: Grid) -> list[list[int]]:
-    """자리의 번호를 줄마다 모아 읽는 차례로. 표는 칸마다 모아 행의 왼쪽 칸부터 읽는다"""
+    """자리의 번호를 줄마다 모아 읽는 차례로. 단으로 나뉜 쪽은 단마다, 표는 칸마다 모아 읽는다"""
     cells: dict[Cell | None, list[int]] = {}
     for i, box in enumerate(boxes):
         cells.setdefault(grid.cell(grid.row(box.y), box.x, box.y), []).append(i)
-    placed = []  # (위쪽 끝, 왼쪽 끝), 줄들
-    for cell, inside in cells.items():
-        found = _rows(boxes, inside)
-        if cell:  # Grid는 높이를 아래에서 재므로 bottom이 그림에서는 위쪽이다
-            placed.append(((cell.bottom, cell.left), found))
+    free = cells.pop(None, [])
+    # 표는 통째로 한 자리로 놓고 차례를 정한 다음 칸의 줄들로 바꾼다
+    tables = _tables([cell for cell in cells if cell])
+    areas = [*boxes, *(_around(table) for table in tables)]
+    inside = {
+        len(boxes) + n: [row for cell in table for row in _rows(boxes, cells[cell])]
+        for n, table in enumerate(tables)
+    }
+    head, body, foot = _margins(areas, free)
+    ordered = [*head, *_by_column(areas, body, list(inside)), *foot]
+    return [row for line in ordered for row in inside.get(line[0], [line])]
+
+
+def _margins(
+    boxes: list[Box], free: list[int]
+) -> tuple[list[list[int]], list[int], list[list[int]]]:
+    """(맨 윗줄, 가운데 자리들, 맨 아랫줄). 양쪽 끝에 찍힌 머리글·바닥글이 단의 글로 읽히지 않게,
+    본문에서 떨어진 한 줄을 떼어 둔다"""
+    head: list[list[int]] = []
+    foot: list[list[int]] = []
+    for line, below in ((head, 1), (foot, -1)):
+        ordered = _rows(boxes, free)[::below]
+        if len(ordered) < 3:
+            break
+        edge, rest = ordered[0], [boxes[i] for row in ordered[1:] for i in row]
+        height = median(boxes[i].height for i in edge)
+        gap = min(
+            below * (b.y - boxes[i].y) - (b.height + boxes[i].height) / 2
+            for i in edge
+            for b in rest
+        )
+        if gap > MARGIN_GAP * height:
+            line.append(edge)
+            free = [i for i in free if i not in edge]
+    return head, free, foot
+
+
+def _tables(cells: list[Cell]) -> list[list[Cell]]:
+    """맞닿은 칸끼리 표로. 칸은 행의 왼쪽부터. Grid는 높이를 아래에서 재므로 bottom이 그림에서는
+    위쪽이다"""
+
+    def touch(a: Cell, b: Cell) -> bool:
+        return (
+            max(a.left, b.left) - min(a.right, b.right) <= RULE_SNAP
+            and max(a.bottom, b.bottom) - min(a.top, b.top) <= RULE_SNAP
+        )
+
+    tables: list[list[Cell]] = []
+    for cell in cells:
+        near = [table for table in tables if any(touch(cell, other) for other in table)]
+        tables = [table for table in tables if table not in near]
+        tables.append([cell, *(other for table in near for other in table)])
+    return [sorted(table, key=lambda cell: (cell.bottom, cell.left)) for table in tables]
+
+
+def _around(cells: list[Cell]) -> Box:
+    left, right = min(cell.left for cell in cells), max(cell.right for cell in cells)
+    top, bottom = min(cell.bottom for cell in cells), max(cell.top for cell in cells)
+    return Box((left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
+
+
+def _by_column(boxes: list[Box], free: list[int], tables: list[int]) -> list[list[int]]:
+    """줄들을 읽는 차례로. 두 단에 걸친 제목·문단·표는 쪽을 위아래로 나누고, 그 사이마다 왼쪽 단을
+    다 읽고 오른쪽 단을 읽는다. 세 단은 나눈 쪽을 다시 나눈다"""
+    lines = [*_rows(boxes, free), *([table] for table in tables)]
+    lines.sort(key=lambda line: min(_top(boxes[i]) for i in line))
+    gutter = _gutter(boxes, free, tables)
+    if gutter is None:
+        return lines
+    found: list[list[int]] = []
+    for sides in _bands(boxes, [*free, *tables], gutter):
+        for side in sides:
+            kept = set(side)
+            found += _by_column(
+                boxes, [i for i in free if i in kept], [i for i in tables if i in kept]
+            )
+    return found
+
+
+def _bands(boxes: list[Box], inside: list[int], x: float) -> list[tuple[list[int], ...]]:
+    """x에 걸친 자리들로 쪽을 위아래로 나눈다. 걸친 것은 (자리들,), 그 사이는 (왼쪽, 오른쪽)"""
+    crossing = [boxes[i] for i in inside if _crosses(boxes[i], x)]
+
+    def across(box: Box) -> bool:  # 걸친 줄에서 떨어져 나온 자리도 그 줄과 함께 둔다
+        return any(abs(box.y - c.y) < SAME_ROW * min(box.height, c.height) for c in crossing)
+
+    bands: list[tuple[list[int], ...]] = []
+    for whole, group in groupby(
+        sorted(inside, key=lambda i: boxes[i].y), lambda i: across(boxes[i])
+    ):
+        band = list(group)
+        if whole:
+            bands.append((band,))
         else:
-            placed += [((min(_top(boxes[i]) for i in row), 0.0), [row]) for row in found]
-    return [row for _, found in sorted(placed, key=lambda item: item[0]) for row in found]
+            bands.append(
+                ([i for i in band if boxes[i].x < x], [i for i in band if boxes[i].x >= x])
+            )
+    return bands
+
+
+def _gutter(
+    boxes: list[Box], free: list[int], tables: list[int], nested: bool = False
+) -> float | None:
+    """단 사이의 가로 자리. 단이 나뉘지 않았으면 None. 선 없는 표나 목차도 가운데가 비어 있으므로
+    양쪽이 모두 줄글일 때만 단으로 본다.
+    nested: 나눈 한쪽이 다시 나뉘는지 볼 때. 더 깊이는 보지 않는다 (네 단까지)"""
+    if not 2 * COLUMN_LINES <= len(free) <= COLUMN_MAX_LINES:
+        return None
+    inside, lines = [*free, *tables], set(free)
+    step = median(boxes[i].height for i in free) / 4
+    left, right = min(_left(boxes[i]) for i in free), max(_right(boxes[i]) for i in free)
+    candidates: dict[tuple[int, ...], float] = {}  # 자리들을 똑같이 나누면 같은 곳이다
+    for n in range(1, int((right - left) / step)):
+        x = left + n * step
+        before = sum(boxes[i].x < x for i in inside)
+        candidates.setdefault((before, *(i for i in inside if _crosses(boxes[i], x))), x)
+    beside = []
+    for x in candidates.values():
+        pairs = [band for band in _bands(boxes, inside, x) if len(band) == 2 and all(band)]
+        beside.append((sum(len(side) for pair in pairs for side in pair), x, pairs))
+    # 나란한 자리가 많은 곳부터. 그곳이 표면 조금 비낀 다른 곳도 표의 일부다
+    most = max((count for count, *_ in beside), default=0)
+    for count, x, pairs in sorted(beside, key=lambda item: -item[0]):
+        if count < COLUMN_BESIDE * most:
+            break  # 긴 항목을 걸친 줄로 치고 짧은 항목만 남긴 자리다
+        sides = [[i for pair in pairs for i in pair[at] if i in lines] for at in (0, 1)]
+        if all(_is_column(boxes, side, nested) for side in sides):
+            return None if _is_table(boxes, pairs) else x
+    return None
+
+
+def _is_table(boxes: list[Box], pairs: list[tuple[list[int], ...]]) -> bool:
+    """선 없는 표인지. 표는 왼쪽 칸이 시작하는 높이에서 오른쪽 칸도 시작한다. 단이면 두 단의 문단이
+    우연히만 나란히 시작한다"""
+    together = total = 0
+    for left, right in pairs:
+        starts, others = _starts(boxes, left), _starts(boxes, right)
+        total += len(starts)
+        together += sum(
+            any(abs(y - other) < TABLE_LEVEL * boxes[left[0]].height for other in others)
+            for y in starts
+        )
+    return total >= TABLE_ROWS and together >= TABLE_SHARE * total
+
+
+def _starts(boxes: list[Box], side: list[int]) -> list[float]:
+    """문단이 시작하는 높이: 줄 사이가 보통보다 벌어진 곳의 아래 줄"""
+    heights = [fmean(boxes[i].y for i in row) for row in _rows(boxes, side)]
+    gaps = [below - above for above, below in pairwise(heights)]
+    if not gaps:
+        return []
+    usual = sorted(gaps)[len(gaps) // 4]
+    return [y for y, gap in zip(heights[1:], gaps, strict=True) if gap > PARAGRAPH_GAP * usual]
+
+
+def _is_column(boxes: list[Box], side: list[int], nested: bool) -> bool:
+    """줄글이면 단의 너비를 다 채운 줄이 많다. 표의 항목은 저마다 다른 곳에서 끝난다"""
+    lines = [boxes[i] for i in side]
+    if len(lines) < COLUMN_LINES:
+        return False
+    height = median(line.height for line in lines)
+    end = max(_right(line) for line in lines)
+    if end - min(_left(line) for line in lines) < COLUMN_WIDTH * height:
+        return False
+    full = sum(_right(line) > end - COLUMN_END * height for line in lines)
+    if full >= COLUMN_FULL * len(lines):
+        return True
+    return not nested and _gutter(boxes, side, [], nested=True) is not None
 
 
 def _rows(boxes: list[Box], inside: list[int]) -> list[list[int]]:
@@ -494,6 +665,19 @@ def _rows(boxes: list[Box], inside: list[int]) -> list[list[int]]:
 
 def _top(box: Box) -> float:
     return box.y - box.height / 2
+
+
+def _left(box: Box) -> float:
+    return box.x - box.width / 2
+
+
+def _right(box: Box) -> float:
+    return box.x + box.width / 2
+
+
+def _crosses(box: Box, x: float) -> bool:
+    slack = min(box.height, box.width) / 4  # 자리는 글보다 조금 넓다
+    return _left(box) + slack < x < _right(box) - slack
 
 
 def _overlap(a: Box, b: Box) -> bool:
