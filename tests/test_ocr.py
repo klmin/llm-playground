@@ -124,9 +124,18 @@ def test_줄_끝에서_이어진_여러_줄은_줄마다_나눈다(monkeypatch):
     assert painted(monkeypatch, *lines, left, right, *apart) == expected
 
 
-def test_큰_글자는_줄로_나누지_않는다(monkeypatch):
+@pytest.mark.parametrize(
+    "title",
+    [
+        # "工"처럼 가로획이 긴 글자. 굵으면 획이 줄만큼 두껍다
+        [(40, 20, 100, 24), (40, 50, 100, 54), (65, 20, 75, 54)],
+        [(40, 20, 100, 30), (40, 60, 100, 70), (60, 20, 80, 70)],
+        # 옆으로 이어진 큰 글자들
+        [(40, 20, 140, 24), (40, 50, 140, 54), *((x, 20, x + 25, 54) for x in (45, 80, 110))],
+    ],
+)
+def test_큰_글자는_줄로_나누지_않는다(monkeypatch, title):
     lines = [(40, 100 + 30 * n, 600, 110 + 30 * n) for n in range(4)]
-    title = [(40, 20, 100, 24), (40, 50, 100, 54), (65, 20, 75, 54)]  # "工"처럼 가로획이 긴 글자
     assert len(painted(monkeypatch, *title, *lines)) == 5
 
 

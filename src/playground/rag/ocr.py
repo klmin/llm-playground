@@ -51,6 +51,7 @@ DET_SCORE = 0.4  # 자리 안의 평균 확률
 DET_GROW = 1.4  # 모델은 글보다 작게 칠하도록 배웠으므로 넓이/둘레의 이 배만큼 넓힌다
 DET_SIDE = 1600  # 쪽의 긴 변을 이만큼 줄여 넣는다
 DET_MERGED = 1.6  # 보통 자리보다 이 배 넘게 두꺼우면 여러 줄이 이어진 것일 수 있다
+DET_WIDE = 1.5  # 폭이 높이의 이 배를 넘어야 줄이 이어진 것이다. 큰 글자 하나는 네모나다
 DET_BRIDGE = 3  # 줄 사이를 잇는 다리는 가로로 이보다 짧다 (줄 두께의 배수)
 DET_MIN = 3  # 이보다 가는 자리는 선이나 얼룩이다
 
@@ -310,8 +311,8 @@ def _separate(mask: np.ndarray, contours: Sequence[np.ndarray]) -> list[np.ndarr
     found = []
     for contour, t in zip(contours, thick, strict=True):
         lines: list[np.ndarray] = []
-        if t > DET_MERGED * usual:
-            x, y, w, h = cv2.boundingRect(contour)
+        x, y, w, h = cv2.boundingRect(contour)
+        if t > DET_MERGED * usual and w > DET_WIDE * h:
             shape = np.zeros((h, w), np.uint8)
             cv2.fillPoly(shape, [contour - (x, y)], 1)
             shape &= mask[y : y + h, x : x + w]  # 양끝이 다 이어졌으면 줄 사이가 빈 구멍이다
@@ -323,7 +324,7 @@ def _separate(mask: np.ndarray, contours: Sequence[np.ndarray]) -> list[np.ndarr
                 cv2.CHAIN_APPROX_SIMPLE,
                 offset=(x - w, y),
             )
-            # 큰 글자 하나는 줄보다 가는 획으로 나뉜다
+            # 큰 글자들은 줄보다 가는 획으로 나뉜다
             lines = [part for part in parts if min(cv2.minAreaRect(part)[1]) > usual / 2]
         found += lines if len(lines) > 1 else [contour]
     return found
