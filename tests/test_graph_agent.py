@@ -82,7 +82,7 @@ def approve_all(answer: bool, asked: list | None = None, read: list | None = Non
     return approver
 
 
-FENCED = re.compile(r'<자료 id="([0-9a-f]{8})" 출처="(\w+)">\n(.*)\n</자료 id="\1">', re.S)
+FENCED = re.compile(r'<자료 id="([0-9a-f]{8})" 도구="(\w+)">\n(.*)\n</자료 id="\1">', re.S)
 
 
 def unfence(content: str, source: str) -> str:
@@ -285,6 +285,20 @@ def test_fence를_끄면_도구_결과와_시스템_프롬프트를_그대로_�
     run(graph_agent.build([local_tool(find)], chat=chat, fence=False))
     assert model.results(1)[0]["content"] == "연차에 대한 발췌"
     assert seen_system[0] == graph_agent.SYSTEM
+
+
+def test_모델이_옮겨_적은_자료_태그는_답과_스트림에서_지운다():
+    pieces = ["연차는 15일\n<자", '료 id="00000000" 도구="find">', "출처: a.md</자료>", " <"]
+
+    def chat(messages, *, system, tools, on_text):
+        for piece in pieces:
+            on_text(piece)
+        return final("".join(pieces))
+
+    tokens = []
+    graph = graph_agent.build([local_tool(find)], chat=chat, stream_tokens=True)
+    answer = run(graph, on_token=tokens.append)
+    assert answer == "".join(tokens) == "연차는 15일\n출처: a.md <"
 
 
 def test_거절_메시지는_우리가_쓴_것이라_감싸지_않는다():
