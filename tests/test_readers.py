@@ -317,7 +317,7 @@ def test_가장자리_줄은_글의_끝이면서_쪽의_끝에_놓인_줄이다(
     # 왼쪽 단을 다 읽고 오른쪽 단을 읽으므로 일찍 끝난 오른쪽 단의 줄이 글의 끝에 온다
     left = [(pdf.Line("왼쪽", 10, h), "\n") for h in (700, 650, 600, 550, 500)]
     right = [(pdf.Line("오른", 10, 640), ""), (pdf.Line("쪽", 10, 590), "\n")]
-    foot = [(pdf.Line("바닥", 10, 20), ""), (pdf.Line("글", 10, 15), "\n")]
+    foot = [(pdf.Line(t, 10, h), e) for t, h, e in (("바", 60, ""), ("닥", 20, ""), ("글", 15, "\n"))]
     assert readers._edges([*left, *right]) == {0, 1, 4}
     assert readers._edges([*left, *right, *foot]) == {0, 1, 6}
     # 첫 줄과 높이가 같아도 글의 가운데에 있는 표 칸은 아니다
