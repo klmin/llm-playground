@@ -182,8 +182,9 @@ def _pdf(path: Path, limits: Limits) -> list[Page]:
         if limits.max_ocr_pages:
             raise Unreadable("글자 층이 없고 OCR로도 글자를 찾지 못했습니다")
         raise Unreadable("글자 층이 없습니다 (스캔한 PDF면 OCR을 켭니다: INGEST_MAX_OCR_PAGES)")
-    running = _running(pages)
-    pages = _strip_running(pages, running)
+    edges = {n: _edges(lines) for n, lines in enumerate(drawn, start=1)}
+    running = _running(pages, edges)
+    pages = _strip_running(pages, running, edges)
     # 머리글은 첫 쪽에 한 번 남지만 제목은 아니다 (머리글이 제목보다 크게 찍힌 문서도 있다)
     runs = _hide_running(drawn[0], running)
     if pages and pages[0].number == 1 and (title := find_title(runs)):
@@ -230,7 +231,7 @@ def _hide_running(lines: list[tuple[Line, str]], running: set[str]) -> list[Run]
     같은 것을 크기 0으로 바꿔 제목·본문 크기 후보에서 뺀다(글로는 남아 제목 자리를 셀 때
     들어간다). 머리글로 시작하는 제목("회사" / "회사 규정"), 머리글과 같은 글이라도 가장자리가
     아닌 자리의 제목은 남는다"""
-    edge = set(_ends(sorted({line.height for line, _ in lines})))  # 위·아래 끝 줄의 높이
+    edge = _edge_heights(lines)
 
     def hidden(line: Line) -> bool:
         return line.height in edge and line_key(line.text) in running
@@ -323,7 +324,7 @@ EDGE_LINES = 2  # 쪽 위·아래에서 머리글·바닥글로 볼 줄 수
 RUNNING_SHARE = 0.6  # 이만큼의 쪽 가장자리에 같은 줄이 나오면 머리글·바닥글
 
 
-def _strip_running(pages: list[Page], running: set[str]) -> list[Page]:
+def _strip_running(pages: list[Page], running: set[str], edges: dict[int, set[int]]) -> list[Page]:
     """쪽마다 위·아래 가장자리에 되풀이되는 줄(머리글·바닥글·쪽 번호)을 처음 한 번만 남기고 뺀다.
 
     숫자를 #로 바꾸고 공백을 빼서 줄을 묶되, 숫자는 쪽마다 같거나 쪽 번호와 같은 간격으로
@@ -331,20 +332,22 @@ def _strip_running(pages: list[Page], running: set[str]) -> list[Page]:
     "기본급: 3000000원"·"기본급: 4000000원"은 서로 다른 본문이라 남는다.
     가장자리에서만 빼고 본문 가운데의 같은 줄은 남긴다. 처음 나온 것을 남기는 것은 쪽마다
     되풀이되는 표 머리 행(구분 | 금액)이라도 열 이름은 한 번 남게 하려는 것이다.
-    running은 _running이 찾은 되풀이 줄"""
+    running은 _running이 찾은 되풀이 줄, edges는 쪽 번호마다 가장자리 줄(_edges)"""
     if not running:
         return pages
     seen: set[str] = set()
-    stripped = (Page(_strip_edges(p.text, running, seen), p.number) for p in pages)
+    stripped = (
+        Page(_strip_edges(p.text, edges[p.number or 0], running, seen), p.number) for p in pages
+    )
     return [p for p in stripped if p.text]
 
 
-def _running(pages: list[Page]) -> set[str]:
+def _running(pages: list[Page], edges: dict[int, set[int]]) -> set[str]:
     """쪽 가장자리에 RUNNING_SHARE 이상의 쪽에서 되풀이되는 줄들(line_key 꼴)"""
     found: dict[str, dict[int, tuple[int, ...]]] = defaultdict(dict)  # 줄 → 쪽 → 그 줄의 숫자
     for page in pages:
         lines = page.text.splitlines()
-        for i in _edges(lines):
+        for i in edges[page.number or 0]:
             found[line_key(lines[i])].setdefault(page.number or 0, _numbers(lines[i]))
     least = max(2, len(pages) * RUNNING_SHARE)
     return {key for key, at in found.items() if len(at) >= least and _paged(at)}
@@ -370,9 +373,25 @@ def line_key(line: str) -> str:
     return re.sub(r"\d+", "#", "".join(line.split()))
 
 
-def _edges(lines: list[str]) -> list[int]:
-    """비어 있지 않은 줄 중 위·아래 EDGE_LINES개의 위치"""
-    return _ends([i for i, line in enumerate(lines) if line.strip()])
+def _edges(lines: list[tuple[Line, str]]) -> set[int]:
+    """(줄, 줄 뒤에 올 글)들을 이은 글에서 가장자리 줄의 번호: 글의 처음이나 끝이면서 쪽의 위나
+    아래에 놓인 줄. 글의 끝만 보면 왼쪽 단보다 일찍 끝난 오른쪽 단의 본문이, 높이만 보면 첫 줄·끝
+    줄에 나란한 표 칸이 모두 가장자리가 된다"""
+    heights = _edge_heights(lines)
+    rows: list[bool] = []  # 줄마다 쪽의 위나 아래에 놓였는지
+    joined = False
+    for line, end in lines:
+        at_edge = line.height in heights
+        if joined:
+            rows[-1] = rows[-1] or at_edge
+        else:
+            rows.append(at_edge)
+        joined = not end
+    return {i for i in _ends(list(range(len(rows)))) if rows[i]}
+
+
+def _edge_heights(lines: list[tuple[Line, str]]) -> set[float]:
+    return set(_ends(sorted({line.height for line, _ in lines})))
 
 
 def _ends[T](items: list[T]) -> list[T]:
@@ -380,15 +399,10 @@ def _ends[T](items: list[T]) -> list[T]:
     return items[:EDGE_LINES] + items[EDGE_LINES:][-EDGE_LINES:]
 
 
-def _edge_keys(text: str) -> list[str]:
-    lines = text.splitlines()
-    return [line_key(lines[i]) for i in _edges(lines)]
-
-
-def _strip_edges(text: str, running: set[str], seen: set[str]) -> str:
+def _strip_edges(text: str, edges: set[int], running: set[str], seen: set[str]) -> str:
     lines = text.splitlines()
     drop = set()
-    for i in _edges(lines):
+    for i in sorted(edges):
         key = line_key(lines[i])
         if key in running:
             if key in seen:

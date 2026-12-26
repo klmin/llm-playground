@@ -141,9 +141,10 @@ Run, Title = readers.Run, readers.Title
 
 def test_PDF_머리글과_같은_글이라도_가장자리가_아닌_큰_글자는_제목이다(tmp_path):
     header = "BT /F1 9 Tf 20 280 Td (Travel Policy) Tj ET "
-    lines = "".join(f"BT /F1 10 Tf 20 {y} Td (Line about {w}.) Tj ET " for y, w in [
-        (150, "hotels"), (136, "trains"), (122, "meals")
-    ])
+    lines = "".join(
+        f"BT /F1 10 Tf 20 {y} Td (Line about {w}.) Tj ET "
+        for y, w in [(150, "hotels"), (136, "trains"), (122, "meals")]
+    )
     first = header + "BT /F1 10 Tf 20 260 Td (Draft) Tj ET "
     first += "BT /F1 18 Tf 20 230 Td (Travel Policy) Tj ET " + lines
     rest = [header + f"BT /F1 10 Tf 20 150 Td (Page {w}.) Tj ET " for w in ("two", "three")]
@@ -161,7 +162,6 @@ def test_PDF_쪽마다_되풀이되는_머리글은_제목보다_커도_제목�
     pages = read(write_text_pdf(tmp_path / "a.pdf", first, *rest))
     assert pages[0].text == "# Travel Policy\nCompany Rules\nBody text about hotels."
     assert [p.text for p in pages[1:]] == ["Body text about trains.", "Body text about meals."]
-
 
 
 def test_머리글은_가장자리에서_줄과_똑같을_때만_크기_후보에서_뺀다():
@@ -261,7 +261,13 @@ def running(*texts: str) -> list[str]:
 
 
 def strip(pages: list[Page]) -> list[Page]:
-    return readers._strip_running(pages, readers._running(pages))
+    edges = {
+        p.number: readers._edges(
+            [(pdf.Line(text, 10, -n), "\n") for n, text in enumerate(p.text.splitlines())]
+        )
+        for p in pages
+    }
+    return readers._strip_running(pages, readers._running(pages, edges), edges)
 
 
 def test_머리글은_쪽_번호만_달라도_같은_줄로_보고_가장자리에서만_뺀다():
@@ -307,6 +313,18 @@ def test_되풀이가_적거나_쪽이_하나면_그대로_둔다():
     assert running("같은 줄\n가\n같은 줄", "나", "다") == ["같은 줄\n가\n같은 줄", "나", "다"]
 
 
+def test_가장자리_줄은_글의_끝이면서_쪽의_끝에_놓인_줄이다():
+    # 왼쪽 단을 다 읽고 오른쪽 단을 읽으므로 일찍 끝난 오른쪽 단의 줄이 글의 끝에 온다
+    left = [(pdf.Line("왼쪽", 10, h), "\n") for h in (700, 650, 600, 550, 500)]
+    right = [(pdf.Line("오른", 10, 640), ""), (pdf.Line("쪽", 10, 590), "\n")]
+    foot = [(pdf.Line("바닥", 10, 20), ""), (pdf.Line("글", 10, 15), "\n")]
+    assert readers._edges([*left, *right]) == {0, 1, 4}
+    assert readers._edges([*left, *right, *foot]) == {0, 1, 6}
+    # 첫 줄과 높이가 같아도 글의 가운데에 있는 표 칸은 아니다
+    cells = [(pdf.Line(f"칸 {n}", 10, 700), "\n") for n in range(5)]
+    assert readers._edges([*cells, *left]) == {0, 1, 8, 9}
+
+
 def test_머리글만_남은_쪽은_빼고_빈_줄은_그대로_둔다():
     assert running("머리\n\n가\n\n나", "머리", "머리\n다") == ["머리\n\n가\n\n나", "다"]
     assert running("머리\n가", "머리\n나") == ["머리\n가", "나"]  # 짧은 쪽도 처음 것은 남긴다
@@ -317,7 +335,10 @@ def test_청크는_쪽을_이어_쪼개고_시작_쪽과_끝_쪽을_남긴다():
     pages = [Page("가" * 30, 1), Page("나" * 30, 2), Page("다" * 5, 3)]
     chunks = chunk_pages(pages, "a.pdf", size=20, overlap=0)
     assert [(c.index, c.page, c.last_page) for c in chunks] == [
-        (0, 1, 1), (1, 1, 2), (2, 2, 2), (3, 2, 3)
+        (0, 1, 1),
+        (1, 1, 2),
+        (2, 2, 2),
+        (3, 2, 3),
     ]
     assert chunks[1].text == "가" * 10 + "\n" + "나" * 9
     assert chunks[3].text == "나\n" + "다" * 5
@@ -326,7 +347,8 @@ def test_청크는_쪽을_이어_쪼개고_시작_쪽과_끝_쪽을_남긴다():
 def test_쪽이_없는_문서의_청크는_쪽도_없다():
     chunks = chunk_pages([Page("  가나다라 마바사  ")], "a.md", size=4, overlap=0)
     assert [(c.text, c.page, c.last_page) for c in chunks] == [
-        ("가나다라", None, None), ("마바사", None, None)
+        ("가나다라", None, None),
+        ("마바사", None, None),
     ]
 
 

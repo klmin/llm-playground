@@ -72,6 +72,7 @@ COLUMN_MAX_LINES = 300  # 자리가 이보다 많은 쪽은 글이 아니라 도
 COLUMN_WIDTH = 10  # 이보다 좁으면 표의 열이다
 COLUMN_END = 1.5  # 단의 끝에서 이 안쪽까지 온 줄은 다 찬 줄이다
 COLUMN_BESIDE = 0.9  # 단 사이는 나란한 자리가 가장 많은 곳에 가깝다
+COLUMN_BOTH = 0.5  # 짧은 단의 높이에서 옆 단과 나란한 몫이 이보다 커야 한다
 COLUMN_FULL = 0.25  # 다 찬 줄이 이만큼은 있어야 줄글이다
 MARGIN_GAP = 1.5  # 본문에서 이보다 떨어진 맨 위·아래 줄은 머리글·바닥글이다
 PARAGRAPH_GAP = 1.1  # 줄 사이가 보통의 이 배보다 넓으면 문단이 바뀐 곳이다
@@ -576,7 +577,8 @@ def _by_column(boxes: list[Box], free: list[int], tables: list[int]) -> list[lis
 
 
 def _bands(boxes: list[Box], inside: list[int], x: float) -> list[tuple[list[int], ...]]:
-    """x에 걸친 자리들로 쪽을 위아래로 나눈다. 걸친 것은 (자리들,), 그 사이는 (왼쪽, 오른쪽)"""
+    """x에 걸친 자리들로 쪽을 위아래로 나눈다. 걸친 것은 (자리들,), 그 사이는 (왼쪽, 오른쪽).
+    걸치지 않아도 나란하지 않으면 (자리들,)"""
     crossing = [boxes[i] for i in inside if _crosses(boxes[i], x)]
 
     def across(box: Box) -> bool:  # 걸친 줄에서 떨어져 나온 자리도 그 줄과 함께 둔다
@@ -587,13 +589,23 @@ def _bands(boxes: list[Box], inside: list[int], x: float) -> list[tuple[list[int
         sorted(inside, key=lambda i: boxes[i].y), lambda i: across(boxes[i])
     ):
         band = list(group)
-        if whole:
-            bands.append((band,))
-        else:
-            bands.append(
-                ([i for i in band if boxes[i].x < x], [i for i in band if boxes[i].x >= x])
-            )
+        left = [i for i in band if boxes[i].x < x]
+        right = [i for i in band if boxes[i].x >= x]
+        split = not whole and _beside([boxes[i] for i in left], [boxes[i] for i in right])
+        bands.append((left, right) if split else (band,))
     return bands
+
+
+def _beside(left: list[Box], right: list[Box]) -> bool:
+    """좌우로 나란한지. 오른쪽 위와 왼쪽 아래에 엇갈려 놓인 글은 위에서 아래로 읽는다"""
+    if not left or not right:
+        return True  # 한쪽 단만 있다
+    (top, bottom), (other_top, other_bottom) = (
+        (min(map(_top, side)), max(box.y + box.height / 2 for box in side))
+        for side in (left, right)
+    )
+    both = min(bottom, other_bottom) - max(top, other_top)
+    return both > COLUMN_BOTH * min(bottom - top, other_bottom - other_top)
 
 
 def _gutter(

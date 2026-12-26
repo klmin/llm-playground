@@ -245,6 +245,21 @@ def test_단_안의_표는_그_단에서_읽는다():
     assert order(mixed, image) == expected
 
 
+def test_엇갈려_놓인_두_글은_위에서_아래로_읽는다():
+    upper, lower = prose(760, 150, 8), prose(100, 650, 8, each=3)
+    assert order([*upper, *lower]) == list(range(16))
+    # 조금만 나란해도 단이 아니다
+    assert order([*upper, *prose(100, 510, 8, each=3)])[:6] == list(range(6))
+
+
+def test_두_단_사이의_엇갈려_놓인_글도_위에서_아래로_읽는다():
+    columns = [*prose(100, 150, 9), *prose(760, 157, 9, each=3)]
+    wide = Box(730, 700, 1260, 40)
+    apart = [*prose(760, 760, 3), *prose(100, 920, 3)]
+    mixed, expected = shuffled([*columns, wide, *apart])
+    assert order(mixed) == expected
+
+
 def ruled(xs, ys, size=(1500, 1200)):
     image = paper(*size)
     for y in ys:
@@ -486,12 +501,23 @@ def test_뽑은_글이_상한을_넘으면_남은_쪽은_OCR하지_않는다(mon
 def test_OCR한_쪽은_낱말_가운데서_바뀐_줄로_보고_잇지_않는다(monkeypatch):
     full = "가" * 30
     lines = [Line(full, 10.0, h, 0.0, 300.0, ends_blank=h == 700.0) for h in (700.0, 685.0, 670.0)]
-    monkeypatch.setattr(readers, "_strip_running", lambda pages, running: pages)
+    monkeypatch.setattr(readers, "_strip_running", lambda pages, *_: pages)
     monkeypatch.setattr("playground.rag.pdf.Pdf.pages", lambda self, count: iter([lines, []]))
     monkeypatch.setattr(ocr, "pages", lambda path, numbers: iter([lines]))
     drawn, scanned = readers.read(FIXTURES / "travel.pdf", ON)
     assert drawn.text == f"{full}\n{full}{full}"
     assert scanned.text == f"{full}\n{full}\n{full}"
+
+
+def test_일찍_끝난_오른쪽_단의_되풀이되는_본문은_바닥글로_지우지_않는다(monkeypatch):
+    left = [Line(f"왼쪽 단의 본문 {chr(0xAC00 + n)}", 10.0, 700.0 - 15 * n) for n in range(14)]
+    right = [Line(f"오른쪽 단의 본문 {chr(0xAC00 + n)}", 10.0, 697.0 - 15 * n) for n in range(10)]
+    foot = Line("사내 한정", 10.0, 20.0)
+    monkeypatch.setattr("playground.rag.pdf.Pdf.pages", lambda self, count: iter([[], []]))
+    monkeypatch.setattr(ocr, "pages", lambda path, numbers: iter([[*left, *right, foot]] * 2))
+    first, second = readers.read(FIXTURES / "travel.pdf", ON)
+    assert second.text.endswith(f"{right[-2].text}\n{right[-1].text}")
+    assert first.text.endswith(foot.text)
 
 
 def test_한_쪽을_못_읽어도_다른_쪽은_읽는다(monkeypatch):
