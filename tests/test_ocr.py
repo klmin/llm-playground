@@ -104,6 +104,164 @@ def test_CTC는_이어진_같은_글자를_하나로_빈칸으로_나뉜_것은_
     assert ocr._decode(steps * 0.3, chars) == []  # 글이 아닌 얼룩
 
 
+def painted(monkeypatch, *shapes, size=(320, 640)):
+    """모델이 (왼쪽, 위, 오른쪽, 아래)마다 글이라고 칠했을 때 찾는 자리들"""
+    likely = np.zeros((1, 1, *size), np.float32)
+    for left, top, right, bottom in shapes:
+        likely[0, 0, top:bottom, left:right] = 0.9
+    monkeypatch.setattr(ocr, "load", lambda: ocr.Models(lambda x: likely, None, []))
+    return sorted(ocr.find_boxes(np.full(size, 240, np.uint8)), key=lambda box: box.y)
+
+
+def test_줄_끝에서_이어진_여러_줄은_줄마다_나눈다(monkeypatch):
+    lines = [(40, 20 + 20 * n, 600, 30 + 20 * n) for n in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    expected = painted(monkeypatch, *lines, *apart)
+    assert len(expected) == 7
+    # 줄 끝의 글자가 위아래로 이어졌다. 양끝이 다 이어지기도 한다
+    left, right = (40, 20, 55, 90), (585, 20, 600, 90)
+    assert painted(monkeypatch, *lines, right, *apart) == expected
+    assert painted(monkeypatch, *lines, left, right, *apart) == expected
+
+
+@pytest.mark.parametrize("n", [0, 1, 3])
+def test_이어진_문단의_짧은_줄도_남긴다(monkeypatch, n):
+    lines = [(40, 20 + 25 * i, 60 if i == n else 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    boxes = painted(monkeypatch, *lines, (40, 20, 55, 105), *apart)
+    assert boxes == painted(monkeypatch, *lines, *apart)
+    assert len(boxes) == 7 and boxes[n].width < 100
+
+
+def test_끊긴_줄의_끝을_짧은_줄로_보지_않는다(monkeypatch):
+    lines = [(40, 20 + 25 * i, 575 if i == 1 else 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    ends = [(40, 20, 55, 105), (585, 20, 600, 105)]
+    assert len(painted(monkeypatch, *lines, *ends, *apart)) == 7
+
+
+@pytest.mark.parametrize(
+    "crumbs",
+    [
+        [(300, 32, 330, 45), (310, 30, 315, 32)],  # 높이 솟은 글자가 윗줄에 살짝 닿았다
+        [(300, 105, 310, 109)],  # 마지막 줄 아래로 삐져나왔다
+    ],
+)
+def test_부스러기의_높이를_줄_간격으로_보지_않는다(monkeypatch, crumbs):
+    lines = [(40, 20 + 25 * i, 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    assert len(painted(monkeypatch, *lines, (40, 20, 55, 105), *crumbs, *apart)) == 7
+
+
+def test_첫_줄_위로_삐져나온_부스러기는_줄에_넣지_않는다(monkeypatch):
+    lines = [(40, 20 + 25 * i, 600, 30 + 25 * i) for i in range(4)]
+    apart = [(40, 200, 600, 210), (40, 240, 600, 250), (40, 280, 600, 290)]
+    crumbed = painted(monkeypatch, *lines, (40, 20, 55, 105), (300, 13, 310, 20), *apart)
+    assert crumbed == painted(monkeypatch, *lines, *apart)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        # "工"처럼 가로획이 긴 글자. 굵으면 획이 줄만큼 두껍다
+        [(40, 20, 100, 24), (40, 50, 100, 54), (65, 20, 75, 54)],
+        [(40, 20, 100, 30), (40, 60, 100, 70), (60, 20, 80, 70)],
+        # 옆으로 이어진 큰 글자들
+        [(40, 20, 140, 24), (40, 50, 140, 54), *((x, 20, x + 25, 54) for x in (45, 80, 110))],
+    ],
+)
+def test_큰_글자는_줄로_나누지_않는다(monkeypatch, title):
+    lines = [(40, 100 + 30 * n, 600, 110 + 30 * n) for n in range(4)]
+    assert len(painted(monkeypatch, *title, *lines)) == 5
+
+
+def stacked(image, text, x=100, y=60, pitch=40):
+    """글자를 세로로 쓰고 (모두를 덮은 자리, 글자마다의 자리들)"""
+    boxes = [write(image, char, x - SIZE / 2, y + n * pitch)[0] for n, char in enumerate(text)]
+    height = (len(text) - 1) * pitch + 24
+    return Box(x, y + (len(text) - 1) * pitch / 2, SIZE + 4, height + 8), boxes
+
+
+@pytest.fixture
+def read_height(monkeypatch):
+    """자리마다 글자 대신 자리의 높이를 읽는다"""
+
+    def recognize(image, boxes):
+        return [[Char(str(round(box.y)), box.x)] for box in boxes]
+
+    monkeypatch.setattr(ocr, "recognize", recognize)
+
+
+def test_세로로_늘어선_글자는_하나씩_나눠_읽는다(read_height):
+    image = paper(400, 400)
+    whole, chars = stacked(image, "총민재인")
+    line = (Box(300, 60, 90, 40), [Char("옆", 300)])
+    found = ocr.unstack(image, [line, (whole, [])])
+    assert found[0] == line  # 가로로 쓴 자리는 그대로
+    assert [text[0].text for _, text in found[1:]] == ["60", "100", "140", "180"]
+    assert [box.x for box, _ in found[1:]] == [box.x for box in chars]
+
+
+@pytest.mark.parametrize("sure", [0.9, 0.0])
+def test_나눠_읽은_글자가_더_확실할_때만_나눈다(monkeypatch, sure):
+    image = paper(400, 400)
+    image[40:58, 97:103] = image[72:80, 97:103] = 20  # "!"
+    whole = (Box(100, 60, 12, 44), [Char("!", 100, sure)] if sure else [])
+    monkeypatch.setattr(ocr, "recognize", lambda _, boxes: [[Char("1", 100, 0.8)] for _ in boxes])
+    found = ocr.unstack(image, [whole])
+    assert found == [whole] if sure else len(found) == 2
+
+
+def test_가운데가_빈_글자는_둘로_나누지_않는다(read_height):
+    image = paper(400, 400)
+    for y in (60, 110):  # "으": 동그라미와 가로획 사이가 비어 있다
+        image[y - 12 : y, 90:110] = 20
+        image[y + 6 : y + 11, 86:114] = 20
+    found = ocr.unstack(image, [(Box(100, 85, 34, 90), [])])
+    assert len(found) == 2
+    # 한 글자뿐이거나 빈 자리면 읽은 대로 둔다
+    image = paper(400, 400)
+    write(image, "1", left=85, y=60)
+    alone = [(Box(100, 60, 20, 34), [Char("1", 100)]), (Box(300, 200, 30, 90), [])]
+    assert ocr.unstack(image, alone) == alone
+
+
+def read_page(monkeypatch, image, found):
+    monkeypatch.setattr(ocr, "upright", lambda image: (image, found))
+    return [line.text for line in ocr.read(image)]
+
+
+def framed(*xs, bottom=230, text="세무과"):
+    """칸마다 text를 세로로 쓴 쪽"""
+    image = paper(600, 400)
+    found = []
+    for x in xs:
+        cv2.rectangle(image, (x - 40, 30), (x + 40, bottom), 60, 2)
+        boxes = stacked(image, text, x)[1]
+        found += [(box, [Char(char, box.x)]) for box, char in zip(boxes, text, strict=True)]
+    return image, found
+
+
+def test_한_칸에_세로로_쓴_낱말은_한_줄로_읽는다(monkeypatch):
+    assert read_page(monkeypatch, *framed(100, 300)) == ["세무과 세무과"]
+    # 세로로 긴 낱말도 옆 칸의 글과 섞이지 않는다
+    page = framed(100, 200, text="문화위생안전", bottom=300)
+    assert read_page(monkeypatch, *page) == ["문화위생안전 문화위생안전"]
+
+
+def test_칸이_다르거나_칸이_없으면_세로로_잇지_않는다(monkeypatch):
+    image, found = framed(100)
+    for y in (80, 120):
+        cv2.line(image, (60, y), (140, y), 60, 2)
+    assert read_page(monkeypatch, image, found) == ["세", "무", "과"]
+    image, found = paper(600, 400), framed(100)[1]
+    assert read_page(monkeypatch, image, found) == ["세", "무", "과"]
+    assert read_page(monkeypatch, *framed(100, text="123")) == ["1", "2", "3"]
+    image, found = framed(100)
+    found = [(box, [*chars, Char("장", box.x + 20)]) for box, chars in found]  # 두 글자씩
+    assert len(read_page(monkeypatch, image, found)) == 3
+
+
 @pytest.fixture
 def directions(monkeypatch):
     """왼쪽 위에 검은 표시가 있어야 바로 선 쪽. 줄마다의 (바로 섰을 때, 돌아갔을 때) 확률을 정하면
