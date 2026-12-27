@@ -25,7 +25,7 @@ import re
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
-from itertools import groupby, pairwise
+from itertools import combinations, groupby, pairwise
 from pathlib import Path
 from statistics import fmean, median
 from typing import TYPE_CHECKING
@@ -73,6 +73,9 @@ LOOKALIKES = {
     "」": "]|)'’`}ㅣlI,.",
     "□": "ㅁ口0OD",
     "■": ".,·•!|",
+    "☑": "☑√✓✔Vv□ㅁ口©",
+    "☒": "☒XxⅩ×□ㅁ口©",
+    "▣": "□ㅁ口",
     "【": "[({",
     "】": "])}",
 }
@@ -88,9 +91,10 @@ TRIANGLE_BASE = 0.9  # 밑변은 폭의 이 몫보다 길다. "A"는 두 발뿐�
 TRIANGLE_SIDES = 0.4  # 가운데 높이에서 두 변은 폭의 이 몫보다 벌어져 있다. "ㅗ"는 한 줄기다
 TRIANGLE_AREA = 0.7  # 둘러싼 네모에서 삼각형의 몫. 흐린 스캔은 꼭대기가 뭉툭해 절반보다 크다
 TURNS = 16  # 동그라미는 가운데에서 이만큼으로 나눈 모든 방향에 획이 있다
-BULLETS = "○◎□■"
+BULLETS = "○◎□■☑☒▣"
 # 기호의 높이. 자리 높이의 배수. "아"의 ㅇ, "마"의 ㅁ은 이보다 작다. ■는 작아도 글자가 아니다
-SYMBOL_TALL = {"○": (0.5, 1.2), "◎": (0.5, 1.2), "□": (0.5, 1.2), "■": (0.2, 1.2)}
+SYMBOL_TALL = dict.fromkeys("○◎□☑☒▣", (0.5, 1.2)) | {"■": (0.2, 1.2)}
+FRAME_SIDE = 0.6  # 네모의 변은 이어진 잉크 폭의 이 몫보다 길다
 CORNER_BAR = 0.8  # 「의 두 획은 폭과 높이의 이 몫보다 길게 이어진다
 TRIM = 0.8  # 찾은 자리는 위아래가 헐렁하다. 줄이지 않으면 작은 마침표를 놓친다
 MARGIN = 0.15  # 줄 끝의 마침표가 잘리지 않게 양옆으로 넓힌다 (자리 높이의 배수)
@@ -584,7 +588,7 @@ def _drawn(ink: np.ndarray) -> Iterator[Symbol]:
 
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     w, h = stats[:, 2], stats[:, 3]
-    likely = (h >= SYMBOL_SMALL) & (w >= 0.25 * h) & (w <= 1.5 * h) & (h <= SYMBOL_LARGE)
+    likely = (h >= SYMBOL_SMALL) & (w >= 0.25 * h) & (w <= 2.5 * h) & (h <= SYMBOL_LARGE)
     for n in likely.nonzero()[0]:
         x, y, w, h = stats[n, :4].tolist()
         shape = labels[y : y + h, x : x + w] == n
@@ -592,6 +596,11 @@ def _drawn(ink: np.ndarray) -> Iterator[Symbol]:
         text = _triangle(shape) or _ring(shape, inside) or _square(shape, inside)
         if text := text or _corner(shape) or _bracket(shape):
             yield Symbol(text, x + w / 2, y + h / 2, w, h)
+        else:
+            for left, top, w, h in _frames(shape):
+                part = slice(top, top + h), slice(left, left + w)
+                if (text := _square(shape[part], inside[part])) and text in "☑☒":
+                    yield Symbol(text, x + left + w / 2, y + top + h / 2, w, h)
 
 
 def _triangle(shape: np.ndarray) -> str | None:
@@ -602,7 +611,7 @@ def _triangle(shape: np.ndarray) -> str | None:
     h, w = shape.shape
     middle = shape[h // 3 : h * 2 // 3].any(0).nonzero()[0]
     if (
-        w < 0.8 * h
+        not 0.8 * h <= w <= 1.5 * h
         or shape[-max(2, h // 6) :].any(0).mean() < TRIANGLE_BASE
         or np.ptp(middle) < TRIANGLE_SIDES * w
     ):
@@ -659,8 +668,31 @@ def _corner(shape: np.ndarray) -> str | None:
     return None
 
 
+def _frames(shape: np.ndarray) -> Iterator[tuple[int, int, int, int]]:
+    """긴 가로획 둘과 세로획 둘이 두른 네모들 (왼쪽, 위, 폭, 높이). 손으로 한 표시는 칸 밖으로
+    삐져나와 칸과 이어진다"""
+    import cv2
+    import numpy as np
+
+    image, long = shape.astype(np.uint8), round(FRAME_SIDE * min(shape.shape))
+    across = cv2.morphologyEx(image, cv2.MORPH_OPEN, np.ones((1, long), np.uint8))
+    down = cv2.morphologyEx(image, cv2.MORPH_OPEN, np.ones((long, 1), np.uint8))
+    rows, columns = _runs(across.any(1)), _runs(down.any(0))
+    for (top, _), (_, bottom) in combinations(rows, 2):
+        for (left, _), (_, right) in combinations(columns, 2):
+            yield left, top, right - left, bottom - top
+
+
+def _runs(line: np.ndarray) -> list[tuple[int, int]]:
+    """참이 이어진 구간마다 (시작, 끝)"""
+    import numpy as np
+
+    edges = np.diff(np.concatenate([[False], line, [False]]).astype(int)).nonzero()[0]
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True))
+
+
 def _square(shape: np.ndarray, ink: np.ndarray) -> str | None:
-    """네 변이 이어진 네모. ink: 그 자리의 모든 잉크. 표시한 칸처럼 안에 무엇이 들었으면 아니다"""
+    """네 변이 이어진 네모. ink: 그 자리의 모든 잉크"""
     h, w = shape.shape
     side = max(2, h // 8)
     sides = (
@@ -673,7 +705,33 @@ def _square(shape: np.ndarray, ink: np.ndarray) -> str | None:
         return None
     if shape.mean() > 0.9:
         return "■"
-    return None if ink[h // 4 : h * 3 // 4, w // 4 : w * 3 // 4].any() else "□"
+    if not ink[h // 4 : h * 3 // 4, w // 4 : w * 3 // 4].any():
+        return "□"
+    return _tick(ink[h // 6 : h - h // 6, w // 6 : w - w // 6])
+
+
+def _tick(ink: np.ndarray) -> str | None:
+    """칸 안의 표시. ☒는 "아님"일 수 있으므로 ☑와 가른다. Ⅲ 같은 글자나 범례의 무늬는 아니다"""
+    import cv2
+
+    x, y, w, h = cv2.boundingRect(ink)
+    drawn = ink[y : y + h, x : x + w]
+    if not 0.6 <= w / h <= 1.7:
+        return None
+    if drawn.mean() > 0.7:
+        return "▣"
+    top, middle, bottom = (_runs(drawn[int(h * at)]) for at in (0.15, 0.5, 0.85))
+
+    def gathered(runs: list[tuple[int, int]]) -> bool:
+        return len(runs) == 1 and runs[0][1] - runs[0][0] < 0.8 * w
+
+    if len(top) == len(bottom) == 2 and gathered(middle):
+        return "☒"
+    if not gathered(bottom):
+        return None
+    # "V"와 "✓"는 아래에서 한 획으로 모이고, 위에서 갈라지거나 오른쪽으로 뻗는다
+    forked = sum(len(_runs(row)) == 2 for row in drawn[: h // 2]) >= h / 4
+    return "☑" if forked or (top and sum(top[-1]) - sum(bottom[0]) > 0.4 * w) else None
 
 
 def _bracket(shape: np.ndarray) -> str | None:
