@@ -899,10 +899,13 @@ def _level_cells(
 
     def named(cell: Cell, group: list[Cell]) -> bool:
         """금액의 이름인지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 줄마다 떼지 않는다"""
-        lines = [row for other in group if other in figures for row in rows[other]]
-        first = min(lines, key=lambda row: boxes[row[0]].y)
-        matched = [row for row in rows[cell] if any(level(row[0], line[0]) for line in lines)]
-        if not level(rows[cell][0][0], first[0]) and len(matched) < 2:
+        lines = [row[0] for other in group if other in figures for row in rows[other]]
+        lines = [line for line in lines if cell.bottom < boxes[line].y < cell.top]
+        if not lines:
+            return False
+        first = min(lines, key=lambda line: boxes[line].y)
+        matched = [row for row in rows[cell] if any(level(row[0], line) for line in lines)]
+        if not level(rows[cell][0][0], first) and len(matched) < 2:
             return False
         if len(rows[cell]) == 1:
             return True

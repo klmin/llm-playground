@@ -877,6 +877,22 @@ def test_첫_줄이_금액보다_낮은_이름도_두_줄이_나란하면_함께
     assert budget((100, (200,), False), amounts, amounts) == [[0], [1, 4], [2, 5], [3, 6]]
 
 
+@pytest.mark.parametrize("end", [650, 850])
+def test_아래_행의_이름은_그_행의_첫_금액과_견준다(end):
+    """end가 650이면 마지막 금액 칸만 두 행을 합쳐, 위아래 행의 금액이 한 묶음이 된다"""
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    for x in (250, 450, 650):
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    cv2.line(image, (50, 260), (end, 260), 60, 2)
+    rows = (150, 200, 310, 360)
+    lines = [(150, (150, 310)), (350, rows), (550, rows), (750, rows)]
+    boxes = [Box(x, y, 100, 40) for x, ys in lines for y in ys]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), set(range(2, 14)))
+    # 한 줄 안은 나중에 왼쪽부터 놓는다
+    assert [sorted(row) for row in found] == [[0, 2, 6, 10], [3, 7, 11], [1, 4, 8, 12], [5, 9, 13]]
+
+
 def test_이름은_다른_이름이_아니라_금액과_견준다():
     image = paper(900, 500)
     cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
