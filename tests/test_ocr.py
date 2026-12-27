@@ -849,11 +849,49 @@ def test_일부만_금액인_칸은_칸마다_읽는다():
     assert ocr.reading_order(boxes, grid, set(range(6))) == [[0, 3], [1, 4], [2, 5]]
 
 
-def test_여러_행에_걸친_칸은_옆_행과_섞지_않는다():
+def test_높이가_다른_칸의_금액도_옆_칸과_줄을_맞춘다():
+    """여러 행을 합친 칸이거나, 흑백으로 스캔해 행 사이의 선이 칸마다 다르게 사라졌다"""
     amounts = (100, (150, 200, 330), True)
+    assert budget(amounts, amounts, amounts, split=260) == [[0, 3, 6], [1, 4, 7], [2, 5, 8]]
+
+
+def test_겹치는_높이의_줄만_견준다():
+    upper = (100, (130, 180, 230), True)
+    found = budget((100, (130, 330), True), upper, upper, split=280)
+    assert found == [[0, 2, 5], [3, 6], [4, 7], [1]]
+    # 겹치는 높이에 견줄 줄이 없다
     upper = (100, (150, 200), True)
-    found = budget(amounts, upper, upper, split=260)
-    assert found == [[0], [1], [2], [3, 5], [4, 6]]
+    assert budget((100, (310, 360), True), upper, upper, split=260) == [[0], [1], [2, 4], [3, 5]]
+
+
+def test_줄이_어긋난_금액은_묶지_않는다():
+    amounts, sparse = (100, (150, 200, 330), True), (100, (150, 330), True)
+    assert budget(amounts, sparse, sparse) == [[0, 3, 5], [1], [2, 4, 6]]  # 빈 줄은 괜찮다
+    middle = (100, (175, 330), True)
+    assert budget(amounts, middle, middle) == [[0], [1], [2], [3, 5], [4, 6]]
+
+
+def test_첫_줄이_금액보다_낮은_이름도_두_줄이_나란하면_함께_읽는다():
+    amounts = (100, ROWS, True)
+    assert budget((100, (200, 250), False), amounts, amounts) == [[2, 5], [0, 3, 6], [1, 4, 7]]
+    assert budget((100, (200,), False), amounts, amounts) == [[0], [1, 4], [2, 5], [3, 6]]
+
+
+def test_이름은_다른_이름이_아니라_금액과_견준다():
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    for x in (250, 450, 650):
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    lines = [(150, (150, 200, 300, 360)), (350, (300, 360)), (550, (150, 200)), (750, (150, 200))]
+    boxes = [Box(x, y, 100, 40) for x, rows in lines for y in rows]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), {6, 7, 8, 9})
+    assert found == [[0, 6, 8], [1, 7, 9], [2], [3], [4], [5]]
+
+
+def test_이름이_여러_행에_걸치면_행들을_함께_읽는다():
+    rows = (150, 200, 310, 360)
+    found = budget((100, rows, False), (100, rows, True), (100, rows, True), split=260)
+    assert found == [[0, 4, 8], [1, 5, 9], [2, 6, 10], [3, 7, 11]]
 
 
 @pytest.mark.parametrize(
@@ -909,6 +947,20 @@ def test_테두리가_끊긴_삼각형도_찾는다():
     image = paper(200, 200)
     triangle(image, 45, 110)
     image[98:103, 47:60] = 240  # 오른쪽 변이 끊겼다
+    assert marked(image, *FOUR) == "△400"
+
+
+def test_밑변이_점점이_끊긴_삼각형도_찾는다():
+    image = paper(200, 200)
+    triangle(image, 45, 110)
+    image[108:112, 38:54:4] = image[108:112, 39:54:4] = 240  # 흑백 두 색으로 스캔했다
+    assert marked(image, *FOUR) == "△400"
+
+
+def test_이으면_옆_글자와_붙는_삼각형도_찾는다():
+    image = paper(200, 200)
+    triangle(image, 45, 110)
+    image[80:112, 58:62] = 20  # 3픽셀 떨어진 획
     assert marked(image, *FOUR) == "△400"
 
 

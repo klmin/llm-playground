@@ -501,7 +501,18 @@ def _triangles(image: np.ndarray) -> list[tuple[str, float, float, int, int]]:
     import cv2
     import numpy as np
 
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(_ink(image))
+    ink = _ink(image)
+    # 흑백 두 색으로 스캔하면 변이 점점이 끊긴다. 이으면 옆 글자와 붙기도 하므로 둘 다 본다
+    healed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    return _upward(ink) + _upward(healed)
+
+
+def _upward(ink: np.ndarray) -> list[tuple[str, float, float, int, int]]:
+    """이어진 잉크 가운데 위를 보는 삼각형"""
+    import cv2
+    import numpy as np
+
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     w, h = stats[:, 2], stats[:, 3]
     likely = (h >= TRIANGLE_SMALL) & (w >= 0.8 * h) & (w <= 1.5 * h)
     found = []
@@ -861,15 +872,39 @@ def _level_cells(
     """함께 줄마다 읽을 칸끼리. 예산서는 한 칸에 금액을 여러 줄 적고 옆 칸의 같은 높이에 견줄 금액을
     적으므로, 칸마다 읽으면 어느 줄의 금액인지 알 수 없다. 나머지 칸은 하나씩 읽는다"""
     rows = {cell: _rows(boxes, cells[cell]) for cell in table}
-    listed = {
-        cell
-        for cell in table
-        if len(rows[cell]) > 1 and all(any(i in amounts for i in row) for row in rows[cell])
-    }
+    figures = [cell for cell in table if all(any(i in amounts for i in r) for r in rows[cell])]
 
-    def level(cell: Cell) -> bool:
-        """줄마다 떼어 읽어도 되는지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 떼지 않는다"""
-        if cell in listed or len(rows[cell]) == 1:
+    def level(a: int, b: int) -> bool:
+        return abs(boxes[a].y - boxes[b].y) < SAME_ROW * min(boxes[a].height, boxes[b].height)
+
+    def paired(a: Cell, b: Cell) -> bool:
+        """높이가 겹치는 곳의 줄이 모두 나란한지"""
+        low, high = max(a.bottom, b.bottom), min(a.top, b.top)
+        few, many = sorted(
+            ([row[0] for row in rows[c] if low < boxes[row[0]].y < high] for c in (a, b)), key=len
+        )
+        return bool(few) and all(any(level(i, j) for j in many) for i in few)
+
+    def joined(groups: list[list[Cell]], cell: Cell, near: list[list[Cell]]) -> list[list[Cell]]:
+        """칸이 걸친 묶음들을 하나로"""
+        rest = [group for group in groups if group not in near]
+        return [*rest, [*(other for group in near for other in group), cell]]
+
+    # 여러 행을 합쳤거나 스캔에서 행 사이의 선이 사라진 칸은 옆 칸들과 높이가 다르다
+    groups: list[list[Cell]] = []
+    for cell in figures:
+        near = [group for group in groups if any(paired(cell, other) for other in group)]
+        groups = joined(groups, cell, near)
+    groups = [group for group in groups if sum(len(rows[cell]) > 1 for cell in group) > 1]
+
+    def named(cell: Cell, group: list[Cell]) -> bool:
+        """금액의 이름인지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 줄마다 떼지 않는다"""
+        lines = [row for other in group if other in figures for row in rows[other]]
+        first = min(lines, key=lambda row: boxes[row[0]].y)
+        matched = [row for row in rows[cell] if any(level(row[0], line[0]) for line in lines)]
+        if not level(rows[cell][0][0], first[0]) and len(matched) < 2:
+            return False
+        if len(rows[cell]) == 1:
             return True
         widths = [sum(boxes[i].width for i in row) for row in rows[cell]]
         upright = all(
@@ -878,22 +913,14 @@ def _level_cells(
         )
         return not upright and max(widths[:-1]) < CELL_FULL * (cell.right - cell.left)
 
-    def beside(a: Cell, b: Cell) -> bool:
-        top, other = boxes[rows[a][0][0]], boxes[rows[b][0][0]]
-        return abs(a.top - b.top) <= RULE_SNAP and abs(top.y - other.y) < SAME_ROW * min(
-            top.height, other.height
-        )
-
-    groups: list[list[Cell]] = []
     for cell in table:
-        if groups and beside(groups[-1][-1], cell) and level(groups[-1][-1]) and level(cell):
-            groups[-1].append(cell)
-        else:
-            groups.append([cell])
+        if cell not in figures and (near := [group for group in groups if named(cell, group)]):
+            groups = joined(groups, cell, near)
+    together = {cell: sorted(group, key=table.index) for group in groups for cell in group}
     return [
-        part
-        for group in groups
-        for part in ([group] if len(listed.intersection(group)) > 1 else [[c] for c in group])
+        together.get(cell, [cell])
+        for cell in table
+        if cell not in together or cell == together[cell][0]
     ]
 
 
