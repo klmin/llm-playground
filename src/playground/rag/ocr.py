@@ -71,6 +71,10 @@ LOOKALIKES = {
     "◎": "0OoCcQ©ㅇ°•9",
     "「": "[|('‘`{1ㄷ",
     "」": "]|)'’`}ㅣlI,.",
+    "□": "ㅁ口0OD",
+    "■": ".,·•!|",
+    "【": "[({",
+    "】": "])}",
 }
 # 옆에 붙어 있으면 기호가 아니라 글자다. "RNA", "Δn", "100", "O-H"
 BESIDE = {"△": "[A-Za-z]", "▲": "[A-Za-z]", "○": "[A-Za-z0-9-]", "◎": "[A-Za-z0-9-]"}
@@ -83,9 +87,10 @@ SYMBOL_LARGE = 200  # 이보다 높으면 표나 그림이다. 큰 조각은 보
 TRIANGLE_BASE = 0.9  # 밑변은 폭의 이 몫보다 길다. "A"는 두 발뿐이다
 TRIANGLE_SIDES = 0.4  # 가운데 높이에서 두 변은 폭의 이 몫보다 벌어져 있다. "ㅗ"는 한 줄기다
 TRIANGLE_AREA = 0.7  # 둘러싼 네모에서 삼각형의 몫. 흐린 스캔은 꼭대기가 뭉툭해 절반보다 크다
-RING_TALL = 0.5, 1.2  # ○의 높이. 자리 높이의 배수. "아"나 ㉠ 안의 ㅇ은 이보다 작다
 TURNS = 16  # 동그라미는 가운데에서 이만큼으로 나눈 모든 방향에 획이 있다
-RINGS = "○◎"
+BULLETS = "○◎□■"
+# 기호의 높이. 자리 높이의 배수. "아"의 ㅇ, "마"의 ㅁ은 이보다 작다. ■는 작아도 글자가 아니다
+SYMBOL_TALL = {"○": (0.5, 1.2), "◎": (0.5, 1.2), "□": (0.5, 1.2), "■": (0.2, 1.2)}
 CORNER_BAR = 0.8  # 「의 두 획은 폭과 높이의 이 몫보다 길게 이어진다
 TRIM = 0.8  # 찾은 자리는 위아래가 헐렁하다. 줄이지 않으면 작은 마침표를 놓친다
 MARGIN = 0.15  # 줄 끝의 마침표가 잘리지 않게 양옆으로 넓힌다 (자리 높이의 배수)
@@ -509,25 +514,38 @@ def mark_symbols(
     """모델이 모르는 기호를 그림에서 찾아 넣는다. 예산서의 △는 감소를 뜻하므로 "△400"이 "400"이
     되면 뜻이 뒤집히고, 법 이름을 묶는 「」는 "[건축법|"이 되며, 글머리의 ○는 옆 글에 "0"으로
     붙는다. 모델이 비워 두었거나 비슷한 글자로 읽은 자리만 바꾼다"""
-    symbols = _symbols(_ink(image))
-    marked = []
-    for box, chars in found:
-        for symbol in symbols:
+    marked = list(found)
+    for symbol in _symbols(_ink(image)):
+        for n in _places([box for box, _ in found], symbol):
+            box, chars = marked[n]
             # 모델이 아무것도 못 읽은 자리의 삼각형은 장식이나 화살표다
-            if (chars or symbol.text in RINGS) and _fits(box, symbol):
-                chars = _put(chars, symbol, box.height)
-        marked.append((box, chars))
+            if chars or symbol.text in BULLETS:
+                marked[n] = (_reaching(box, symbol), _put(chars, symbol, box.height))
     return marked
 
 
+def _places(boxes: list[Box], symbol: Symbol) -> list[int]:
+    """기호가 든 자리들. 자리 찾기가 글머리 기호를 떼어 놓았으면 바로 오른쪽의 가장 가까운 자리"""
+    level = [n for n, box in enumerate(boxes) if abs(symbol.y - box.y) < box.height / 2]
+    held = [n for n in level if _left(boxes[n]) <= symbol.x <= _right(boxes[n])]
+    if held or symbol.text not in BULLETS:
+        return [n for n in held if _fits(boxes[n], symbol)]
+    gaps = [(_left(boxes[n]) - symbol.x, n) for n in level if _fits(boxes[n], symbol)]
+    return [n for gap, n in sorted(gaps) if 0 < gap < boxes[n].height][:1]
+
+
 def _fits(box: Box, symbol: Symbol) -> bool:
-    """줄 안에 글자만 하게 놓인 기호인지"""
-    least, most = RING_TALL if symbol.text in RINGS else (0, 1)
-    return (
-        _left(box) <= symbol.x <= _right(box)
-        and abs(symbol.y - box.y) < box.height / 2
-        and least * box.height <= symbol.height <= most * box.height
-    )
+    """줄의 글자만 한 기호인지"""
+    least, most = SYMBOL_TALL.get(symbol.text, (0, 1))
+    return least * box.height <= symbol.height <= most * box.height
+
+
+def _reaching(box: Box, symbol: Symbol) -> Box:
+    """왼쪽 밖의 기호까지 넓힌 자리"""
+    if symbol.x >= _left(box):
+        return box
+    left, right = symbol.x - symbol.width / 2, _right(box)
+    return replace(box, x=(left + right) / 2, width=right - left)
 
 
 def _put(chars: list[Char], symbol: Symbol, size: float) -> list[Char]:
@@ -535,13 +553,16 @@ def _put(chars: list[Char], symbol: Symbol, size: float) -> list[Char]:
     alike = LOOKALIKES[symbol.text]
     here = max(symbol.width / 2, SYMBOL_HERE * size)
     rest = [c for c in chars if c.text not in alike or abs(c.x - symbol.x) >= here]
-    if len(chars) - len(rest) > 1:  # 흐려서 붙은 "('"
+    read = [c.text for c in chars if c not in rest]  # 모델이 기호 대신 읽은 글자
+    if len(read) > 1:  # 흐려서 붙은 "('"
         return chars
     before = [c for c in rest if c.x < symbol.x]
     after = [c for c in rest if c.x >= symbol.x]
     for char in (*before[-1:], *after[:1]):
         gap = abs(char.x - symbol.x)
-        stroke = gap < SYMBOL_ALONE * size and (char.text.isalnum() or gap < symbol.width / 2)
+        # 모델도 꺾쇠로 읽었으면 바짝 붙은 옆 글자의 획이 아니다
+        near = gap < SYMBOL_ALONE * size and char.text.isalnum() and read not in (["["], ["]"])
+        stroke = near or gap < symbol.width / 2
         beside = re.match(BESIDE.get(symbol.text, "(?!)"), char.text)
         if stroke or (beside and gap < SYMBOL_BESIDE * size):
             return chars
@@ -563,11 +584,13 @@ def _drawn(ink: np.ndarray) -> Iterator[Symbol]:
 
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     w, h = stats[:, 2], stats[:, 3]
-    likely = (h >= SYMBOL_SMALL) & (w >= 0.4 * h) & (w <= 1.5 * h) & (h <= SYMBOL_LARGE)
+    likely = (h >= SYMBOL_SMALL) & (w >= 0.25 * h) & (w <= 1.5 * h) & (h <= SYMBOL_LARGE)
     for n in likely.nonzero()[0]:
         x, y, w, h = stats[n, :4].tolist()
         shape = labels[y : y + h, x : x + w] == n
-        if text := _triangle(shape) or _ring(shape, ink[y : y + h, x : x + w]) or _corner(shape):
+        inside = ink[y : y + h, x : x + w]
+        text = _triangle(shape) or _ring(shape, inside) or _square(shape, inside)
+        if text := text or _corner(shape) or _bracket(shape):
             yield Symbol(text, x + w / 2, y + h / 2, w, h)
 
 
@@ -619,6 +642,8 @@ def _around_middle(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
 def _corner(shape: np.ndarray) -> str | None:
     """「와, 반 바퀴 돌리면 같은 」"""
     h, w = shape.shape
+    if w < 0.4 * h:
+        return None
     bar = max(2, h // 6)
     for text, turned in (("「", shape), ("」", shape[::-1, ::-1])):
         across, down = turned[:bar].any(0), turned[:, : min(bar, max(2, w // 2))].any(1)
@@ -630,6 +655,37 @@ def _corner(shape: np.ndarray) -> str | None:
             and not inside.any()
             and foot <= stem + max(1, stem // 3)
         ):
+            return text
+    return None
+
+
+def _square(shape: np.ndarray, ink: np.ndarray) -> str | None:
+    """네 변이 이어진 네모. ink: 그 자리의 모든 잉크. 표시한 칸처럼 안에 무엇이 들었으면 아니다"""
+    h, w = shape.shape
+    side = max(2, h // 8)
+    sides = (
+        shape[:side].any(0),
+        shape[-side:].any(0),
+        shape[:, :side].any(1),
+        shape[:, -side:].any(1),
+    )
+    if not 0.8 <= w / h <= 1.25 or min(edge.mean() for edge in sides) < 0.9:
+        return None
+    if shape.mean() > 0.9:
+        return "■"
+    return None if ink[h // 4 : h * 3 // 4, w // 4 : w * 3 // 4].any() else "□"
+
+
+def _bracket(shape: np.ndarray) -> str | None:
+    """바깥쪽이 곧고 안쪽이 둥글게 파인 【와, 뒤집으면 같은 】"""
+    h, w = shape.shape
+    for text, turned in (("【", shape), ("】", shape[:, ::-1])):
+        widths = turned.sum(1)
+        ends = w - turned[:, ::-1].argmax(1)
+        solid = (ends - widths <= max(1, w // 8)).all()  # 바깥쪽은 한두 픽셀 번진다
+        upper, middle, lower = widths[[h // 6, h // 2, -1 - h // 6]] / w
+        # "["는 획이 꺾이자마자 가늘어지고, "D"는 가운데가 넓다
+        if solid and middle < min(upper, lower) and upper + lower >= 1.25:
             return text
     return None
 
@@ -705,7 +761,7 @@ def spaced(text: Text, tight: float = TIGHT) -> list[Glyph]:
 
 def _extra(before: str, after: str) -> float:
     """두 글자 사이에서 더 비어 있어야 하는 폭"""
-    if before == "「" or after == "」":  # 글자만큼 넓게 그리는 글꼴은 안쪽이 비어 있다
+    if before in "「【" or after in "」】":  # 글자만큼 넓게 그리는 글꼴은 안쪽이 비어 있다
         return math.inf
     ones = ONE_GAP * (before + after).count("1")
     if not before.isdigit():
