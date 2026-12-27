@@ -172,3 +172,23 @@ def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다(caplo
     assert kind == "error"
     assert data["message"] == "에이전트 실행 중 오류가 났습니다 (RuntimeError)"
     assert "sk-ant" not in data["message"]
+
+
+def test_채팅_화면은_토큰_없이_열리고_바깥과_통하지_않는다():
+    async def make_graph(stack):
+        return None
+
+    with TestClient(api.create_app(make_graph, auth_key="k" * 32)) as client:
+        page = client.get("/")
+        assert client.post("/runs", json={"question": "?"}).status_code == 401
+    assert page.status_code == 200
+    assert page.headers["content-type"] == "text/html; charset=utf-8"
+    policy = page.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "connect-src 'self'" in policy
+    assert "frame-ancestors 'none'" in policy  # 다른 사이트가 품어 승인 버튼을 누르게 하지 못한다
+
+
+def test_채팅_화면은_받은_글을_HTML로_넣지_않는다():
+    page = api.CHAT_PAGE.read_text(encoding="utf-8")
+    for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert unsafe not in page
