@@ -75,6 +75,9 @@ def test_숫자_뒤의_한글은_벌어져_있어도_붙이고_한글_뒤의_숫
         return "".join(glyph.text for glyph in ocr.spaced(text))
 
     assert [read("3개", 0.35), read("전3", 0.35), read("5이", 0.5)] == ["3개", "전 3", "5 이"]
+    # 낫표 안쪽은 글꼴 때문에 벌어져 있다
+    assert [read("「법", 0.6), read("법」", 0.6)] == ["「법", "법」"]
+    assert [read("」제", 0.6), read("은「", 0.6)] == ["」 제", "은 「"]
 
 
 def test_밑줄이_지나가도_띄어쓰기를_살린다():
@@ -1077,7 +1080,7 @@ def triangle(image, x, y, size=20, solid=False):
 def marked(image, *chars):
     """가운데가 (100, 100)인 자리에서 (글자, 가로 자리)들로 읽은 줄에 삼각형을 넣은 글"""
     line = (Box(100, 100, 160, 40), [Char(text, x) for text, x in chars])
-    [(_, found)] = ocr.mark_triangles(image, [line])
+    [(_, found)] = ocr.mark_symbols(image, [line])
     return "".join(char.text for char in found)
 
 
@@ -1124,6 +1127,153 @@ def test_이으면_옆_글자와_붙는_삼각형도_찾는다():
     triangle(image, 45, 110)
     image[80:112, 58:62] = 20  # 3픽셀 떨어진 획
     assert marked(image, *FOUR) == "△400"
+
+
+def ring(image, x, y=100, size=24, squeeze=1.0, thick=2):
+    cv2.ellipse(image, (x, y), (round(size * squeeze / 2), size // 2), 0, 0, 360, 20, thick)
+
+
+def corner(image, x, y=100, width=10, height=18, close=False, thick=2):
+    """「. close면 ">"처럼 반 바퀴 돌린 」"""
+    left, right, top, bottom = x - width // 2, x + width // 2, y - height // 2, y + height // 2
+    points = [(right, top), (left, top), (left, bottom)]
+    if close:
+        points = [(left, bottom), (right, bottom), (right, top)]
+    cv2.polylines(image, [np.array(points)], False, 20, thick)
+
+
+KOREAN = (("가", 75), ("나", 100), ("다", 125))
+
+
+@pytest.mark.parametrize("wrong", ["", "0", "O", "ㅇ", "©"])
+def test_동그라미를_그림에서_찾아_넣는다(wrong):
+    image = paper(200, 200)
+    ring(image, 45)
+    assert marked(image, *([(wrong, 46)] if wrong else []), *KOREAN) == "○가나다"
+
+
+def test_글자인_동그라미는_그대로_둔다():
+    def left(*chars, **drawn):
+        image = paper(200, 200)
+        ring(image, 45, **drawn)
+        return marked(image, *chars)
+
+    assert left(("0", 46), ("0", 70)) == "00"  # 금액
+    assert left(("O", 46), ("-", 65), ("H", 80)) == "O-H"
+    assert left(("0", 46), *KOREAN, squeeze=0.7) == "0가나다"  # 숫자 0은 홀쭉하다
+    assert left(("이", 52), *KOREAN) == "이가나다"  # 옆 글자의 획
+    assert left(*KOREAN, size=14) == "가나다"  # 받침 없는 글자의 ㅇ만큼 작다
+    assert left(*KOREAN, size=60) == "가나다"  # 줄보다 큰 그림
+    assert left(*KOREAN, y=150) == "가나다"  # 다른 줄
+
+
+def test_겹동그라미는_안쪽_고리가_있다():
+    image = paper(200, 200)
+    ring(image, 45, size=30)
+    ring(image, 45, size=20)
+    assert marked(image, ("©", 46), *KOREAN) == "◎가나다"
+
+
+def test_모델이_아무것도_못_읽은_자리에는_동그라미만_넣는다():
+    image = paper(200, 200)
+    ring(image, 100)
+    assert marked(image) == "○"
+    image = paper(200, 200)
+    triangle(image, 100, 110)
+    assert marked(image) == ""  # 그림의 화살표
+
+
+def test_흐려서_붙은_두_글자는_한_기호로_바꾸지_않는다():
+    image = paper(200, 200)
+    corner(image, 52)
+    assert marked(image, ("(", 50), ("'", 54), *KOREAN) == "('가나다"
+
+
+def test_끊긴_획도_이어서_본다():
+    image = paper(200, 200)
+    corner(image, 52, height=24)
+    image[99:101, 40:60] = 240  # 두 조각이 되어 앞 조각만으로는 낫표가 아니다
+    image[90:92, 40:60] = 240
+    assert marked(image, ("[", 53), *KOREAN) == "「가나다"
+
+
+def test_속이_비지_않은_동그라미와_네모는_넣지_않는다():
+    image = paper(200, 200)
+    ring(image, 45)
+    cv2.line(image, (42, 97), (48, 97), 20, 2)  # ㉠
+    assert marked(image, *KOREAN) == "가나다"
+    image = paper(200, 200)
+    ring(image, 45, thick=-1)
+    assert marked(image, *KOREAN) == "가나다"
+    image = paper(200, 200)
+    cv2.rectangle(image, (34, 88), (56, 112), 20, 2)
+    assert marked(image, *KOREAN) == "가나다"
+    image = paper(200, 200)
+    cv2.ellipse(image, (45, 100), (12, 12), 0, 30, 330, 20, 2)  # C
+    assert marked(image, *KOREAN) == "가나다"
+
+
+@pytest.mark.parametrize(("start", "end"), [("[", "|"), ("‘", ","), ("(", "ㅣ"), ("", "")])
+def test_낫표를_그림에서_찾아_넣는다(start, end):
+    image = paper(200, 200)
+    corner(image, 52, y=94)
+    corner(image, 148, y=106, close=True)
+    chars = [(start, 53), *KOREAN, (end, 147)]
+    assert marked(image, *[(text, x) for text, x in chars if text]) == "「가나다」"
+    # 바로 뒤에 숫자나 로마자가 와도 된다
+    assert marked(image, (start or "[", 53), ("2", 70), ("A", 90), (end or "]", 147)) == "「2A」"
+
+
+def test_기호와_글자_사이의_거리():
+    image = paper(200, 200)
+    corner(image, 52)
+    assert marked(image, ("[", 60), *KOREAN) == "「가나다"  # 모델이 준 자리는 조금 어긋난다
+    assert marked(image, ("·", 40), ("[", 53), *KOREAN) == "·「가나다"  # 부호는 붙어 있어도 된다
+    image = paper(200, 200)
+    ring(image, 45, size=44)
+    assert marked(image, ("O", 46), ("A", 100), ("안", 125)) == "○A안"  # 띄어 쓴 로마자
+
+
+@pytest.mark.parametrize(
+    "strokes",
+    [
+        [((47, 90), (47, 110)), ((47, 90), (57, 90)), ((47, 109), (51, 109))],  # 발이 짧은 "["
+        [((47, 90), (47, 110)), ((47, 94), (58, 94))],  # "ト"
+        [((47, 90), (60, 90)), ((51, 90), (51, 110))],  # 세로획이 안쪽인 "ㅜ"
+    ],
+)
+def test_두_획의_자리가_다르면_낫표가_아니다(strokes):
+    image = paper(200, 200)
+    for start, end in strokes:
+        cv2.line(image, start, end, 20, 2)
+    assert marked(image, ("[", 53), *KOREAN) == "[가나다"
+
+
+def test_획이_조금_기울거나_이지러진_낫표():
+    image = paper(200, 200)
+    cv2.line(image, (47, 90), (47, 112), 20, 2)
+    cv2.line(image, (47, 90), (58, 93), 20, 2)
+    assert marked(image, ("[", 53), *KOREAN) == "「가나다"
+
+
+def test_낫표를_닮은_획은_그대로_둔다():
+    image = paper(200, 200)
+    corner(image, 52)
+    cv2.line(image, (47, 109), (57, 109), 20, 2)  # 진짜 "["
+    assert marked(image, ("[", 53), *KOREAN) == "[가나다"
+    image = paper(200, 200)
+    corner(image, 52)
+    cv2.line(image, (47, 100), (57, 100), 20, 2)  # "F"
+    assert marked(image, ("(", 53), *KOREAN) == "(가나다"
+    image = paper(200, 200)
+    corner(image, 52, width=5, height=18)  # 세로획의 삐침
+    assert marked(image, ("|", 53), *KOREAN) == "|가나다"
+    image = paper(200, 200)
+    corner(image, 52)
+    assert marked(image, ("r", 53), *KOREAN) == "r가나다"  # 후보가 아닌 글자로 읽었다
+    image = paper(200, 200)
+    corner(image, 90, close=True)  # 받침이 있는 글꼴의 "1"
+    assert marked(image, ("2", 50), ("0", 70), ("1", 91), ("9", 110)) == "2019"
 
 
 @pytest.mark.parametrize(
