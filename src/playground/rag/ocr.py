@@ -62,6 +62,8 @@ STACKED_MIN = 0.6  # 글자 하나의 높이는 자리 폭의 이 배를 넘는�
 REC_HEIGHT = 48
 REC_SCORE = 0.5  # 글자 확률의 평균이 이보다 낮은 자리는 글이 아니라 그림이나 얼룩이다
 SURE = 0.8  # 글자 확률이 이보다 낮은 쪽은 돌아갔을 수 있다. 바로 선 쪽은 0.95, 돌아간 쪽은 0.5쯤
+UNSURE = 0.9  # 글자 확률이 이보다 낮은 줄은 흐리게 해서 다시 읽는다
+SOFT = 0.045  # 흐리게 하는 정도(표준편차). 줄 높이의 배수
 SAMPLE = 8  # 어느 쪽이 위인지 볼 때 읽는 줄. 긴 것부터
 # 모델이 모르는 기호와 그 대신 내는 글자
 LOOKALIKES = {
@@ -182,7 +184,7 @@ def pages(path: Path, numbers: Sequence[int]) -> Iterator[list[Line]]:
 def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     """흑백 쪽 그림의 줄들. scale: 1포인트의 픽셀 수"""
     image, found = upright(image)
-    found = mark_symbols(image, unstack(image, found))
+    found = mark_symbols(image, reread(image, unstack(image, found)))
     lines = [(box, chars) for box, chars in found if chars]
     texts = [
         measure(image, box, chars, size)
@@ -454,6 +456,23 @@ def recognize(image: np.ndarray, boxes: list[Box]) -> list[list[Char]]:
         found = _decode(steps, models.chars)
         texts.append([Char(text, left + center * step, sure) for text, center, sure in found])
     return texts
+
+
+def reread(image: np.ndarray, found: list[tuple[Box, list[Char]]]) -> list[tuple[Box, list[Char]]]:
+    """자신 없게 읽은 줄은 흐리게 해서 다시 읽고 더 확실한 쪽을 쓴다. 여러 번 복사한 문서의 끊긴
+    획은 이어지고 번진 획의 거친 가장자리와 티끌은 옅어진다"""
+    import cv2
+
+    unsure = [n for n, line in enumerate(found) if _sureness([line]) < UNSURE]
+    if not unsure:
+        return found
+    soft = cv2.GaussianBlur(image, (0, 0), SOFT * median(box.height for box, _ in found))
+    boxes = [found[n][0] for n in unsure]
+    again = dict(zip(unsure, zip(boxes, recognize(soft, boxes), strict=True), strict=True))
+    return [
+        max(line, again.get(n, line), key=lambda line: _sureness([line]))
+        for n, line in enumerate(found)
+    ]
 
 
 def unstack(image: np.ndarray, found: list[tuple[Box, list[Char]]]) -> list[tuple[Box, list[Char]]]:

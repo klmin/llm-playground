@@ -331,6 +331,62 @@ def test_바로_섰지만_흐린_쪽은_그대로_둔다(directions):
     assert ocr.upright(page)[1] == [] and len(read) == 1  # 빈 쪽은 돌려 보지 않는다
 
 
+def rereading(monkeypatch, again):
+    """줄마다 (글, 확률)로 읽은 쪽을 다시 읽는다. again: 다시 읽은 (글, 확률). None은 글이 아니다"""
+    asked = []
+
+    def recognize(image, boxes):
+        asked.append((image, [box.y for box in boxes]))
+        return [[Char(*again[box.y])] if again[box.y] else [] for box in boxes]
+
+    def reread(image, *lines, height=40):
+        found = [
+            (Box(100, y, 160, height), [Char(text, 100, sure)] if text else [])
+            for y, text, sure in lines
+        ]
+        return ["".join(c.text for c in chars) for _, chars in ocr.reread(image, found)]
+
+    again = {y: (text, 100, sure) if text else None for y, (text, sure) in again.items()}
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    return reread, asked
+
+
+def test_자신_없게_읽은_줄만_다시_읽고_더_확실한_쪽을_쓴다(monkeypatch):
+    again = {80: ("좋", 0.85), 120: ("엉", 0.55), 160: ("새", 0.7), 200: (None, 0)}
+    reread, asked = rereading(monkeypatch, again)
+    lines = (40, "확", 0.95), (80, "나", 0.6), (120, "낫", 0.7), (160, "", 0), (200, "글", 0.6)
+    assert reread(paper(), *lines) == ["확", "좋", "낫", "새", "글"]
+    assert [heights for _, heights in asked] == [[80, 120, 160, 200]]
+
+
+def test_쪽을_읽을_때_자신_없는_줄을_다시_읽는다(monkeypatch):
+    rereading(monkeypatch, {100: ("좋", 0.85)})
+    assert read_page(monkeypatch, paper(), [(Box(100, 100, 40, 40), [Char("나", 100, 0.6)])]) == [
+        "좋"
+    ]
+
+
+def test_모두_확실하면_다시_읽지_않는다(monkeypatch):
+    reread, asked = rereading(monkeypatch, {})
+    assert reread(paper(), (40, "확", 0.95)) == ["확"]
+    assert reread(paper()) == []
+    assert not asked
+
+
+@pytest.mark.parametrize("height", [30, 90])
+def test_다시_읽을_때는_글자_크기에_맞춰_흐리게_해_끊긴_획을_잇는다(monkeypatch, height):
+    reread, asked = rereading(monkeypatch, {100: ("이", 0.9)})
+    image = np.full((400, 400), 255, np.uint8)
+    dot = height // 15
+    image[:, 200 : 200 + dot] = np.where(np.arange(400) // dot % 2, 255, 0)[:, None]  # 끊긴 세로획
+    before = image.copy()
+    reread(image, (100, "끊", 0.6), height=height)
+    [(soft, _)] = asked
+    stroke = soft[100:300, 200 + dot // 2]
+    assert np.ptp(stroke) < 130 and stroke.max() < 230 and soft[200, 200 + 5 * dot] == 255
+    assert np.array_equal(image, before)
+
+
 def test_글자_크기는_한글의_간격으로_재고_비슷하면_같은_크기로_묶는다():
     def line(text, pitch, height, shake=0.0):
         """shake: 모델이 알려 준 자리가 번갈아 어긋난 폭"""
