@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>문서에 묻기</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fbfbfa, #17181a);
+    --panel: light-dark(#ffffff, #212326);
+    --line: light-dark(#dedfdc, #383b40);
+    --text: light-dark(#1d1f21, #e8e8e6);
+    --muted: light-dark(#63686e, #a0a5ab);
+    --accent: light-dark(#1f5f8b, #8cc4ea);
+    --on-accent: light-dark(#ffffff, #10202c);
+    --mine: light-dark(#e8f0f6, #25343f);
+    --bad: light-dark(#a3271f, #f3a29b);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100dvh; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text);
+    font: 16px/1.65 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+  }
+  header, main, form { padding-inline: max(20px, 50% - 360px); }
+  header { display: flex; align-items: center; justify-content: space-between; padding-block: 12px; }
+  h1 { font-size: 1rem; margin: 0; }
+  main { flex: 1; overflow-y: auto; padding-block: 8px 24px; }
+  button, textarea, input { font: inherit; color: inherit; }
+  button {
+    padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--panel); cursor: pointer;
+  }
+  button:hover:enabled { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  #intro { padding-top: 14vh; }
+  #intro h2 { font-size: 1.5rem; margin: 0 0 4px; }
+  #intro p { margin: 0 0 20px; color: var(--muted); }
+  #intro div { display: flex; flex-wrap: wrap; gap: 8px; }
+  #intro:not(:only-child) { display: none; }
+
+  .mine {
+    width: fit-content; max-width: 85%; margin: 24px 0 16px auto; padding: 8px 14px;
+    border-radius: 14px 14px 4px 14px; background: var(--mine);
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .reply { overflow-wrap: anywhere; }
+  .reply > :first-child { margin-top: 0; }
+  .step { margin: 4px 0; color: var(--muted); font-size: .875rem; }
+  .error { color: var(--bad); }
+  .busy::after { content: "생각하는 중…"; color: var(--muted); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 50% { opacity: .4; } }
+  @media (prefers-reduced-motion: reduce) { .busy::after { animation: none; } }
+
+  .answer h3 { font-size: 1.05rem; margin: 18px 0 6px; }
+  .answer p, .answer ul, .answer ol { margin: 8px 0; }
+  .answer ul, .answer ol { padding-left: 1.4em; }
+  .answer code { padding: 1px 5px; border-radius: 4px; background: var(--mine); font-size: .9em; }
+  .answer pre { padding: 12px; border-radius: 8px; background: var(--mine); overflow-x: auto; }
+  .answer pre code { padding: 0; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; margin: 10px 0; font-size: .94rem; }
+  th, td { padding: 6px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+
+  .approval { margin: 14px 0; padding: 14px 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--panel); }
+  .approval p { margin: 0; }
+  .call { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .call > div { flex: 1 1 280px; }
+  .call button[aria-pressed=true] { background: var(--accent); color: var(--on-accent); opacity: 1; }
+
+  form { padding-block: 8px 20px; }
+  .ask { display: flex; gap: 8px; align-items: end; }
+  textarea, input {
+    flex: 1; min-width: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--panel);
+  }
+  textarea { resize: none; max-height: 30vh; field-sizing: content; }
+  .ask button { padding: 10px 18px; border-radius: 10px; }
+  #auth { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  #auth[hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>문서에 묻기</h1>
+  <button id="reset" type="button">새 대화</button>
+</header>
+<main id="log">
+  <section id="intro">
+    <h2>무엇이 궁금하세요?</h2>
+    <p>등록한 문서를 찾아보고 답합니다. 이어서 물어도 됩니다.</p>
+    <div>
+      <button type="button">연차는 며칠이야?</button>
+      <button type="button">출장비는 어떻게 정산해?</button>
+      <button type="button">연차랑 병가 규정을 비교해줘</button>
+      <button type="button">VPN 티켓을 in_progress로 바꿔줘</button>
+    </div>
+  </section>
+</main>
+<form id="form">
+  <label id="auth" hidden>토큰
+    <input id="token" type="password" autocomplete="off" placeholder="uv run auth-token kim 으로 만든 값">
+  </label>
+  <div class="ask">
+    <textarea id="question" rows="1" maxlength="2000" required autofocus
+              aria-label="질문" placeholder="질문을 입력하세요"></textarea>
+    <button id="send" class="primary">보내기</button>
+  </div>
+</form>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const log = $("log"), form = $("form"), question = $("question");
+const intro = $("intro");
+
+let run = null;        // 이어 물을 실행. null이면 다음 질문이 새 대화를 연다
+let request = null;    // 받고 있는 응답을 끊는 AbortController
+
+// 답과 도구 인자에는 문서에서 온 글이 섞인다. HTML로 읽히지 않게 늘 글자(노드)로만 넣는다
+function el(tag, className = "", ...children) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+}
+
+// 새 글을 따라 내려간다. 마지막으로 따라간 곳보다 위에 있으면 읽는 중이므로 끌어내리지 않는다
+let followed = 0;
+function follow() {
+  if (log.scrollTop < followed - 80) return;
+  log.scrollTop = log.scrollHeight;
+  followed = log.scrollTop;
+}
+
+// ---- 마크다운: 모델이 자주 쓰는 것만 ----
+
+function inline(text) {
+  return text.split(/(\*\*.+?\*\*|`[^`]+`)/).map((part) => {
+    if (/^\*\*.+\*\*$/.test(part)) return el("strong", "", part.slice(2, -2));
+    if (/^`.+`$/.test(part)) return el("code", "", part.slice(1, -1));
+    return part;
+  });
+}
+
+const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+const ITEM = /^\s*(?:[-*]|(\d+)[.)])\s+(.*)/;
+
+function markdown(text) {
+  const out = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    const heading = line.match(/^#{1,6}\s+(.*)/);
+    const item = line.match(ITEM);
+    if (!line.trim()) {
+      i++;
+    } else if (line.startsWith("```")) {
+      const code = [];
+      for (i++; i < lines.length && !lines[i].startsWith("```"); i++) code.push(lines[i]);
+      i++;
+      out.push(el("pre", "", el("code", "", code.join("\n"))));
+    } else if (heading) {
+      out.push(el("h3", "", ...inline(heading[1])));
+      i++;
+    } else if (line.includes("|") && /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1] ?? "")) {
+      const table = el("table");
+      const row = (tag, line) => el("tr", "", ...cells(line).map((c) => el(tag, "", ...inline(c))));
+      table.append(row("th", line));
+      for (i += 2; i < lines.length && lines[i].includes("|"); i++) table.append(row("td", lines[i]));
+      out.push(el("div", "table", table));
+    } else if (item) {
+      const list = el(item[1] ? "ol" : "ul");
+      if (item[1]) list.start = Number(item[1]);
+      for (let m; i < lines.length && (m = lines[i].match(ITEM)) && !m[1] === !item[1]; i++)
+        list.append(el("li", "", ...inline(m[2])));
+      out.push(list);
+    } else {
+      const p = el("p", "", ...inline(line));
+      for (i++; i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```)/.test(lines[i]) && !ITEM.test(lines[i]); i++)
+        p.append(el("br"), ...inline(lines[i]));
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+// ---- 서버와 주고받기 ----
+
+async function* events(body) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const blocks = (rest + value).split("\n\n");
+    rest = blocks.pop();
+    for (const block of blocks) {
+      const [, kind, data] = block.match(/^event: (.*)\ndata: (.*)$/);
+      yield [kind, JSON.parse(data)];
+    }
+  }
+}
+
+const step = ({ name, args: values }) =>
+  name === "search_docs" ? `문서 찾기 · ${values.query}` : `${name} · ${args(values)}`;
+
+const args = (values) => Object.entries(values)
+  .map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
+  .join(", ");
+
+function busy(on) {
+  $("send").disabled = question.disabled = on;
+  for (const button of intro.querySelectorAll("button")) button.disabled = on;
+  if (!on) question.focus();
+}
+
+// 응답 하나를 끝까지 받아 reply에 그린다. 토큰이 틀려 서버가 받지 않았으면 false
+async function receive(path, body, reply) {
+  const mine = request = new AbortController();
+  const waiting = el("div", "busy");
+  const put = (node) => { waiting.before(node); follow(); return node; };
+  const fail = (message) => put(el("p", "error", message));
+  let draft = null, ended = false, asked = false;
+  reply.append(waiting);
+  follow();
+  busy(true);
+  try {
+    const token = $("token").value.trim();
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) },
+      body: JSON.stringify(body),
+      signal: mine.signal,
+    });
+    if (!response.ok) {
+      ended = true;
+      if (response.status === 401) {
+        $("auth").hidden = false;
+        fail("토큰이 없거나 만료됐습니다. 아래에 토큰을 넣고 다시 물어보세요.");
+      } else {
+        const { detail } = await response.json().catch(() => ({}));
+        run = null;
+        fail(`${typeof detail === "string" ? detail : `요청이 실패했습니다 (${response.status})`}. 다음 질문은 새 대화로 시작합니다.`);
+      }
+      return response.status !== 401;
+    }
+    for await (const [kind, data] of events(response.body)) {
+      if (mine.signal.aborted) break;
+      if (kind === "run") {
+        run = data.run_id;
+      } else if (kind === "token") {
+        draft ??= put(el("div", "answer"));
+        draft.raw = (draft.raw ?? "") + data.text;
+        draft.replaceChildren(...markdown(draft.raw));
+        follow();
+      } else if (kind === "tool_call") {
+        draft = null;  // 도구를 부르기 전에 쓴 글은 그대로 두고, 다음 글은 새로 쓴다
+        put(el("p", "step", step(data)));
+      } else if (kind === "answer") {
+        ended = true;
+        draft ??= put(el("div", "answer"));
+        draft.replaceChildren(...markdown(data.text));
+        follow();
+      } else if (kind === "approval") {
+        ended = asked = true;
+        put(approval(data, reply));
+      } else if (kind === "error") {
+        ended = true;
+        run = null;  // 오류로 멈춘 실행에는 이어 물을 수 없다
+        fail(`${data.message}. 다음 질문은 새 대화로 시작합니다.`);
+      }
+    }
+    if (!ended && !mine.signal.aborted) throw new Error("끊김");
+  } catch (e) {
+    if (mine.signal.aborted) return true;
+    run = null;
+    fail("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요. 다음 질문은 새 대화로 시작합니다.");
+  } finally {
+    waiting.remove();
+    if (request === mine) {  // "새 대화"를 눌렀으면 화면은 이미 다음 대화의 것이다
+      request = null;
+      busy(asked);
+    }
+  }
+  return true;
+}
+
+function approval({ run_id, approval_id, calls, read }, reply) {
+  const decisions = calls.map(() => null);
+  const box = el("div", "approval", el("p", "", "실행해도 될까요?"));
+  for (const call of read) {
+    const found = call.sources?.length ? ` → ${call.sources.join(", ")}` : "";
+    box.append(el("p", "step", `앞서 한 일: ${step(call)}${found}`));
+  }
+  calls.forEach((call, n) => {
+    const row = el("div", "call", el("div", "", el("strong", "", call.name), el("p", "step", args(call.args))));
+    for (const [label, decision] of [["승인", true], ["거절", false]]) {
+      const button = el("button", "", label);
+      button.type = "button";
+      button.onclick = async () => {
+        decisions[n] = decision;
+        for (const other of row.querySelectorAll("button")) {
+          other.disabled = true;
+          other.ariaPressed = String(other === button);
+        }
+        // 호출마다 하나씩 답해야 하므로 모두 정하면 보낸다
+        if (decisions.includes(null)) return;
+        if (await receive(`/runs/${run_id}/approval`, { approval_id, decisions }, reply)) return;
+        reply.append(approval({ run_id, approval_id, calls, read }, reply));  // 토큰을 고쳐 다시 누르게
+        busy(true);
+      };
+      row.append(button);
+    }
+    box.append(row);
+  });
+  return box;
+}
+
+function ask(text) {
+  const reply = el("div", "reply");
+  log.append(el("div", "mine", text), reply);
+  followed = 0;
+  receive(run ? `/runs/${run}/messages` : "/runs", { question: text }, reply);
+}
+
+form.onsubmit = (e) => {
+  e.preventDefault();
+  const text = question.value.trim();
+  if (!text || question.disabled) return;
+  question.value = "";
+  ask(text);
+};
+
+question.onkeydown = (e) => {
+  // 한글을 조합하는 중의 Enter는 글자를 확정하는 것이지 보내는 것이 아니다
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  form.requestSubmit();
+};
+
+intro.onclick = (e) => { if (e.target.matches("button")) ask(e.target.textContent); };
+
+$("reset").onclick = () => {
+  request?.abort();
+  request = run = null;
+  log.replaceChildren(intro);
+  busy(false);
+};
+</script>
+</body>
+</html>

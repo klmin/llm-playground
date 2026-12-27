@@ -13,6 +13,7 @@
                                              → SSE: token·tool_call…, approval | answer
     POST /runs/{id}/messages   {"question"}  → SSE: token·tool_call…, approval | answer
                                끝난 실행에 이어 묻는다(앞의 대화를 기억한다)
+    GET  /                     채팅 화면(chat.html). 위의 API를 그대로 부른다
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
@@ -44,10 +45,11 @@ import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field, StrictBool
 
@@ -55,6 +57,14 @@ from playground import auth, guardrails, llm, telemetry, tracing
 from playground.workflows import graph_agent
 
 log = logging.getLogger(__name__)
+
+CHAT_PAGE = Path(__file__).with_name("chat.html")
+# 답에 섞인 글이 바깥으로 요청을 보내지 못하게 하고, 다른 사이트가 이 화면을 품어 승인 버튼을
+# 대신 누르게 하지 못하게 한다(frame-ancestors)
+CHAT_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 
 # 서버가 뜰 때 그래프를 만든다. MCP 연결처럼 서버가 내려갈 때 닫을 것은 stack에 올린다
 GraphFactory = Callable[[AsyncExitStack], Awaitable[Any]]
@@ -169,6 +179,13 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     async def _waiting_on(config: dict[str, Any]) -> str | None:
         snapshot = await app.state.graph.aget_state(config)
         return snapshot.interrupts[0].id if snapshot.interrupts else None
+
+    @app.get("/", include_in_schema=False)
+    async def chat_page() -> FileResponse:
+        # 화면에는 비밀이 없어 토큰 없이 준다. 질문은 /runs가 인증한다
+        # 형식을 적지 않으면 윈도우에서는 레지스트리로 짐작해 글자로 뜰 수 있다
+        headers = {"Content-Security-Policy": CHAT_POLICY}
+        return FileResponse(CHAT_PAGE, media_type="text/html", headers=headers)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

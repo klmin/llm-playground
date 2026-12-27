@@ -15,7 +15,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `wf-graph` | LangGraph 에이전트. 문서 검색 + 티켓 시스템·판매 DB(MCP), 쓰기는 사람이 승인 | `src/playground/workflows/graph_agent.py` |
 | `tickets-mcp` | 연습용 티켓 시스템(SQLite)을 도구로 내보내는 MCP 서버. `wf-graph`가 띄운다 | `src/playground/tickets/server.py` |
 | `shop-mcp` | 연습용 판매 DB(SQLite)를 읽기 전용 SQL로 묻게 하는 MCP 서버(text-to-SQL). `wf-graph`가 띄운다 | `src/playground/shop/server.py` |
-| `agent-api` | `wf-graph` 에이전트를 HTTP로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
+| `agent-api` | `wf-graph` 에이전트를 채팅 화면과 HTTP API로 연다. 진행 상황은 SSE, 쓰기 승인은 HTTP 요청 | `src/playground/workflows/api.py` |
 | `jobs-api` | 작업을 Kafka에 넣고 상태를 보는 API. 에이전트는 돌리지 않는다 | `src/playground/jobs/api.py` |
 | `jobs-worker` | Kafka에서 작업을 받아 에이전트를 돌리는 작업자. 승인 대기는 SQLite 체크포인터에 남긴다 | `src/playground/jobs/worker.py` |
 | `auth-token` | `agent-api`·`jobs-api`에 보낼 개발용 JWT를 만든다 (`AUTH_SECRET`으로 서명) | `src/playground/auth.py` |
@@ -76,7 +76,7 @@ uv run wf-graph "연차랑 병가 규정을 비교해줘"     # 같은 일을 La
 uv run wf-graph "VPN 티켓을 in_progress로 바꿔줘"  # 티켓을 바꾸기 전에 터미널에서 승인을 묻는다
 uv run wf-graph "연차는 며칠이야?" --chat          # 답한 뒤 같은 대화로 이어 묻는다 (빈 줄이면 끝)
 uv run wf-graph "연차 규정이랑 9월 판매 1위 상품 알려줘" --multi  # 조율자 + 담당 에이전트 (아래 「멀티 에이전트」)
-uv run agent-api                                   # 같은 에이전트를 http://127.0.0.1:8000 에서 (아래 「에이전트 API」)
+uv run agent-api                                   # 채팅 화면. 브라우저에서 http://127.0.0.1:8000 을 연다 (API는 아래 「에이전트 API」)
 docker compose up -d kafka; uv run jobs-worker     # 비동기 작업 (아래 「Kafka 비동기 작업」)
 ```
 
@@ -317,6 +317,8 @@ curl.exe -N -X POST localhost:8000/runs -H "Content-Type: application/json" -d '
 curl.exe -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" -d '{\"approval_id\": \"<approval_id>\", \"decisions\": [true]}'
 curl.exe -N -X POST localhost:8000/runs/<run_id>/messages -H "Content-Type: application/json" -d '{\"question\": \"그걸 다 쓰면 어떻게 돼?\"}'
 ```
+
+브라우저에서 http://127.0.0.1:8000 을 열면 같은 API를 부르는 채팅 화면(`workflows/chat.html`)이 나온다. 답이 쓰이는 대로 보이고, 이어 묻고, 쓰기 도구는 호출마다 승인·거절 버튼으로 답한다. `AUTH_SECRET`이 있으면 처음 물을 때 토큰을 넣는 칸이 뜬다(토큰은 저장하지 않아 새로고침하면 다시 넣는다). 답에는 문서에서 온 글이 섞이므로 HTML로 넣지 않고 글자로만 넣으며, CSP로 바깥 요청과 다른 사이트의 `iframe`을 막는다.
 
 | 이벤트 | data | 뜻 |
 |---|---|---|
