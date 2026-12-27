@@ -865,6 +865,106 @@ def test_금액은_거의_숫자다(text, amount):
     assert ocr._is_amount([Char(c, 0, 1.0) for c in text]) == amount
 
 
+def triangle(image, x, y, size=20, solid=False):
+    """밑변의 가운데가 (x, y)인 △나 ▲"""
+    points = np.array([[x - size // 2, y], [x + size // 2, y], [x, y - size * 5 // 6]])
+    if solid:
+        cv2.fillPoly(image, [points], 20)
+    else:
+        cv2.polylines(image, [points], True, 20, 2)
+
+
+def marked(image, *chars):
+    """가운데가 (100, 100)인 자리에서 (글자, 가로 자리)들로 읽은 줄에 삼각형을 넣은 글"""
+    line = (Box(100, 100, 160, 40), [Char(text, x) for text, x in chars])
+    [(_, found)] = ocr.mark_triangles(image, [line])
+    return "".join(char.text for char in found)
+
+
+FOUR = (("4", 70), ("0", 90), ("0", 110))
+
+
+@pytest.mark.parametrize("solid", [False, True])
+def test_모델이_빠뜨린_삼각형을_그림에서_찾아_넣는다(solid):
+    image = paper(200, 200)
+    triangle(image, 45, 110, solid=solid)
+    mark = "▲" if solid else "△"
+    assert marked(image, *FOUR) == f"{mark}400"
+    for wrong in "∆ΔA":  # 비슷한 글자로 읽은 것은 바꾼다
+        assert marked(image, (wrong, 46), *FOUR) == f"{mark}400"
+    assert marked(image, ("산", 46), *FOUR) == "산400"  # 다른 글자로 읽었으면 그대로
+    assert marked(image, ("∆", 46), ("n", 70)) == "∆n"  # 그리스 문자
+    assert marked(image, ("마", 70), ("을", 90)) == f"{mark}마을"
+    assert marked(image, ("N", 25), ("A", 46)) == "NA"
+    assert marked(image) == ""  # 글이 아닌 자리
+
+
+def test_줄_가운데의_삼각형도_제자리에_넣는다():
+    image = paper(200, 200)
+    triangle(image, 100, 110)
+    assert marked(image, ("증", 50), ("(", 80), (")", 120), ("감", 145)) == "증(△)감"
+
+
+def test_테두리가_끊긴_삼각형도_찾는다():
+    image = paper(200, 200)
+    triangle(image, 45, 110)
+    image[98:103, 47:60] = 240  # 오른쪽 변이 끊겼다
+    assert marked(image, *FOUR) == "△400"
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [(35, 92), (55, 92), (45, 108)],  # 아래를 보는 것
+        [(35, 108), (55, 108), (36, 92)],  # 직각
+        [(35, 108), (55, 108), (55, 92), (35, 92)],  # 네모
+        [(41, 104), (49, 104), (45, 97)],  # 얼룩만 한 것
+        [(35, 148), (55, 148), (45, 132)],  # 줄 밖
+        [(170, 108), (190, 108), (180, 92)],
+        [(27, 108), (63, 108), (45, 93)],  # 납작한 것
+        [(39, 114), (51, 114), (45, 88)],  # 뾰족한 것
+        [(20, 118), (62, 118), (41, 73)],  # 줄보다 큰 것
+    ],
+)
+def test_삼각형_표시가_아닌_것은_넣지_않는다(points):
+    image = paper(200, 200)
+    cv2.polylines(image, [np.array(points)], True, 20, 1)
+    assert marked(image, *FOUR) == "400"
+
+
+def test_획으로만_된_글자는_삼각형이_아니다():
+    image = paper(200, 200)
+    cv2.line(image, (35, 108), (55, 108), 20, 2)
+    cv2.line(image, (45, 108), (45, 92), 20, 2)
+    assert marked(image, *FOUR) == "400"  # "ㅗ"
+    cv2.line(image, (35, 92), (55, 92), 20, 2)
+    assert marked(image, *FOUR) == "400"  # "工"
+    cv2.line(image, (35, 100), (55, 100), 20, 2)
+    assert marked(image, *FOUR) == "400"  # "王"
+    image[94:107, 36:54] = 240
+    image[92:109, 35:37] = image[92:109, 54:56] = 20
+    assert marked(image, *FOUR) == "400"  # "口"
+
+
+def test_두_발로_선_A는_삼각형이_아니다():
+    image = paper(200, 200)
+    for foot in (35, 55):
+        cv2.line(image, (foot, 110), (45, 92), 20, 2)
+    cv2.line(image, (40, 104), (50, 104), 20, 2)
+    assert marked(image, ("A", 45), ("4", 70)) == "A4"
+    image = paper(200, 200)
+    cv2.putText(image, "A", (32, 112), cv2.FONT_HERSHEY_TRIPLEX, 1, 20, 2)  # 발에 삐침이 있는 글꼴
+    assert marked(image, ("A", 44), ("4", 70)) == "A4"
+
+
+def test_감소한_금액의_부호를_지킨다(monkeypatch):
+    image = paper(200, 200)
+    triangle(image, 45, 110)
+    line = (Box(100, 100, 160, 40), [Char(text, x) for text, x in FOUR])
+    [text] = read_page(monkeypatch, image, [line])
+    assert text.replace(" ", "") == "△400"
+
+
 def test_끊겨서_조금_어긋난_선은_한_선이다():
     image = paper(900, 300)
     cv2.line(image, (50, 100), (400, 100), 60, 2)

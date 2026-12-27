@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -62,6 +63,11 @@ REC_HEIGHT = 48
 REC_SCORE = 0.5  # 글자 확률의 평균이 이보다 낮은 자리는 글이 아니라 그림이나 얼룩이다
 SURE = 0.8  # 글자 확률이 이보다 낮은 쪽은 돌아갔을 수 있다. 바로 선 쪽은 0.95, 돌아간 쪽은 0.5쯤
 SAMPLE = 8  # 어느 쪽이 위인지 볼 때 읽는 줄. 긴 것부터
+LOOKALIKES = "∆ΔA"  # 모델이 △ 대신 내는 글자
+TRIANGLE_SMALL = 10  # 이보다 낮은 삼각형은 얼룩이다 (픽셀)
+TRIANGLE_BASE = 0.9  # 밑변은 폭의 이 몫보다 길다. "A"는 두 발뿐이다
+TRIANGLE_SIDES = 0.4  # 가운데 높이에서 두 변은 폭의 이 몫보다 벌어져 있다. "ㅗ"는 한 줄기다
+TRIANGLE_AREA = 0.7  # 둘러싼 네모에서 삼각형의 몫. 흐린 스캔은 꼭대기가 뭉툭해 절반보다 크다
 TRIM = 0.8  # 찾은 자리는 위아래가 헐렁하다. 줄이지 않으면 작은 마침표를 놓친다
 MARGIN = 0.15  # 줄 끝의 마침표가 잘리지 않게 양옆으로 넓힌다 (자리 높이의 배수)
 
@@ -89,7 +95,7 @@ TABLE_LEVEL = 0.2  # 시작하는 높이가 이 안쪽이면 나란하다
 
 # 표의 선 (픽셀)
 RULE_LENGTH = 60  # 이보다 짧은 선은 글자의 획일 수 있다. 200dpi에서 20포인트 글자의 "ㅡ"쯤
-RULE_AROUND, RULE_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
+INK_AROUND, INK_DARK = 31, 15  # 둘레 이만큼의 평균보다 이만큼 어두우면 잉크다
 DOT_LONG = 30  # 점선의 점이나 짧은 줄
 DOT_THIN = 6
 DOT_GAP = 15  # 점 사이. 표의 세로선이 지나는 곳에서는 점이 하나 빠져 더 벌어진다
@@ -148,7 +154,7 @@ def pages(path: Path, numbers: Sequence[int]) -> Iterator[list[Line]]:
 def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     """흑백 쪽 그림의 줄들. scale: 1포인트의 픽셀 수"""
     image, found = upright(image)
-    found = unstack(image, found)
+    found = mark_triangles(image, unstack(image, found))
     lines = [(box, chars) for box, chars in found if chars]
     texts = [
         measure(image, box, chars, size)
@@ -467,6 +473,56 @@ def _stacked(image: np.ndarray, box: Box) -> list[Box]:
     )
 
 
+def mark_triangles(
+    image: np.ndarray, found: list[tuple[Box, list[Char]]]
+) -> list[tuple[Box, list[Char]]]:
+    """△와 ▲를 그림에서 찾아 넣는다. 모델이 모르는 기호라 빠뜨리는데, 예산서에서는 감소를 뜻하므로
+    "△400"이 "400"이 되면 뜻이 뒤집힌다. 다른 글자로 읽은 자리는 그대로 둔다"""
+    triangles = _triangles(image)
+    marked = []
+    for box, chars in found:
+        for mark, x, y, w, h in triangles if chars else []:
+            inside = _left(box) <= x <= _right(box) and abs(y - box.y) < box.height / 2
+            if not inside or h > box.height:
+                continue
+            before = [char for char in chars if char.x <= x - w / 2]
+            here = [char for char in chars if abs(char.x - x) < w / 2]
+            after = [char for char in chars if char.x >= x + w / 2]
+            beside = "".join(char.text for char in [*before[-1:], *after[:1]])
+            word = re.search("[A-Za-z]", beside)  # "Δn", "RNA"
+            if not word and all(char.text in LOOKALIKES for char in here):
+                chars = [*before, Char(mark, x), *after]
+        marked.append((box, chars))
+    return marked
+
+
+def _triangles(image: np.ndarray) -> list[tuple[str, float, float, int, int]]:
+    """위를 보는 삼각형들: 기호, 가운데(x, y), 폭, 높이"""
+    import cv2
+    import numpy as np
+
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(_ink(image))
+    w, h = stats[:, 2], stats[:, 3]
+    likely = (h >= TRIANGLE_SMALL) & (w >= 0.8 * h) & (w <= 1.5 * h)
+    found = []
+    for n in likely.nonzero()[0]:
+        x, y, w, h = stats[n, :4].tolist()
+        shape = labels[y : y + h, x : x + w] == n
+        middle = shape[h // 3 : h * 2 // 3].any(0).nonzero()[0]
+        if (
+            shape[-max(2, h // 6) :].any(0).mean() < TRIANGLE_BASE
+            or np.ptp(middle) < TRIANGLE_SIDES * w
+        ):
+            continue
+        # 흐린 스캔은 변이 끊기므로 바깥을 감싼 모양을 본다. 삼각형은 둘러싼 네모의 절반이다
+        hull = cv2.convexHull(cv2.findNonZero(shape.astype("uint8")))
+        top = shape[0].nonzero()[0].mean() / w
+        if cv2.contourArea(hull) < TRIANGLE_AREA * (w - 1) * (h - 1) and abs(top - 0.5) < 0.1:
+            solid = shape[h * 2 // 3, w // 2]
+            found.append(("▲" if solid else "△", x + w / 2, y + h / 2, w, h))
+    return found
+
+
 def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float, float]]:
     """칸마다의 글자 확률에서 (글자, 가운데 칸, 확률)들. 이어진 칸의 같은 글자는 하나다 (CTC)"""
     best = steps.argmax(1)
@@ -615,12 +671,7 @@ def _pitch(chars: list[Char]) -> float | None:
 
 def find_grid(image: np.ndarray) -> Grid:
     """그림에 그어진 표의 선 (픽셀, 높이는 위에서 아래로)"""
-    import cv2
-
-    # 쪽마다 밝기가 고르지 않으므로 둘레보다 어두운 곳을 잉크로 본다
-    ink = cv2.adaptiveThreshold(
-        image, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, RULE_AROUND, RULE_DARK
-    )
+    ink = _ink(image)
     height, width = image.shape
     grid = Grid(height * width)
     solid = [_long(ink, across) for across in (True, False)]
@@ -631,6 +682,15 @@ def find_grid(image: np.ndarray) -> Grid:
             grid.add(*((start, at, end, at) if across else (at, start, at, end)))
     grid.close_sides(TABLE_SNAP)
     return grid
+
+
+def _ink(image: np.ndarray) -> np.ndarray:
+    """잉크가 묻은 곳은 1. 쪽마다 밝기가 고르지 않으므로 둘레보다 어두운 곳을 잉크로 본다"""
+    import cv2
+
+    return cv2.adaptiveThreshold(
+        image, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, INK_AROUND, INK_DARK
+    )
 
 
 def _long(ink: np.ndarray, across: bool) -> list[tuple[float, int, int]]:
