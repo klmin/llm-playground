@@ -1283,6 +1283,12 @@ def test_자리_밖에_떨어진_글머리_기호를_줄_앞에_붙인다():
     triangle(image, 30, 110)  # 그림의 화살표
     [(_, chars)] = ocr.mark_symbols(image, [(Box(100, 100, 100, 40), [Char("가", 80)])])
     assert [char.text for char in chars] == ["가"]
+    # 한 줄이 짧은 자리들로 나뉘어도 가장 가까운 자리에만 붙인다. 자리의 차례와 상관없다
+    near, far = Box(80, 100, 60, 40), Box(90, 100, 60, 40)
+    assert sorted(text for _, text in lines(near, far)) == ["□가나", "가나"]
+    assert [text for _, text in lines(far, near)] == ["가나", "□가나"]
+    small = Box(78, 100, 60, 19)  # 기호가 들어갈 크기가 아니면 그다음 자리
+    assert [text for _, text in lines(small, far)] == ["가나", "□가나"]
     # 다른 자리에 든 기호는 그 자리의 것이다
     own = Box(30, 100, 60, 40)
     assert [text for _, text in lines(own, Box(112, 100, 100, 40))][1] == "가나"

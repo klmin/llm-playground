@@ -514,42 +514,36 @@ def mark_symbols(
     """모델이 모르는 기호를 그림에서 찾아 넣는다. 예산서의 △는 감소를 뜻하므로 "△400"이 "400"이
     되면 뜻이 뒤집히고, 법 이름을 묶는 「」는 "[건축법|"이 되며, 글머리의 ○는 옆 글에 "0"으로
     붙는다. 모델이 비워 두었거나 비슷한 글자로 읽은 자리만 바꾼다"""
-    symbols = _symbols(_ink(image))
-    held = [any(_holds(box, symbol) for box, _ in found) for symbol in symbols]
-    marked = []
-    for box, chars in found:
-        for symbol, inside in zip(symbols, held, strict=True):
+    marked = list(found)
+    for symbol in _symbols(_ink(image)):
+        for n in _places([box for box, _ in found], symbol):
+            box, chars = marked[n]
             # 모델이 아무것도 못 읽은 자리의 삼각형은 장식이나 화살표다
-            if not _fits(box, symbol) or not (chars or symbol.text in BULLETS):
-                continue
-            if _holds(box, symbol):
-                chars = _put(chars, symbol, box.height)
-            elif not inside and _leads(box, symbol):
-                chars = _put(chars, symbol, box.height)
-                box = _widened(box, symbol)
-        marked.append((box, chars))
+            if chars or symbol.text in BULLETS:
+                marked[n] = (_reaching(box, symbol), _put(chars, symbol, box.height))
     return marked
 
 
+def _places(boxes: list[Box], symbol: Symbol) -> list[int]:
+    """기호가 든 자리들. 자리 찾기가 글머리 기호를 떼어 놓았으면 바로 오른쪽의 가장 가까운 자리"""
+    level = [n for n, box in enumerate(boxes) if abs(symbol.y - box.y) < box.height / 2]
+    held = [n for n in level if _left(boxes[n]) <= symbol.x <= _right(boxes[n])]
+    if held or symbol.text not in BULLETS:
+        return [n for n in held if _fits(boxes[n], symbol)]
+    gaps = [(_left(boxes[n]) - symbol.x, n) for n in level if _fits(boxes[n], symbol)]
+    return [n for gap, n in sorted(gaps) if 0 < gap < boxes[n].height][:1]
+
+
 def _fits(box: Box, symbol: Symbol) -> bool:
-    """줄의 높이에 글자만 하게 놓인 기호인지"""
+    """줄의 글자만 한 기호인지"""
     least, most = SYMBOL_TALL.get(symbol.text, (0, 1))
-    return (
-        abs(symbol.y - box.y) < box.height / 2
-        and least * box.height <= symbol.height <= most * box.height
-    )
+    return least * box.height <= symbol.height <= most * box.height
 
 
-def _holds(box: Box, symbol: Symbol) -> bool:
-    return _left(box) <= symbol.x <= _right(box) and abs(symbol.y - box.y) < box.height / 2
-
-
-def _leads(box: Box, symbol: Symbol) -> bool:
-    """자리 찾기가 떼어 놓은, 줄 바로 앞의 글머리 기호인지"""
-    return symbol.text in BULLETS and 0 < _left(box) - symbol.x < box.height
-
-
-def _widened(box: Box, symbol: Symbol) -> Box:
+def _reaching(box: Box, symbol: Symbol) -> Box:
+    """왼쪽 밖의 기호까지 넓힌 자리"""
+    if symbol.x >= _left(box):
+        return box
     left, right = symbol.x - symbol.width / 2, _right(box)
     return replace(box, x=(left + right) / 2, width=right - left)
 
