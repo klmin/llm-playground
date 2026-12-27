@@ -1,6 +1,7 @@
 """스캔한 쪽 읽기. 모델 없이 그림과 글자 자리로 확인한다. 실제 모델은 OCR_MODEL_TEST=1이면 쓴다"""
 
 import os
+import random
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -925,9 +926,117 @@ def test_사이에_있는_칸이_같은_높이의_따로_읽을_이름일_때만
     amounts = (100, ROWS, True)
     assert budget(amounts, (100, (150,), False), amounts) == [[0, 3, 4], [1, 5], [2, 6]]
     assert budget(amounts, (100, (175,), True), amounts) == [[0, 4], [1, 5], [2, 6], [3]]
-    rows = (100, (150, 200, 310, 360), True)
-    found = budget(rows, (100, (150, 335), False), rows, split=260)  # 아래 이름만 가운데 있다
-    assert found == [[0, 4, 6], [1, 7], [2], [3], [5], [8], [9]]
+
+
+def lattice(*columns):
+    """행의 높이가 160인 표. columns: 칸들의 줄 높이(위부터), 폭, 금액인지"""
+    right = 50 + 200 * len(columns)
+    bottom = max(260 + (y - 100) // 160 * 160 for cells, *_ in columns for y in cells[-1])
+    image = paper(right + 50, bottom + 50)
+    cv2.rectangle(image, (50, 100), (right, bottom), 60, 2)
+    boxes, amounts = [], set()
+    for x, (cells, width, amount) in zip(range(50, right, 200), columns, strict=True):
+        cv2.line(image, (x, 100), (x, bottom), 60, 2)
+        for cell in cells[:-1]:
+            end = 260 + (cell[-1] - 100) // 160 * 160
+            cv2.line(image, (x, end), (x + 200, end), 60, 2)
+        rows = [y for cell in cells for y in cell]
+        amounts |= set(range(len(boxes), len(boxes) + len(rows))) if amount else set()
+        boxes += [Box(x + 100, y, width, 40) for y in rows]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), amounts)
+    return [sorted(row) for row in found]
+
+
+SPLIT = ([(150, 200), (310, 360)], 100, True)
+MERGED = ([(150, 200, 310, 360)], 100, True)
+
+
+def test_따로_읽을_이름이_있는_행의_경계를_넘어_묶지_않는다():
+    """마지막 금액 칸만 두 행을 합쳤다. 이으면 아래 금액이 제 이름보다 먼저 나온다"""
+    names = ([(150,), (310, 360)], 190, False)  # 아래 이름은 줄바꿈됐다
+    found = lattice(names, SPLIT, SPLIT, MERGED)
+    assert found.index([1]) < found.index([5, 9])
+    # 따로 읽을 이름이 두 행에 걸쳐 있으면 행의 경계가 아니다
+    found = lattice(([(150, 200)], 190, False), SPLIT, MERGED)
+    assert found == [[0], [1], [2, 6], [3, 7], [4, 8], [5, 9]]
+
+
+def test_이름을_사이에_둔_같은_높이의_칸도_행의_경계를_넘어_묶지_않는다():
+    middle = ([(175,), (310,)], 100, False)  # 위 이름은 세로 가운데에 있다
+    level = ([(150,), (310,)], 100, False)
+    found = lattice(middle, SPLIT, MERGED, level, MERGED, MERGED)
+    assert all([i] in found for i in range(6, 10))  # 왼쪽의 합친 칸
+    assert [[12, 16], [13, 17], [14, 18], [15, 19]] == [row for row in found if len(row) > 1]
+
+
+def test_다른_행에_있는_따로_읽을_이름은_막지_않는다():
+    names = ([(150, 200), (310, 360), (500,)], 100, False)  # 마지막 이름만 가운데에 있다
+    split = ([(150, 200), (310, 360), (470, 520)], 100, True)
+    merged = ([(150, 200, 310, 360), (470, 520)], 100, True)
+    found = lattice(names, split, merged)
+    assert found[:4] == [[0, 5, 11], [1, 6, 12], [2, 7, 13], [3, 8, 14]]
+
+
+def test_같은_높이의_옆_칸은_행의_경계가_있어도_줄마다_읽는다():
+    names = ([(150,), (310, 360)], 190, False)
+    assert lattice(names, MERGED, MERGED) == [[0], [3, 7], [4, 8], [5, 9], [6, 10], [1], [2]]
+
+
+def test_여러_행에_걸친_분류도_첫_행의_줄과_함께_읽는다():
+    names = ([(150, 200), (310,)], 100, False)
+    found = lattice(([(150, 200)], 100, False), names, SPLIT, SPLIT)
+    assert found == [[0, 2, 5, 9], [1, 3, 6, 10], [4, 7, 11], [8, 12]]
+
+
+def test_무작위_표에서_금액이_같은_행의_제_이름보다_먼저_나오지_않는다():
+    """이름은 한 줄, 줄바꿈, 가운데, 금액마다 가운데 하나다. 금액 칸은 두 행을 합치기도 한다"""
+    for seed in range(400):
+        rng = random.Random(seed)
+        kinds, count = (
+            rng.choice(["NFF", "NFFF", "NFFNFF", "CNFF", "NNFF", "NFFN"]),
+            rng.choice([2, 3]),
+        )
+        amounts = [rng.choice([1, 2, 3]) for _ in range(count)]
+        image = paper(200 * len(kinds) + 100, 160 * count + 100)
+        right = 50 + 200 * len(kinds)
+        cv2.rectangle(image, (50, 50), (right, 50 + 160 * count), 60, 2)
+        boxes, cells = [], []
+        for x, kind in enumerate(kinds):
+            left, spans = 50 + 200 * x, [(row, row + 1) for row in range(count)]
+            cv2.line(image, (left, 50), (left, 50 + 160 * count), 60, 2)
+            if kind == "C":
+                spans = [(0, count)]
+            elif kind == "F" and rng.random() < 0.35:
+                at = rng.randrange(count - 1)
+                spans[at : at + 2] = [(at, at + 2)]
+            for start, end in spans:
+                top = 50 + 160 * start
+                cv2.line(image, (left, top), (left + 200, top), 60, 2)
+                level = [
+                    80 + 160 * r + 45 * n for r in range(start, end) for n in range(amounts[r])
+                ]
+                form = (
+                    "금액" if kind == "F" else rng.choice(["한 줄", "줄바꿈", "가운데", "금액마다"])
+                )
+                lines = {
+                    "금액": level,
+                    "한 줄": [top + 30],
+                    "줄바꿈": [top + 30, top + 75],
+                    "가운데": [top + 80 * (end - start)],
+                    "금액마다": level[: amounts[start]],
+                }[form]
+                first = len(boxes)
+                boxes += [Box(left + 100, y, 190 if form == "줄바꿈" else 100, 30) for y in lines]
+                cells.append((kind, x, (start, end), range(first, len(boxes))))
+        figures = {i for kind, *_, own in cells if kind == "F" for i in own}
+        found = ocr.reading_order(boxes, ocr.find_grid(image), figures)
+        place = {i: n for n, row in enumerate(found) for i in row}
+        assert len(place) == len(boxes)
+        for kind, x, span, own in cells:
+            following = kinds[x + 1 :].split("N")[0].count("F") if kind == "N" else 0
+            for other, at, row, values in cells:
+                if other == "F" and x < at <= x + following and row == span:
+                    assert place[own[0]] <= min(place[i] for i in values), f"seed {seed}"
 
 
 def test_이름은_다른_이름이_아니라_금액과_견준다():

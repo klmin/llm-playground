@@ -903,27 +903,46 @@ def _level_cells(
         )
         return not upright and max(widths[:-1]) < CELL_FULL * (cell.right - cell.left)
 
-    def apart(a: Cell, b: Cell) -> bool:
-        """사이의 같은 높이에 따로 읽을 이름이 있는지. 그 너머의 금액은 다른 이름의 것이다"""
+    def between(a: Cell, b: Cell) -> list[Cell]:
+        """사이의 같은 높이에 있는 이름들"""
         left, right = sorted((a, b), key=lambda cell: cell.left)
-        return any(
-            left.right <= cell.left
+        return [
+            cell
+            for cell in names
+            if left.right <= cell.left
             and cell.right <= right.left
             and overlap(cell, a)
             and overlap(cell, b)
-            and not named(cell, [a, b])
-            for cell in names
+        ]
+
+    def apart(a: Cell, b: Cell) -> bool:
+        """사이에 따로 읽을 이름이 있는지. 그 너머의 금액은 다른 이름의 것이다"""
+        return any(not named(cell, [a, b]) for cell in between(a, b))
+
+    alone = [cell for cell in names if not named(cell, [c for c in figures if overlap(cell, c)])]
+
+    def severed(a: Cell, b: Cell) -> bool:
+        """묶으면 따로 읽을 이름이 놓인 행의 경계를 넘는지. 넘으면 금액이 제 이름보다 먼저 나온다"""
+        bottom, top = min(a.bottom, b.bottom), max(a.top, b.top)
+        if (a.bottom, a.top) == (b.bottom, b.top) and not between(a, b):
+            return False  # 같은 행의 옆 칸
+        return any(
+            cell.bottom < top
+            and bottom < cell.top
+            and not (cell.bottom <= bottom and top <= cell.top)
+            for cell in alone
         )
+
+    def linked(a: Cell, b: Cell) -> bool:
+        return overlap(a, b) and not apart(a, b) and not severed(a, b)
 
     def paired(a: Cell, b: Cell) -> bool:
         """높이가 겹치는 곳의 줄이 모두 나란한지"""
-        if not overlap(a, b):
-            return False
         low, high = max(a.bottom, b.bottom), min(a.top, b.top)
         few, many = sorted(
             ([row[0] for row in rows[c] if low < boxes[row[0]].y < high] for c in (a, b)), key=len
         )
-        return bool(few) and all(any(level(i, j) for j in many) for i in few) and not apart(a, b)
+        return bool(few) and all(any(level(i, j) for j in many) for i in few) and linked(a, b)
 
     def joined(groups: list[list[Cell]], cell: Cell, near: list[list[Cell]]) -> list[list[Cell]]:
         """칸이 걸친 묶음들을 하나로"""
@@ -938,11 +957,7 @@ def _level_cells(
     groups = [group for group in groups if sum(len(rows[cell]) > 1 for cell in group) > 1]
 
     for cell in names:
-        near = [
-            group
-            for group in groups
-            if named(cell, [c for c in group if overlap(cell, c) and not apart(cell, c)])
-        ]
+        near = [group for group in groups if named(cell, [c for c in group if linked(cell, c)])]
         groups = joined(groups, cell, near) if near else groups
     together = {cell: sorted(group, key=table.index) for group in groups for cell in group}
     return [
