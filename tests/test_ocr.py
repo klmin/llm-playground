@@ -77,6 +77,7 @@ def test_숫자_뒤의_한글은_벌어져_있어도_붙이고_한글_뒤의_숫
     assert [read("3개", 0.35), read("전3", 0.35), read("5이", 0.5)] == ["3개", "전 3", "5 이"]
     # 낫표 안쪽은 글꼴 때문에 벌어져 있다
     assert [read("「법", 0.6), read("법」", 0.6)] == ["「법", "법」"]
+    assert [read("【법", 0.6), read("법】", 0.6)] == ["【법", "법】"]
     assert [read("」제", 0.6), read("은「", 0.6)] == ["」 제", "은 「"]
 
 
@@ -1197,16 +1198,13 @@ def test_끊긴_획도_이어서_본다():
     assert marked(image, ("[", 53), *KOREAN) == "「가나다"
 
 
-def test_속이_비지_않은_동그라미와_네모는_넣지_않는다():
+def test_속이_비지_않은_동그라미는_넣지_않는다():
     image = paper(200, 200)
     ring(image, 45)
     cv2.line(image, (42, 97), (48, 97), 20, 2)  # ㉠
     assert marked(image, *KOREAN) == "가나다"
     image = paper(200, 200)
     ring(image, 45, thick=-1)
-    assert marked(image, *KOREAN) == "가나다"
-    image = paper(200, 200)
-    cv2.rectangle(image, (34, 88), (56, 112), 20, 2)
     assert marked(image, *KOREAN) == "가나다"
     image = paper(200, 200)
     cv2.ellipse(image, (45, 100), (12, 12), 0, 30, 330, 20, 2)  # C
@@ -1224,11 +1222,125 @@ def test_낫표를_그림에서_찾아_넣는다(start, end):
     assert marked(image, (start or "[", 53), ("2", 70), ("A", 90), (end or "]", 147)) == "「2A」"
 
 
+def square(image, x, y=100, size=24, thick=2):
+    half = size // 2
+    cv2.rectangle(image, (x - half, y - half), (x + half, y + half), 20, thick)
+
+
+def lens(image, x, y=100, width=16, height=36, close=False, waist=0.5):
+    """【. 안쪽이 둥글게 파였다"""
+    side = -1 if close else 1
+    outer, points = x - side * width // 2, []
+    for step in range(height + 1):
+        deep = 1 - (1 - waist) * (1 - (2 * step / height - 1) ** 2)
+        points.append((outer + side * round(width * deep), y - height // 2 + step))
+    shape = [(outer, y - height // 2), *points, (outer, y + height // 2)]
+    cv2.fillPoly(image, [np.array(shape)], 20)
+
+
+@pytest.mark.parametrize("wrong", ["", "ㅁ", "口", "0"])
+def test_네모를_그림에서_찾아_넣는다(wrong):
+    image = paper(200, 200)
+    square(image, 45)
+    assert marked(image, *([(wrong, 46)] if wrong else []), *KOREAN) == "□가나다"
+    assert marked(image) == "□"  # 표의 체크 칸
+    image = paper(200, 200)
+    square(image, 45, size=12, thick=-1)
+    assert marked(image, ("·", 46), *KOREAN) == "■가나다"
+
+
+def test_네모가_아니거나_글자의_획인_네모():
+    def left(*chars, **drawn):
+        image = paper(200, 200)
+        square(image, 45, **drawn)
+        return image, marked(image, *chars)
+
+    assert left(*KOREAN, size=16)[1] == "가나다"  # ㅁ만큼 작다
+    assert left(("마", 52), *KOREAN)[1] == "마가나다"
+    image, _ = left()
+    cv2.line(image, (38, 100), (52, 100), 20, 2)  # 표시한 칸
+    assert marked(image, *KOREAN) == "가나다"
+    image = paper(200, 200)
+    cv2.rectangle(image, (34, 88), (65, 112), 20, 2)  # 넓적한 단추
+    assert marked(image, ("가", 95), ("나", 120)) == "가나"
+    image = paper(200, 200)
+    cv2.polylines(image, [np.array([(56, 88), (34, 88), (34, 112), (56, 112)])], False, 20, 2)  # ㄷ
+    assert marked(image, *KOREAN) == "가나다"
+
+
+def test_자리_밖에_떨어진_글머리_기호를_줄_앞에_붙인다():
+    def lines(*boxes, x=30):
+        image = paper(300, 200)
+        square(image, x)
+        found = [(box, [Char(t, box.x + d) for t, d in (("가", -20), ("나", 20))]) for box in boxes]
+        return [(box, "".join(c.text for c in cs)) for box, cs in ocr.mark_symbols(image, found)]
+
+    [(box, text)] = lines(Box(100, 100, 100, 40))
+    assert (text, box.x - box.width / 2, box.x + box.width / 2) == ("□가나", 17, 150)
+    assert [text for _, text in lines(Box(130, 100, 100, 40), x=30)] == ["가나"]  # 멀다
+    assert [text for _, text in lines(Box(100, 100, 100, 40), x=170)] == ["가나"]  # 줄 뒤
+    image = paper(300, 200)
+    triangle(image, 30, 110)  # 그림의 화살표
+    [(_, chars)] = ocr.mark_symbols(image, [(Box(100, 100, 100, 40), [Char("가", 80)])])
+    assert [char.text for char in chars] == ["가"]
+    # 다른 자리에 든 기호는 그 자리의 것이다
+    own = Box(30, 100, 60, 40)
+    assert [text for _, text in lines(own, Box(112, 100, 100, 40))][1] == "가나"
+
+
+@pytest.mark.parametrize(("start", "end"), [("[", "]"), ("(", ")"), ("", "")])
+def test_굵은_꺾쇠를_그림에서_찾아_넣는다(start, end):
+    image = paper(200, 200)
+    lens(image, 48)
+    lens(image, 152, close=True)
+    chars = [(start, 48), *KOREAN, (end, 152)]
+    assert marked(image, *[(text, x) for text, x in chars if text]) == "【가나다】"
+
+
+def test_꺾쇠로_읽은_기호는_글자가_바짝_붙어_있어도_넣는다():
+    image = paper(200, 200)
+    lens(image, 48)
+    assert marked(image, ("[", 48), ("2", 60), ("7", 75)) == "【27"
+    assert marked(image, ("(", 48), ("2", 60), ("7", 75)) == "(27"
+    assert marked(image, ("2", 60), ("7", 75)) == "27"
+
+
+def test_가늘거나_바깥쪽이_번진_굵은_꺾쇠():
+    image = paper(200, 200)
+    lens(image, 48, width=11)
+    assert marked(image, ("[", 48), *KOREAN) == "【가나다"
+    image = paper(200, 200)
+    lens(image, 48)
+    image[90:100, 40] = 235
+    assert marked(image, ("[", 48), *KOREAN) == "【가나다"
+
+
+def test_굵은_꺾쇠가_아닌_것():
+    image = paper(200, 200)
+    points = [(40, 82), (56, 82), (56, 86), (49, 87), (47, 100), (49, 113), (56, 114), (56, 118)]
+    cv2.fillPoly(image, [np.array([*points, (40, 118)])], 20)  # 모서리가 번진 굵은 "["
+    assert marked(image, ("[", 48), *KOREAN) == "[가나다"
+    image = paper(200, 200)
+    points = [(40, 82), (56, 82), (56, 87), (48, 87), (48, 113), (56, 113), (56, 118), (40, 118)]
+    cv2.fillPoly(image, [np.array(points)], 20)  # 굵은 "["
+    assert marked(image, ("[", 48), *KOREAN) == "[가나다"
+    image = paper(200, 200)
+    lens(image, 48, waist=0.2)  # 휘어진 "("
+    assert marked(image, ("(", 48), *KOREAN) == "(가나다"
+    image = paper(200, 200)
+    lens(image, 48)
+    cv2.line(image, (44, 85), (44, 115), 235, 3)  # 속이 빈 〔
+    assert marked(image, ("[", 48), *KOREAN) == "[가나다"
+    image = paper(200, 200)
+    cv2.rectangle(image, (42, 82), (54, 118), 20, -1)  # 막대
+    assert marked(image, ("[", 48), *KOREAN) == "[가나다"
+
+
 def test_기호와_글자_사이의_거리():
     image = paper(200, 200)
     corner(image, 52)
     assert marked(image, ("[", 60), *KOREAN) == "「가나다"  # 모델이 준 자리는 조금 어긋난다
-    assert marked(image, ("·", 40), ("[", 53), *KOREAN) == "·「가나다"  # 부호는 붙어 있어도 된다
+    assert marked(image, ("·", 40), *KOREAN) == "·「가나다"  # 부호는 붙어 있어도 된다
     image = paper(200, 200)
     ring(image, 45, size=44)
     assert marked(image, ("O", 46), ("A", 100), ("안", 125)) == "○A안"  # 띄어 쓴 로마자
