@@ -1253,19 +1253,103 @@ def test_네모가_아니거나_글자의_획인_네모():
     def left(*chars, **drawn):
         image = paper(200, 200)
         square(image, 45, **drawn)
-        return image, marked(image, *chars)
+        return marked(image, *chars)
 
-    assert left(*KOREAN, size=16)[1] == "가나다"  # ㅁ만큼 작다
-    assert left(("마", 52), *KOREAN)[1] == "마가나다"
-    image, _ = left()
-    cv2.line(image, (38, 100), (52, 100), 20, 2)  # 표시한 칸
-    assert marked(image, *KOREAN) == "가나다"
+    assert left(*KOREAN, size=16) == "가나다"  # ㅁ만큼 작다
+    assert left(("마", 52), *KOREAN) == "마가나다"
     image = paper(200, 200)
     cv2.rectangle(image, (34, 88), (65, 112), 20, 2)  # 넓적한 단추
     assert marked(image, ("가", 95), ("나", 120)) == "가나"
     image = paper(200, 200)
     cv2.polylines(image, [np.array([(56, 88), (34, 88), (34, 112), (56, 112)])], False, 20, 2)  # ㄷ
     assert marked(image, *KOREAN) == "가나다"
+
+
+def box(*strokes, thick=2, size=24):
+    """(45, 100)에 둔 칸에 획을 그은 그림"""
+    image = paper(200, 200)
+    square(image, 45, size=size)
+    for stroke in strokes:
+        cv2.polylines(image, [np.array([(45 + x, 100 + y) for x, y in stroke])], False, 20, thick)
+    return image
+
+
+TICK = [(-6, 0), (-1, 6), (6, -6)]
+CROSS = [(-6, -6), (6, 6)], [(6, -6), (-6, 6)]
+
+
+@pytest.mark.parametrize(
+    "tick",
+    [
+        TICK,
+        [(-6, -6), (0, 6), (6, -6)],  # V
+        [(-6, -6), (0, 0), (0, 7), (0, 0), (6, -6)],  # Y
+        [(-6, -7), (0, 7), (5, -4)],  # 오른쪽 팔이 짧은 V
+        [(-8, 0), (-1, 6), (18, -18)],  # 오른쪽 위로 삐져나왔다
+        [(-14, 1), (-6, -1), (-1, 7), (10, -15), (20, -15)],  # √
+    ],
+)
+@pytest.mark.parametrize("wrong", ["", "√", "V"])
+def test_고른_칸을_그림에서_찾아_넣는다(tick, wrong):
+    chars = [("가", 80), ("나", 105), ("다", 130)]
+    read = [(wrong, 45)] if wrong else []
+    assert marked(box(tick), *read, *chars) == "☑가나다"
+
+
+def test_X표는_아니라는_뜻일_수_있으므로_고른_칸과_가른다():
+    assert marked(box(*CROSS), *KOREAN) == "☒가나다"
+    assert marked(box(*CROSS), ("X", 45), *KOREAN) == "☒가나다"
+
+
+def test_글자보다_작은_네모_속의_표시는_그림이다():
+    small = [(x * 0.6, y * 0.6) for x, y in TICK]
+    image = paper(200, 200)
+    square(image, 45, size=16)
+    cv2.polylines(image, [np.round([(45 + x, 100 + y) for x, y in small]).astype(int)], False, 20)
+    assert marked(image, *KOREAN) == "가나다"
+
+
+def test_줄보다_큰_네모_속의_표시는_그림이다():
+    big = [(x * 2, y * 2) for x, y in TICK]
+    assert marked(box(big, size=52), ("가", 100), ("나", 125)) == "가나"
+
+
+def test_표시가_옆_칸까지_이어져도_고른_칸을_찾는다():
+    image = box([(-8, 0), (-1, 6), (18, -18)])
+    square(image, 73)
+    assert marked(image, ("가", 100), ("나", 125)) == "☑가나"
+
+
+def test_오른쪽_변이_조금_팬_네모는_괄호가_아니다():
+    image = paper(200, 200)
+    square(image, 45, size=26, thick=-1)
+    inked = (image < 128).any(0).nonzero()[0]
+    top, *_, bottom = (image < 128).any(1).nonzero()[0]
+    image[top + 5 : bottom - 4, inked[-2:]] = 250
+    assert marked(image, *KOREAN) == "■가나다"
+
+
+def test_속이_찬_네모를_품은_네모():
+    image = box()
+    square(image, 45, size=10, thick=-1)
+    assert marked(image, *KOREAN) == "▣가나다"
+
+
+@pytest.mark.parametrize(
+    "strokes",
+    [
+        [[(-10, 0), (10, 0)]],  # 日
+        [[(0, -10), (0, 10)]],  # 중
+        [[(-4, -10), (-4, 10)], [(4, -10), (4, 10)], [(-10, 0), (10, 0)]],  # 曲
+        [[(-7, -7), (7, -7)], [(-4, -7), (-4, 7)], [(4, -7), (4, 7)], [(-7, 7), (7, 7)]],  # Ⅱ
+        [[(-6, 6), (0, -6), (6, 6)]],  # ㅅ
+        [[(4, -7), (4, 7)], [(-6, -3), (-5, -3)]],  # 획 옆의 점은 V의 팔이 아니다
+        [[(0, -7), (0, 1), (-7, 7)], [(0, 1), (7, 7)]],  # 人
+        [[(-6, -6), (-1, 0), (6, 6)]],  # 왼쪽 위로 뻗었다
+    ],
+)
+def test_네모_안의_글자는_표시가_아니다(strokes):
+    assert marked(box(*strokes), *KOREAN) == "가나다"
 
 
 def test_자리_밖에_떨어진_글머리_기호를_줄_앞에_붙인다():
