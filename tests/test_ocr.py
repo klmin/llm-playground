@@ -893,6 +893,39 @@ def test_아래_행의_이름은_그_행의_첫_금액과_견준다(end):
     assert [sorted(row) for row in found] == [[0, 2, 6, 10], [3, 7, 11], [1, 4, 8, 12], [5, 9, 13]]
 
 
+@pytest.mark.parametrize("name", [(190, (150, 200)), (100, (220,))])  # 줄바꿈, 가운데
+def test_따로_읽을_이름_너머의_금액과는_묶지_않는다(name):
+    """한 행에 `이름 | 금액 | 금액`이 두 번 나란하다"""
+    image = paper(1500, 500)
+    cv2.rectangle(image, (50, 100), (1250, 300), 60, 2)
+    for x in range(250, 1250, 200):
+        cv2.line(image, (x, 100), (x, 300), 60, 2)
+    figure = (100, (150, 200))
+    boxes, cells = [], []
+    for x, (width, rows) in zip(range(150, 1250, 200), [name, figure, figure] * 2, strict=True):
+        cells.append(list(range(len(boxes), len(boxes) + len(rows))))
+        boxes += [Box(x, y, width, 40) for y in rows]
+    amounts = {i for n in (1, 2, 4, 5) for i in cells[n]}
+    found = ocr.reading_order(boxes, ocr.find_grid(image), amounts)
+    a, b, c, d, e, f = cells
+    expected = [
+        *([i] for i in a),
+        *map(list, zip(b, c, strict=True)),
+        *([i] for i in d),
+        *map(list, zip(e, f, strict=True)),
+    ]
+    assert found == expected
+
+
+def test_사이에_있는_칸이_같은_높이의_따로_읽을_이름일_때만_떼어_읽는다():
+    amounts = (100, ROWS, True)
+    assert budget(amounts, (100, (150,), False), amounts) == [[0, 3, 4], [1, 5], [2, 6]]
+    assert budget(amounts, (100, (175,), True), amounts) == [[0, 4], [1, 5], [2, 6], [3]]
+    rows = (100, (150, 200, 310, 360), True)
+    found = budget(rows, (100, (150, 335), False), rows, split=260)  # 아래 이름만 가운데 있다
+    assert found == [[0, 4, 6], [1, 7], [2], [3], [5], [8], [9]]
+
+
 def test_이름은_다른_이름이_아니라_금액과_견준다():
     image = paper(900, 500)
     cv2.rectangle(image, (50, 100), (850, 400), 60, 2)

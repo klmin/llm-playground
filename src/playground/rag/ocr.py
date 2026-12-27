@@ -877,26 +877,6 @@ def _level_cells(
     def level(a: int, b: int) -> bool:
         return abs(boxes[a].y - boxes[b].y) < SAME_ROW * min(boxes[a].height, boxes[b].height)
 
-    def paired(a: Cell, b: Cell) -> bool:
-        """높이가 겹치는 곳의 줄이 모두 나란한지"""
-        low, high = max(a.bottom, b.bottom), min(a.top, b.top)
-        few, many = sorted(
-            ([row[0] for row in rows[c] if low < boxes[row[0]].y < high] for c in (a, b)), key=len
-        )
-        return bool(few) and all(any(level(i, j) for j in many) for i in few)
-
-    def joined(groups: list[list[Cell]], cell: Cell, near: list[list[Cell]]) -> list[list[Cell]]:
-        """칸이 걸친 묶음들을 하나로"""
-        rest = [group for group in groups if group not in near]
-        return [*rest, [*(other for group in near for other in group), cell]]
-
-    # 여러 행을 합쳤거나 스캔에서 행 사이의 선이 사라진 칸은 옆 칸들과 높이가 다르다
-    groups: list[list[Cell]] = []
-    for cell in figures:
-        near = [group for group in groups if any(paired(cell, other) for other in group)]
-        groups = joined(groups, cell, near)
-    groups = [group for group in groups if sum(len(rows[cell]) > 1 for cell in group) > 1]
-
     def named(cell: Cell, group: list[Cell]) -> bool:
         """금액의 이름인지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 줄마다 떼지 않는다"""
         lines = [row[0] for other in group if other in figures for row in rows[other]]
@@ -915,6 +895,32 @@ def _level_cells(
             for width, row in zip(widths, rows[cell], strict=True)
         )
         return not upright and max(widths[:-1]) < CELL_FULL * (cell.right - cell.left)
+
+    def paired(a: Cell, b: Cell) -> bool:
+        """높이가 겹치는 곳의 줄이 모두 나란한지. 따로 읽을 이름 너머의 금액은 다른 이름의 것이다"""
+        low, high = max(a.bottom, b.bottom), min(a.top, b.top)
+        left, right = sorted((a, b), key=lambda cell: cell.left)
+        for cell in table:
+            between = left.right <= cell.left and cell.right <= right.left
+            across = cell.bottom < high and low < cell.top
+            if between and across and cell not in figures and not named(cell, [a, b]):
+                return False
+        few, many = sorted(
+            ([row[0] for row in rows[c] if low < boxes[row[0]].y < high] for c in (a, b)), key=len
+        )
+        return bool(few) and all(any(level(i, j) for j in many) for i in few)
+
+    def joined(groups: list[list[Cell]], cell: Cell, near: list[list[Cell]]) -> list[list[Cell]]:
+        """칸이 걸친 묶음들을 하나로"""
+        rest = [group for group in groups if group not in near]
+        return [*rest, [*(other for group in near for other in group), cell]]
+
+    # 여러 행을 합쳤거나 스캔에서 행 사이의 선이 사라진 칸은 옆 칸들과 높이가 다르다
+    groups: list[list[Cell]] = []
+    for cell in figures:
+        near = [group for group in groups if any(paired(cell, other) for other in group)]
+        groups = joined(groups, cell, near)
+    groups = [group for group in groups if sum(len(rows[cell]) > 1 for cell in group) > 1]
 
     for cell in table:
         if cell not in figures and (near := [group for group in groups if named(cell, group)]):
