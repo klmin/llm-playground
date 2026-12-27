@@ -63,11 +63,30 @@ REC_HEIGHT = 48
 REC_SCORE = 0.5  # 글자 확률의 평균이 이보다 낮은 자리는 글이 아니라 그림이나 얼룩이다
 SURE = 0.8  # 글자 확률이 이보다 낮은 쪽은 돌아갔을 수 있다. 바로 선 쪽은 0.95, 돌아간 쪽은 0.5쯤
 SAMPLE = 8  # 어느 쪽이 위인지 볼 때 읽는 줄. 긴 것부터
-LOOKALIKES = "∆ΔA"  # 모델이 △ 대신 내는 글자
-TRIANGLE_SMALL = 10  # 이보다 낮은 삼각형은 얼룩이다 (픽셀)
+# 모델이 모르는 기호와 그 대신 내는 글자
+LOOKALIKES = {
+    "△": "∆ΔA",
+    "▲": "∆ΔA",
+    "○": "0OoCcQ©ㅇ°•9",
+    "◎": "0OoCcQ©ㅇ°•9",
+    "「": "[|('‘`{1ㄷ",
+    "」": "]|)'’`}ㅣlI,.",
+}
+# 옆에 붙어 있으면 기호가 아니라 글자다. "RNA", "Δn", "100", "O-H"
+BESIDE = {"△": "[A-Za-z]", "▲": "[A-Za-z]", "○": "[A-Za-z0-9-]", "◎": "[A-Za-z0-9-]"}
+# 기호와 글자 사이. 가운데에서 가운데까지, 자리 높이의 배수
+SYMBOL_HERE = 0.22  # 이보다 가까운 글자는 기호를 읽은 것이다
+SYMBOL_ALONE = 0.35  # 이보다 가까운 다른 글자가 있으면 기호가 아니라 그 글자의 획이다. "이"의 ㅇ
+SYMBOL_BESIDE = 0.8  # 이보다 가까우면 붙어 있다
+SYMBOL_SMALL = 10  # 이보다 낮으면 얼룩이다 (픽셀)
+SYMBOL_LARGE = 200  # 이보다 높으면 표나 그림이다. 큰 조각은 보는 데 오래 걸린다
 TRIANGLE_BASE = 0.9  # 밑변은 폭의 이 몫보다 길다. "A"는 두 발뿐이다
 TRIANGLE_SIDES = 0.4  # 가운데 높이에서 두 변은 폭의 이 몫보다 벌어져 있다. "ㅗ"는 한 줄기다
 TRIANGLE_AREA = 0.7  # 둘러싼 네모에서 삼각형의 몫. 흐린 스캔은 꼭대기가 뭉툭해 절반보다 크다
+RING_TALL = 0.5, 1.2  # ○의 높이. 자리 높이의 배수. "아"나 ㉠ 안의 ㅇ은 이보다 작다
+TURNS = 16  # 동그라미는 가운데에서 이만큼으로 나눈 모든 방향에 획이 있다
+RINGS = "○◎"
+CORNER_BAR = 0.8  # 「의 두 획은 폭과 높이의 이 몫보다 길게 이어진다
 TRIM = 0.8  # 찾은 자리는 위아래가 헐렁하다. 줄이지 않으면 작은 마침표를 놓친다
 MARGIN = 0.15  # 줄 끝의 마침표가 잘리지 않게 양옆으로 넓힌다 (자리 높이의 배수)
 
@@ -154,7 +173,7 @@ def pages(path: Path, numbers: Sequence[int]) -> Iterator[list[Line]]:
 def read(image: np.ndarray, scale: float = 1.0) -> list[Line]:
     """흑백 쪽 그림의 줄들. scale: 1포인트의 픽셀 수"""
     image, found = upright(image)
-    found = mark_triangles(image, unstack(image, found))
+    found = mark_symbols(image, unstack(image, found))
     lines = [(box, chars) for box, chars in found if chars]
     texts = [
         measure(image, box, chars, size)
@@ -473,65 +492,146 @@ def _stacked(image: np.ndarray, box: Box) -> list[Box]:
     )
 
 
-def mark_triangles(
+@dataclass(frozen=True)
+class Symbol:
+    """그림에서 찾은 기호 (x, y는 가운데)"""
+
+    text: str
+    x: float
+    y: float
+    width: int
+    height: int
+
+
+def mark_symbols(
     image: np.ndarray, found: list[tuple[Box, list[Char]]]
 ) -> list[tuple[Box, list[Char]]]:
-    """△와 ▲를 그림에서 찾아 넣는다. 모델이 모르는 기호라 빠뜨리는데, 예산서에서는 감소를 뜻하므로
-    "△400"이 "400"이 되면 뜻이 뒤집힌다. 다른 글자로 읽은 자리는 그대로 둔다"""
-    triangles = _triangles(image)
+    """모델이 모르는 기호를 그림에서 찾아 넣는다. 예산서의 △는 감소를 뜻하므로 "△400"이 "400"이
+    되면 뜻이 뒤집히고, 법 이름을 묶는 「」는 "[건축법|"이 되며, 글머리의 ○는 옆 글에 "0"으로
+    붙는다. 모델이 비워 두었거나 비슷한 글자로 읽은 자리만 바꾼다"""
+    symbols = _symbols(_ink(image))
     marked = []
     for box, chars in found:
-        for mark, x, y, w, h in triangles if chars else []:
-            inside = _left(box) <= x <= _right(box) and abs(y - box.y) < box.height / 2
-            if not inside or h > box.height:
-                continue
-            before = [char for char in chars if char.x <= x - w / 2]
-            here = [char for char in chars if abs(char.x - x) < w / 2]
-            after = [char for char in chars if char.x >= x + w / 2]
-            beside = "".join(char.text for char in [*before[-1:], *after[:1]])
-            word = re.search("[A-Za-z]", beside)  # "Δn", "RNA"
-            if not word and all(char.text in LOOKALIKES for char in here):
-                chars = [*before, Char(mark, x), *after]
+        for symbol in symbols:
+            # 모델이 아무것도 못 읽은 자리의 삼각형은 장식이나 화살표다
+            if (chars or symbol.text in RINGS) and _fits(box, symbol):
+                chars = _put(chars, symbol, box.height)
         marked.append((box, chars))
     return marked
 
 
-def _triangles(image: np.ndarray) -> list[tuple[str, float, float, int, int]]:
-    """위를 보는 삼각형들: 기호, 가운데(x, y), 폭, 높이"""
+def _fits(box: Box, symbol: Symbol) -> bool:
+    """줄 안에 글자만 하게 놓인 기호인지"""
+    least, most = RING_TALL if symbol.text in RINGS else (0, 1)
+    return (
+        _left(box) <= symbol.x <= _right(box)
+        and abs(symbol.y - box.y) < box.height / 2
+        and least * box.height <= symbol.height <= most * box.height
+    )
+
+
+def _put(chars: list[Char], symbol: Symbol, size: float) -> list[Char]:
+    """글자들 사이에 넣은 기호. 다른 글자로 읽은 자리면 그대로"""
+    alike = LOOKALIKES[symbol.text]
+    here = max(symbol.width / 2, SYMBOL_HERE * size)
+    rest = [c for c in chars if c.text not in alike or abs(c.x - symbol.x) >= here]
+    if len(chars) - len(rest) > 1:  # 흐려서 붙은 "('"
+        return chars
+    before = [c for c in rest if c.x < symbol.x]
+    after = [c for c in rest if c.x >= symbol.x]
+    for char in (*before[-1:], *after[:1]):
+        gap = abs(char.x - symbol.x)
+        stroke = gap < SYMBOL_ALONE * size and (char.text.isalnum() or gap < symbol.width / 2)
+        beside = re.match(BESIDE.get(symbol.text, "(?!)"), char.text)
+        if stroke or (beside and gap < SYMBOL_BESIDE * size):
+            return chars
+    return [*before, Char(symbol.text, symbol.x), *after]
+
+
+def _symbols(ink: np.ndarray) -> list[Symbol]:
     import cv2
     import numpy as np
 
-    ink = _ink(image)
     # 흑백 두 색으로 스캔하면 변이 점점이 끊긴다. 이으면 옆 글자와 붙기도 하므로 둘 다 본다
     healed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    return _upward(ink) + _upward(healed)
+    return [symbol for drawn in (ink, healed) for symbol in _drawn(drawn)]
 
 
-def _upward(ink: np.ndarray) -> list[tuple[str, float, float, int, int]]:
-    """이어진 잉크 가운데 위를 보는 삼각형"""
+def _drawn(ink: np.ndarray) -> Iterator[Symbol]:
+    """이어진 잉크 가운데 기호"""
     import cv2
-    import numpy as np
 
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     w, h = stats[:, 2], stats[:, 3]
-    likely = (h >= TRIANGLE_SMALL) & (w >= 0.8 * h) & (w <= 1.5 * h)
-    found = []
+    likely = (h >= SYMBOL_SMALL) & (w >= 0.4 * h) & (w <= 1.5 * h) & (h <= SYMBOL_LARGE)
     for n in likely.nonzero()[0]:
         x, y, w, h = stats[n, :4].tolist()
         shape = labels[y : y + h, x : x + w] == n
-        middle = shape[h // 3 : h * 2 // 3].any(0).nonzero()[0]
+        if text := _triangle(shape) or _ring(shape, ink[y : y + h, x : x + w]) or _corner(shape):
+            yield Symbol(text, x + w / 2, y + h / 2, w, h)
+
+
+def _triangle(shape: np.ndarray) -> str | None:
+    """위를 보는 삼각형"""
+    import cv2
+    import numpy as np
+
+    h, w = shape.shape
+    middle = shape[h // 3 : h * 2 // 3].any(0).nonzero()[0]
+    if (
+        w < 0.8 * h
+        or shape[-max(2, h // 6) :].any(0).mean() < TRIANGLE_BASE
+        or np.ptp(middle) < TRIANGLE_SIDES * w
+    ):
+        return None
+    # 흐린 스캔은 변이 끊기므로 바깥을 감싼 모양을 본다. 삼각형은 둘러싼 네모의 절반이다
+    hull = cv2.convexHull(cv2.findNonZero(shape.astype("uint8")))
+    top = shape[0].nonzero()[0].mean() / w
+    if cv2.contourArea(hull) >= TRIANGLE_AREA * (w - 1) * (h - 1) or abs(top - 0.5) >= 0.1:
+        return None
+    return "▲" if shape[h * 2 // 3, w // 2] else "△"
+
+
+def _ring(shape: np.ndarray, ink: np.ndarray) -> str | None:
+    """속이 빈 동그라미. ink: 그 자리의 모든 잉크. ㉠처럼 가운데에 글자가 들었으면 아니다"""
+    h, w = shape.shape
+    if not 0.85 <= w / h <= 1.18:
+        return None
+    far, turns = _around_middle(h, w)
+    around = len(set(turns[shape].tolist())) == TURNS  # "C"는 한쪽이 트여 있다
+    # 네모는 모서리가 멀다
+    if not around or far[shape].max() > 1.15 or ink[far < 0.5].any():
+        return None
+    inner = (ink > shape) & (far < 0.8)
+    return "◎" if len(set(turns[inner].tolist())) == TURNS else "○"
+
+
+@cache
+def _around_middle(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    """네모 안의 픽셀마다 가운데에서 떨어진 거리(변까지가 1)와 방향(TURNS 가운데 몇째)"""
+    import numpy as np
+
+    y, x = np.ogrid[1 / h - 1 : 1 : 2 / h, 1 / w - 1 : 1 : 2 / w]
+    turns = (np.arctan2(y, x) / np.pi + 1) * TURNS / 2
+    return np.hypot(x, y), turns.astype(int) % TURNS
+
+
+def _corner(shape: np.ndarray) -> str | None:
+    """「와, 반 바퀴 돌리면 같은 」"""
+    h, w = shape.shape
+    bar = max(2, h // 6)
+    for text, turned in (("「", shape), ("」", shape[::-1, ::-1])):
+        across, down = turned[:bar].any(0), turned[:, : min(bar, max(2, w // 2))].any(1)
+        inside = turned[h // 3 :, w // 2 + 1 :]
+        stem, foot = turned[h // 2].sum(), turned[-bar:].any(0).sum()  # "["는 발이 나온다
         if (
-            shape[-max(2, h // 6) :].any(0).mean() < TRIANGLE_BASE
-            or np.ptp(middle) < TRIANGLE_SIDES * w
+            across.mean() >= CORNER_BAR
+            and down.mean() >= CORNER_BAR
+            and not inside.any()
+            and foot <= stem + max(1, stem // 3)
         ):
-            continue
-        # 흐린 스캔은 변이 끊기므로 바깥을 감싼 모양을 본다. 삼각형은 둘러싼 네모의 절반이다
-        hull = cv2.convexHull(cv2.findNonZero(shape.astype("uint8")))
-        top = shape[0].nonzero()[0].mean() / w
-        if cv2.contourArea(hull) < TRIANGLE_AREA * (w - 1) * (h - 1) and abs(top - 0.5) < 0.1:
-            solid = shape[h * 2 // 3, w // 2]
-            found.append(("▲" if solid else "△", x + w / 2, y + h / 2, w, h))
-    return found
+            return text
+    return None
 
 
 def _decode(steps: np.ndarray, chars: Sequence[str]) -> list[tuple[str, float, float]]:
@@ -605,6 +705,8 @@ def spaced(text: Text, tight: float = TIGHT) -> list[Glyph]:
 
 def _extra(before: str, after: str) -> float:
     """두 글자 사이에서 더 비어 있어야 하는 폭"""
+    if before == "「" or after == "」":  # 글자만큼 넓게 그리는 글꼴은 안쪽이 비어 있다
+        return math.inf
     ones = ONE_GAP * (before + after).count("1")
     if not before.isdigit():
         return ones
