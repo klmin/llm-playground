@@ -872,7 +872,14 @@ def _level_cells(
     """함께 줄마다 읽을 칸끼리. 예산서는 한 칸에 금액을 여러 줄 적고 옆 칸의 같은 높이에 견줄 금액을
     적으므로, 칸마다 읽으면 어느 줄의 금액인지 알 수 없다. 나머지 칸은 하나씩 읽는다"""
     rows = {cell: _rows(boxes, cells[cell]) for cell in table}
-    figures = [cell for cell in table if all(any(i in amounts for i in r) for r in rows[cell])]
+    figures = dict.fromkeys(  # 차례를 지키는 집합
+        cell for cell in table if all(any(i in amounts for i in r) for r in rows[cell])
+    )
+    names = [cell for cell in table if cell not in figures]
+
+    def overlap(a: Cell, b: Cell) -> bool:
+        """높이가 겹치는지"""
+        return max(a.bottom, b.bottom) < min(a.top, b.top)
 
     def level(a: int, b: int) -> bool:
         return abs(boxes[a].y - boxes[b].y) < SAME_ROW * min(boxes[a].height, boxes[b].height)
@@ -896,19 +903,27 @@ def _level_cells(
         )
         return not upright and max(widths[:-1]) < CELL_FULL * (cell.right - cell.left)
 
-    def paired(a: Cell, b: Cell) -> bool:
-        """높이가 겹치는 곳의 줄이 모두 나란한지. 따로 읽을 이름 너머의 금액은 다른 이름의 것이다"""
-        low, high = max(a.bottom, b.bottom), min(a.top, b.top)
+    def apart(a: Cell, b: Cell) -> bool:
+        """사이의 같은 높이에 따로 읽을 이름이 있는지. 그 너머의 금액은 다른 이름의 것이다"""
         left, right = sorted((a, b), key=lambda cell: cell.left)
-        for cell in table:
-            between = left.right <= cell.left and cell.right <= right.left
-            across = cell.bottom < high and low < cell.top
-            if between and across and cell not in figures and not named(cell, [a, b]):
-                return False
+        return any(
+            left.right <= cell.left
+            and cell.right <= right.left
+            and overlap(cell, a)
+            and overlap(cell, b)
+            and not named(cell, [a, b])
+            for cell in names
+        )
+
+    def paired(a: Cell, b: Cell) -> bool:
+        """높이가 겹치는 곳의 줄이 모두 나란한지"""
+        if not overlap(a, b):
+            return False
+        low, high = max(a.bottom, b.bottom), min(a.top, b.top)
         few, many = sorted(
             ([row[0] for row in rows[c] if low < boxes[row[0]].y < high] for c in (a, b)), key=len
         )
-        return bool(few) and all(any(level(i, j) for j in many) for i in few)
+        return bool(few) and all(any(level(i, j) for j in many) for i in few) and not apart(a, b)
 
     def joined(groups: list[list[Cell]], cell: Cell, near: list[list[Cell]]) -> list[list[Cell]]:
         """칸이 걸친 묶음들을 하나로"""
@@ -922,9 +937,13 @@ def _level_cells(
         groups = joined(groups, cell, near)
     groups = [group for group in groups if sum(len(rows[cell]) > 1 for cell in group) > 1]
 
-    for cell in table:
-        if cell not in figures and (near := [group for group in groups if named(cell, group)]):
-            groups = joined(groups, cell, near)
+    for cell in names:
+        near = [
+            group
+            for group in groups
+            if named(cell, [c for c in group if overlap(cell, c) and not apart(cell, c)])
+        ]
+        groups = joined(groups, cell, near) if near else groups
     together = {cell: sorted(group, key=table.index) for group in groups for cell in group}
     return [
         together.get(cell, [cell])

@@ -893,8 +893,9 @@ def test_아래_행의_이름은_그_행의_첫_금액과_견준다(end):
     assert [sorted(row) for row in found] == [[0, 2, 6, 10], [3, 7, 11], [1, 4, 8, 12], [5, 9, 13]]
 
 
+@pytest.mark.parametrize("first", [None, (100, (150,))])  # 첫 이름은 금액과 나란하다
 @pytest.mark.parametrize("name", [(190, (150, 200)), (100, (220,))])  # 줄바꿈, 가운데
-def test_따로_읽을_이름_너머의_금액과는_묶지_않는다(name):
+def test_따로_읽을_이름_너머의_금액과는_묶지_않는다(name, first):
     """한 행에 `이름 | 금액 | 금액`이 두 번 나란하다"""
     image = paper(1500, 500)
     cv2.rectangle(image, (50, 100), (1250, 300), 60, 2)
@@ -902,18 +903,21 @@ def test_따로_읽을_이름_너머의_금액과는_묶지_않는다(name):
         cv2.line(image, (x, 100), (x, 300), 60, 2)
     figure = (100, (150, 200))
     boxes, cells = [], []
-    for x, (width, rows) in zip(range(150, 1250, 200), [name, figure, figure] * 2, strict=True):
+    for x, (width, rows) in zip(
+        range(150, 1250, 200), [first or name, figure, figure, name, figure, figure], strict=True
+    ):
         cells.append(list(range(len(boxes), len(boxes) + len(rows))))
         boxes += [Box(x, y, width, 40) for y in rows]
     amounts = {i for n in (1, 2, 4, 5) for i in cells[n]}
     found = ocr.reading_order(boxes, ocr.find_grid(image), amounts)
     a, b, c, d, e, f = cells
-    expected = [
-        *([i] for i in a),
-        *map(list, zip(b, c, strict=True)),
-        *([i] for i in d),
-        *map(list, zip(e, f, strict=True)),
-    ]
+    left, right = (
+        [list(row) for row in zip(b, c, strict=True)],
+        [list(row) for row in zip(e, f, strict=True)],
+    )
+    if first:
+        left[0] = [*a, *left[0]]
+    expected = [*([[i] for i in a] if not first else []), *left, *([i] for i in d), *right]
     assert found == expected
 
 
@@ -931,10 +935,10 @@ def test_이름은_다른_이름이_아니라_금액과_견준다():
     cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
     for x in (250, 450, 650):
         cv2.line(image, (x, 100), (x, 400), 60, 2)
-    lines = [(150, (150, 200, 300, 360)), (350, (300, 360)), (550, (150, 200)), (750, (150, 200))]
+    lines = [(150, (150, 200, 300, 360)), (350, (150, 200)), (550, (150, 200)), (750, (300, 360))]
     boxes = [Box(x, y, 100, 40) for x, rows in lines for y in rows]
-    found = ocr.reading_order(boxes, ocr.find_grid(image), {6, 7, 8, 9})
-    assert found == [[0, 6, 8], [1, 7, 9], [2], [3], [4], [5]]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), {4, 5, 6, 7})
+    assert found == [[0, 4, 6], [1, 5, 7], [2], [3], [8], [9]]
 
 
 def test_이름이_여러_행에_걸치면_행들을_함께_읽는다():
