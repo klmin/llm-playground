@@ -501,7 +501,18 @@ def _triangles(image: np.ndarray) -> list[tuple[str, float, float, int, int]]:
     import cv2
     import numpy as np
 
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(_ink(image))
+    ink = _ink(image)
+    # 흑백 두 색으로 스캔하면 변이 점점이 끊긴다. 이으면 옆 글자와 붙기도 하므로 둘 다 본다
+    healed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    return _upward(ink) + _upward(healed)
+
+
+def _upward(ink: np.ndarray) -> list[tuple[str, float, float, int, int]]:
+    """이어진 잉크 가운데 위를 보는 삼각형"""
+    import cv2
+    import numpy as np
+
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     w, h = stats[:, 2], stats[:, 3]
     likely = (h >= TRIANGLE_SMALL) & (w >= 0.8 * h) & (w <= 1.5 * h)
     found = []
@@ -861,15 +872,29 @@ def _level_cells(
     """함께 줄마다 읽을 칸끼리. 예산서는 한 칸에 금액을 여러 줄 적고 옆 칸의 같은 높이에 견줄 금액을
     적으므로, 칸마다 읽으면 어느 줄의 금액인지 알 수 없다. 나머지 칸은 하나씩 읽는다"""
     rows = {cell: _rows(boxes, cells[cell]) for cell in table}
-    listed = {
-        cell
-        for cell in table
-        if len(rows[cell]) > 1 and all(any(i in amounts for i in row) for row in rows[cell])
-    }
+    figures = dict.fromkeys(  # 차례를 지키는 집합
+        cell for cell in table if all(any(i in amounts for i in r) for r in rows[cell])
+    )
+    names = [cell for cell in table if cell not in figures]
 
-    def level(cell: Cell) -> bool:
-        """줄마다 떼어 읽어도 되는지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 떼지 않는다"""
-        if cell in listed or len(rows[cell]) == 1:
+    def overlap(a: Cell, b: Cell) -> bool:
+        """높이가 겹치는지"""
+        return max(a.bottom, b.bottom) < min(a.top, b.top)
+
+    def level(a: int, b: int) -> bool:
+        return abs(boxes[a].y - boxes[b].y) < SAME_ROW * min(boxes[a].height, boxes[b].height)
+
+    def named(cell: Cell, group: list[Cell]) -> bool:
+        """금액의 이름인지. 다음 줄로 넘어간 글과 세로로 쓴 낱말은 줄마다 떼지 않는다"""
+        lines = [row[0] for other in group if other in figures for row in rows[other]]
+        lines = [line for line in lines if cell.bottom < boxes[line].y < cell.top]
+        if not lines:
+            return False
+        first = min(lines, key=lambda line: boxes[line].y)
+        matched = [row for row in rows[cell] if any(level(row[0], line) for line in lines)]
+        if not level(rows[cell][0][0], first) and len(matched) < 2:
+            return False
+        if len(rows[cell]) == 1:
             return True
         widths = [sum(boxes[i].width for i in row) for row in rows[cell]]
         upright = all(
@@ -878,22 +903,67 @@ def _level_cells(
         )
         return not upright and max(widths[:-1]) < CELL_FULL * (cell.right - cell.left)
 
-    def beside(a: Cell, b: Cell) -> bool:
-        top, other = boxes[rows[a][0][0]], boxes[rows[b][0][0]]
-        return abs(a.top - b.top) <= RULE_SNAP and abs(top.y - other.y) < SAME_ROW * min(
-            top.height, other.height
+    def between(a: Cell, b: Cell) -> list[Cell]:
+        """사이의 같은 높이에 있는 이름들"""
+        left, right = sorted((a, b), key=lambda cell: cell.left)
+        return [
+            cell
+            for cell in names
+            if left.right <= cell.left
+            and cell.right <= right.left
+            and overlap(cell, a)
+            and overlap(cell, b)
+        ]
+
+    def apart(a: Cell, b: Cell) -> bool:
+        """사이에 따로 읽을 이름이 있는지. 그 너머의 금액은 다른 이름의 것이다"""
+        return any(not named(cell, [a, b]) for cell in between(a, b))
+
+    alone = [cell for cell in names if not named(cell, [c for c in figures if overlap(cell, c)])]
+
+    def severed(a: Cell, b: Cell) -> bool:
+        """묶으면 따로 읽을 이름이 놓인 행의 경계를 넘는지. 넘으면 금액이 제 이름보다 먼저 나온다"""
+        bottom, top = min(a.bottom, b.bottom), max(a.top, b.top)
+        if (a.bottom, a.top) == (b.bottom, b.top) and not between(a, b):
+            return False  # 같은 행의 옆 칸
+        return any(
+            cell.bottom < top
+            and bottom < cell.top
+            and not (cell.bottom <= bottom and top <= cell.top)
+            for cell in alone
         )
 
+    def linked(a: Cell, b: Cell) -> bool:
+        return overlap(a, b) and not apart(a, b) and not severed(a, b)
+
+    def paired(a: Cell, b: Cell) -> bool:
+        """높이가 겹치는 곳의 줄이 모두 나란한지"""
+        low, high = max(a.bottom, b.bottom), min(a.top, b.top)
+        few, many = sorted(
+            ([row[0] for row in rows[c] if low < boxes[row[0]].y < high] for c in (a, b)), key=len
+        )
+        return bool(few) and all(any(level(i, j) for j in many) for i in few) and linked(a, b)
+
+    def joined(groups: list[list[Cell]], cell: Cell, near: list[list[Cell]]) -> list[list[Cell]]:
+        """칸이 걸친 묶음들을 하나로"""
+        rest = [group for group in groups if group not in near]
+        return [*rest, [*(other for group in near for other in group), cell]]
+
+    # 여러 행을 합쳤거나 스캔에서 행 사이의 선이 사라진 칸은 옆 칸들과 높이가 다르다
     groups: list[list[Cell]] = []
-    for cell in table:
-        if groups and beside(groups[-1][-1], cell) and level(groups[-1][-1]) and level(cell):
-            groups[-1].append(cell)
-        else:
-            groups.append([cell])
+    for cell in figures:
+        near = [group for group in groups if any(paired(cell, other) for other in group)]
+        groups = joined(groups, cell, near)
+    groups = [group for group in groups if sum(len(rows[cell]) > 1 for cell in group) > 1]
+
+    for cell in names:
+        near = [group for group in groups if named(cell, [c for c in group if linked(cell, c)])]
+        groups = joined(groups, cell, near) if near else groups
+    together = {cell: sorted(group, key=table.index) for group in groups for cell in group}
     return [
-        part
-        for group in groups
-        for part in ([group] if len(listed.intersection(group)) > 1 else [[c] for c in group])
+        together.get(cell, [cell])
+        for cell in table
+        if cell not in together or cell == together[cell][0]
     ]
 
 

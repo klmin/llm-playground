@@ -1,6 +1,7 @@
 """스캔한 쪽 읽기. 모델 없이 그림과 글자 자리로 확인한다. 실제 모델은 OCR_MODEL_TEST=1이면 쓴다"""
 
 import os
+import random
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -849,11 +850,210 @@ def test_일부만_금액인_칸은_칸마다_읽는다():
     assert ocr.reading_order(boxes, grid, set(range(6))) == [[0, 3], [1, 4], [2, 5]]
 
 
-def test_여러_행에_걸친_칸은_옆_행과_섞지_않는다():
+def test_높이가_다른_칸의_금액도_옆_칸과_줄을_맞춘다():
+    """여러 행을 합친 칸이거나, 흑백으로 스캔해 행 사이의 선이 칸마다 다르게 사라졌다"""
     amounts = (100, (150, 200, 330), True)
+    assert budget(amounts, amounts, amounts, split=260) == [[0, 3, 6], [1, 4, 7], [2, 5, 8]]
+
+
+def test_겹치는_높이의_줄만_견준다():
+    upper = (100, (130, 180, 230), True)
+    found = budget((100, (130, 330), True), upper, upper, split=280)
+    assert found == [[0, 2, 5], [3, 6], [4, 7], [1]]
+    # 겹치는 높이에 견줄 줄이 없다
     upper = (100, (150, 200), True)
-    found = budget(amounts, upper, upper, split=260)
-    assert found == [[0], [1], [2], [3, 5], [4, 6]]
+    assert budget((100, (310, 360), True), upper, upper, split=260) == [[0], [1], [2, 4], [3, 5]]
+
+
+def test_줄이_어긋난_금액은_묶지_않는다():
+    amounts, sparse = (100, (150, 200, 330), True), (100, (150, 330), True)
+    assert budget(amounts, sparse, sparse) == [[0, 3, 5], [1], [2, 4, 6]]  # 빈 줄은 괜찮다
+    middle = (100, (175, 330), True)
+    assert budget(amounts, middle, middle) == [[0], [1], [2], [3, 5], [4, 6]]
+
+
+def test_첫_줄이_금액보다_낮은_이름도_두_줄이_나란하면_함께_읽는다():
+    amounts = (100, ROWS, True)
+    assert budget((100, (200, 250), False), amounts, amounts) == [[2, 5], [0, 3, 6], [1, 4, 7]]
+    assert budget((100, (200,), False), amounts, amounts) == [[0], [1, 4], [2, 5], [3, 6]]
+
+
+@pytest.mark.parametrize("end", [650, 850])
+def test_아래_행의_이름은_그_행의_첫_금액과_견준다(end):
+    """end가 650이면 마지막 금액 칸만 두 행을 합쳐, 위아래 행의 금액이 한 묶음이 된다"""
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    for x in (250, 450, 650):
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    cv2.line(image, (50, 260), (end, 260), 60, 2)
+    rows = (150, 200, 310, 360)
+    lines = [(150, (150, 310)), (350, rows), (550, rows), (750, rows)]
+    boxes = [Box(x, y, 100, 40) for x, ys in lines for y in ys]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), set(range(2, 14)))
+    # 한 줄 안은 나중에 왼쪽부터 놓는다
+    assert [sorted(row) for row in found] == [[0, 2, 6, 10], [3, 7, 11], [1, 4, 8, 12], [5, 9, 13]]
+
+
+@pytest.mark.parametrize("first", [None, (100, (150,))])  # 첫 이름은 금액과 나란하다
+@pytest.mark.parametrize("name", [(190, (150, 200)), (100, (220,))])  # 줄바꿈, 가운데
+def test_따로_읽을_이름_너머의_금액과는_묶지_않는다(name, first):
+    """한 행에 `이름 | 금액 | 금액`이 두 번 나란하다"""
+    image = paper(1500, 500)
+    cv2.rectangle(image, (50, 100), (1250, 300), 60, 2)
+    for x in range(250, 1250, 200):
+        cv2.line(image, (x, 100), (x, 300), 60, 2)
+    figure = (100, (150, 200))
+    boxes, cells = [], []
+    for x, (width, rows) in zip(
+        range(150, 1250, 200), [first or name, figure, figure, name, figure, figure], strict=True
+    ):
+        cells.append(list(range(len(boxes), len(boxes) + len(rows))))
+        boxes += [Box(x, y, width, 40) for y in rows]
+    amounts = {i for n in (1, 2, 4, 5) for i in cells[n]}
+    found = ocr.reading_order(boxes, ocr.find_grid(image), amounts)
+    a, b, c, d, e, f = cells
+    left, right = (
+        [list(row) for row in zip(b, c, strict=True)],
+        [list(row) for row in zip(e, f, strict=True)],
+    )
+    if first:
+        left[0] = [*a, *left[0]]
+    expected = [*([[i] for i in a] if not first else []), *left, *([i] for i in d), *right]
+    assert found == expected
+
+
+def test_사이에_있는_칸이_같은_높이의_따로_읽을_이름일_때만_떼어_읽는다():
+    amounts = (100, ROWS, True)
+    assert budget(amounts, (100, (150,), False), amounts) == [[0, 3, 4], [1, 5], [2, 6]]
+    assert budget(amounts, (100, (175,), True), amounts) == [[0, 4], [1, 5], [2, 6], [3]]
+
+
+def lattice(*columns):
+    """행의 높이가 160인 표. columns: 칸들의 줄 높이(위부터), 폭, 금액인지"""
+    right = 50 + 200 * len(columns)
+    bottom = max(260 + (y - 100) // 160 * 160 for cells, *_ in columns for y in cells[-1])
+    image = paper(right + 50, bottom + 50)
+    cv2.rectangle(image, (50, 100), (right, bottom), 60, 2)
+    boxes, amounts = [], set()
+    for x, (cells, width, amount) in zip(range(50, right, 200), columns, strict=True):
+        cv2.line(image, (x, 100), (x, bottom), 60, 2)
+        for cell in cells[:-1]:
+            end = 260 + (cell[-1] - 100) // 160 * 160
+            cv2.line(image, (x, end), (x + 200, end), 60, 2)
+        rows = [y for cell in cells for y in cell]
+        amounts |= set(range(len(boxes), len(boxes) + len(rows))) if amount else set()
+        boxes += [Box(x + 100, y, width, 40) for y in rows]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), amounts)
+    return [sorted(row) for row in found]
+
+
+SPLIT = ([(150, 200), (310, 360)], 100, True)
+MERGED = ([(150, 200, 310, 360)], 100, True)
+
+
+def test_따로_읽을_이름이_있는_행의_경계를_넘어_묶지_않는다():
+    """마지막 금액 칸만 두 행을 합쳤다. 이으면 아래 금액이 제 이름보다 먼저 나온다"""
+    names = ([(150,), (310, 360)], 190, False)  # 아래 이름은 줄바꿈됐다
+    found = lattice(names, SPLIT, SPLIT, MERGED)
+    assert found.index([1]) < found.index([5, 9])
+    # 따로 읽을 이름이 두 행에 걸쳐 있으면 행의 경계가 아니다
+    found = lattice(([(150, 200)], 190, False), SPLIT, MERGED)
+    assert found == [[0], [1], [2, 6], [3, 7], [4, 8], [5, 9]]
+
+
+def test_이름을_사이에_둔_같은_높이의_칸도_행의_경계를_넘어_묶지_않는다():
+    middle = ([(175,), (310,)], 100, False)  # 위 이름은 세로 가운데에 있다
+    level = ([(150,), (310,)], 100, False)
+    found = lattice(middle, SPLIT, MERGED, level, MERGED, MERGED)
+    assert all([i] in found for i in range(6, 10))  # 왼쪽의 합친 칸
+    assert [[12, 16], [13, 17], [14, 18], [15, 19]] == [row for row in found if len(row) > 1]
+
+
+def test_다른_행에_있는_따로_읽을_이름은_막지_않는다():
+    names = ([(150, 200), (310, 360), (500,)], 100, False)  # 마지막 이름만 가운데에 있다
+    split = ([(150, 200), (310, 360), (470, 520)], 100, True)
+    merged = ([(150, 200, 310, 360), (470, 520)], 100, True)
+    found = lattice(names, split, merged)
+    assert found[:4] == [[0, 5, 11], [1, 6, 12], [2, 7, 13], [3, 8, 14]]
+
+
+def test_같은_높이의_옆_칸은_행의_경계가_있어도_줄마다_읽는다():
+    names = ([(150,), (310, 360)], 190, False)
+    assert lattice(names, MERGED, MERGED) == [[0], [3, 7], [4, 8], [5, 9], [6, 10], [1], [2]]
+
+
+def test_여러_행에_걸친_분류도_첫_행의_줄과_함께_읽는다():
+    names = ([(150, 200), (310,)], 100, False)
+    found = lattice(([(150, 200)], 100, False), names, SPLIT, SPLIT)
+    assert found == [[0, 2, 5, 9], [1, 3, 6, 10], [4, 7, 11], [8, 12]]
+
+
+def test_무작위_표에서_금액이_같은_행의_제_이름보다_먼저_나오지_않는다():
+    """이름은 한 줄, 줄바꿈, 가운데, 금액마다 가운데 하나다. 금액 칸은 두 행을 합치기도 한다"""
+    for seed in range(400):
+        rng = random.Random(seed)
+        kinds, count = (
+            rng.choice(["NFF", "NFFF", "NFFNFF", "CNFF", "NNFF", "NFFN"]),
+            rng.choice([2, 3]),
+        )
+        amounts = [rng.choice([1, 2, 3]) for _ in range(count)]
+        image = paper(200 * len(kinds) + 100, 160 * count + 100)
+        right = 50 + 200 * len(kinds)
+        cv2.rectangle(image, (50, 50), (right, 50 + 160 * count), 60, 2)
+        boxes, cells = [], []
+        for x, kind in enumerate(kinds):
+            left, spans = 50 + 200 * x, [(row, row + 1) for row in range(count)]
+            cv2.line(image, (left, 50), (left, 50 + 160 * count), 60, 2)
+            if kind == "C":
+                spans = [(0, count)]
+            elif kind == "F" and rng.random() < 0.35:
+                at = rng.randrange(count - 1)
+                spans[at : at + 2] = [(at, at + 2)]
+            for start, end in spans:
+                top = 50 + 160 * start
+                cv2.line(image, (left, top), (left + 200, top), 60, 2)
+                level = [
+                    80 + 160 * r + 45 * n for r in range(start, end) for n in range(amounts[r])
+                ]
+                form = (
+                    "금액" if kind == "F" else rng.choice(["한 줄", "줄바꿈", "가운데", "금액마다"])
+                )
+                lines = {
+                    "금액": level,
+                    "한 줄": [top + 30],
+                    "줄바꿈": [top + 30, top + 75],
+                    "가운데": [top + 80 * (end - start)],
+                    "금액마다": level[: amounts[start]],
+                }[form]
+                first = len(boxes)
+                boxes += [Box(left + 100, y, 190 if form == "줄바꿈" else 100, 30) for y in lines]
+                cells.append((kind, x, (start, end), range(first, len(boxes))))
+        figures = {i for kind, *_, own in cells if kind == "F" for i in own}
+        found = ocr.reading_order(boxes, ocr.find_grid(image), figures)
+        place = {i: n for n, row in enumerate(found) for i in row}
+        assert len(place) == len(boxes)
+        for kind, x, span, own in cells:
+            following = kinds[x + 1 :].split("N")[0].count("F") if kind == "N" else 0
+            for other, at, row, values in cells:
+                if other == "F" and x < at <= x + following and row == span:
+                    assert place[own[0]] <= min(place[i] for i in values), f"seed {seed}"
+
+
+def test_이름은_다른_이름이_아니라_금액과_견준다():
+    image = paper(900, 500)
+    cv2.rectangle(image, (50, 100), (850, 400), 60, 2)
+    for x in (250, 450, 650):
+        cv2.line(image, (x, 100), (x, 400), 60, 2)
+    lines = [(150, (150, 200, 300, 360)), (350, (150, 200)), (550, (150, 200)), (750, (300, 360))]
+    boxes = [Box(x, y, 100, 40) for x, rows in lines for y in rows]
+    found = ocr.reading_order(boxes, ocr.find_grid(image), {4, 5, 6, 7})
+    assert found == [[0, 4, 6], [1, 5, 7], [2], [3], [8], [9]]
+
+
+def test_이름이_여러_행에_걸치면_행들을_함께_읽는다():
+    rows = (150, 200, 310, 360)
+    found = budget((100, rows, False), (100, rows, True), (100, rows, True), split=260)
+    assert found == [[0, 4, 8], [1, 5, 9], [2, 6, 10], [3, 7, 11]]
 
 
 @pytest.mark.parametrize(
@@ -909,6 +1109,20 @@ def test_테두리가_끊긴_삼각형도_찾는다():
     image = paper(200, 200)
     triangle(image, 45, 110)
     image[98:103, 47:60] = 240  # 오른쪽 변이 끊겼다
+    assert marked(image, *FOUR) == "△400"
+
+
+def test_밑변이_점점이_끊긴_삼각형도_찾는다():
+    image = paper(200, 200)
+    triangle(image, 45, 110)
+    image[108:112, 38:54:4] = image[108:112, 39:54:4] = 240  # 흑백 두 색으로 스캔했다
+    assert marked(image, *FOUR) == "△400"
+
+
+def test_이으면_옆_글자와_붙는_삼각형도_찾는다():
+    image = paper(200, 200)
+    triangle(image, 45, 110)
+    image[80:112, 58:62] = 20  # 3픽셀 떨어진 획
     assert marked(image, *FOUR) == "△400"
 
 
