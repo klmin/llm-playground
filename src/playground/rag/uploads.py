@@ -117,10 +117,8 @@ def retry(user: str | None, name: str) -> bool:
     if not path.is_file():
         return False
     source = _source(path)
-    version = upload_state.begin(source)
-    if queued():
-        upload_state.ready(source, version)
-    else:
+    version = upload_state.ready(source)
+    if not queued():
         index(source, version)
     return True
 
@@ -131,7 +129,7 @@ def _change(path: Path, new: Path | None) -> upload_state.State:
         _change_now(path, new)
         return "done"
     source = _source(path)
-    version = upload_state.begin(source)
+    upload_state.begin(source)
     if new:
         os.replace(new, path)
     else:
@@ -142,7 +140,7 @@ def _change(path: Path, new: Path | None) -> upload_state.State:
             store.remove_source(source, root().as_posix())
         except Exception as e:
             log.warning("지운 파일을 색인에서 바로 빼지 못했습니다: %s", type(e).__name__)
-    upload_state.ready(source, version)
+    upload_state.ready(source)
     return "queued"
 
 

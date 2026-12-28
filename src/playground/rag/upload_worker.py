@@ -109,7 +109,7 @@ def main() -> None:
     if args.retry_failed:
         sources = upload_state.failed()
         for source in sources:
-            upload_state.ready(source, upload_state.begin(source))
+            upload_state.ready(source)
         print(f"{len(sources)}개를 다시 시켰습니다. agent-api가 켜져 있으면 곧 보냅니다")
         return
     # 라이브러리는 요청마다, 임베딩 묶음마다 한 줄씩 남겨 파일이 끝난 줄이 묻힌다

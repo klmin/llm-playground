@@ -49,7 +49,20 @@ def _db() -> Iterator[sqlite3.Connection]:
 
 
 def begin(source: str) -> int:
-    """source를 바꾸기 전에 할 일을 적고 새 버전을 돌려준다. 바꾼 뒤 ready를 부른다"""
+    """source를 바꾸기 전에 할 일을 적는다. 바꾸고 나면 ready를 부른다"""
+    return _request(source, SAVING_SECONDS)
+
+
+def ready(source: str) -> int:
+    """지금 있는 파일을 색인하게 한다.
+
+    늘 새 버전을 만든다. 파일을 옮기는 사이에 다른 요청이나 프로세스(--retry-failed)가 끼어들어
+    옛 파일로 끝났다고 적었어도, 옮긴 뒤의 파일을 다시 색인하게 된다
+    """
+    return _request(source, 0)
+
+
+def _request(source: str, delay: float) -> int:
     now = time.time()
     with _db() as conn:
         [version] = conn.execute(
@@ -59,25 +72,17 @@ def begin(source: str) -> int:
             " version = max(version + 1, excluded.version), state = 'queued', reason = NULL,"
             " chunks = NULL, updated_at = excluded.updated_at, due_at = excluded.due_at"
             " RETURNING version",
-            (source, time.time_ns(), now, now + SAVING_SECONDS),
+            (source, time.time_ns(), now, now + delay),
         ).fetchone()
     return version
 
 
-def ready(source: str, version: int) -> None:
-    _due(source, version, time.time())
-
-
 def sent(source: str, version: int) -> None:
-    _due(source, version, time.time() + RESEND_SECONDS)
-
-
-def _due(source: str, version: int, at: float) -> None:
     # 보내는 사이에 작업자가 끝냈으면(due_at이 NULL) 되살리지 않는다
     with _db() as conn:
         conn.execute(
             "UPDATE uploads SET due_at = ? WHERE source = ? AND version = ? AND due_at IS NOT NULL",
-            (at, source, version),
+            (time.time() + RESEND_SECONDS, source, version),
         )
 
 

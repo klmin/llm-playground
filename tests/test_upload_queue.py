@@ -107,6 +107,23 @@ def test_파일을_다_옮기기_전에는_보내지_않고_옮기다_죽으면_
     assert work() == ["indexed"] and found() == ["출장비 5만원"]
 
 
+def test_파일을_옮기는_사이에_다시_시켜도_새_파일이_색인된다(monkeypatch):
+    put()
+    work()
+    move = os.replace
+
+    def retried_meanwhile(*args):
+        assert uploads.retry("kim", "a.md")
+        assert work() == ["indexed"]  # 아직 옛 파일이다
+        move(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(uploads.os, "replace", retried_meanwhile)
+        put(text="출장비 6만원", replace=True)
+    assert states() == {"a.md": "queued"}
+    assert work() == ["indexed"] and found() == ["출장비 6만원"]
+
+
 def test_Kafka가_메시지를_잃으면_다시_보낸다(monkeypatch):
     put()
     lost = deliver()
