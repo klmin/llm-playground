@@ -197,6 +197,17 @@ OpenSearch를 쓰면 `agent-api`의 http://127.0.0.1:8000/files 에서 드라이
 - nori로 자른 말과, 두 글자씩 자른 보조 색인에서 이어진 글자를 함께 찾는다. nori만으로는 문서에 그대로 있는 낱말도 놓친다(`docs/progress.md`).
 - API: `GET /files/search?q=출장비&type=pdf&page=1`
 
+### 화면에서 파일 올리기
+
+`agent-api`의 http://127.0.0.1:8000/uploads 에서 파일을 고르거나 끌어다 놓으면 바로 색인되어, 다음 질문과 파일 찾기에 쓰인다. `rag-ingest`를 돌리지 않아도 된다. Chroma와 OpenSearch 모두 된다.
+
+- 파일은 `uploads/`(`UPLOAD_DIR`)에 사용자마다 따로 둔다. git에는 올라가지 않는다.
+- 권한(ACL)과 로그인을 켜면 **올린 사람만** 찾고 물어볼 수 있다. 켜지 않으면 이 서버를 쓰는 모두가 본다.
+- 같은 이름이 있으면 바꿀지 묻는다. 읽을 수 없는 파일은 받지 않고, 바꾸다 실패하면 옛 파일과 색인으로 되돌린다.
+- 한 번에 하나씩 색인한다. 크기와 시간의 상한은 `rag-ingest`와 같다(`INGEST_MAX_MB` 등).
+- 임베딩 모델이나 검색 DB를 바꿨으면 `uv run rag-ingest uploads`로 다시 색인한다. 주인은 그대로다.
+- API: `PUT /uploads/files/출장.md`(본문이 파일 내용), `GET /uploads/files`, `DELETE /uploads/files/출장.md`
+
 ### 문서 권한 (ACL)
 
 드라이브처럼 사용자마다 볼 수 있는 문서가 다르면, 검색 단계에서부터 그 사용자가 볼 수 있는 문서만 찾아야 한다. 답을 만든 뒤 거르면 이미 모델이 읽은 뒤다.
@@ -678,7 +689,7 @@ uv run pytest
 OpenSearch 테스트는 서버 주소를 줄 때만 돈다(CI에서는 늘 돈다). 임시 인덱스를 만들고 지우므로 색인해 둔 문서는 그대로다.
 
 ```powershell
-$env:OPENSEARCH_TEST_URL = "http://localhost:9200"; uv run pytest tests/test_opensearch.py tests/test_store.py
+$env:OPENSEARCH_TEST_URL = "http://localhost:9200"; uv run pytest tests/test_opensearch.py tests/test_store.py tests/test_uploads.py
 ```
 
 테스트는 API 키 없이 돈다. PR을 열면 CI와 Codex 리뷰가 자동으로 돈다.

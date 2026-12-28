@@ -7,6 +7,7 @@ import pytest
 
 from playground import llm
 from playground.rag import acl, acl_eval
+from playground.rag.homes import home
 from playground.rag.store import Hit
 from playground.workflows import agent, graph_agent, multi_agent
 from playground.workflows.agent_tools import local_tool
@@ -40,15 +41,19 @@ def test_사용자는_본인_그룹_누구나에게_열린_문서만_본다(user
 
 def test_default가_비면_docs에서_허락된_문서만_본다():
     private = acl.parse({"docs": {"a.md": ["kim"], "b.md": ["*"]}})
-    assert private.scope("kim") == acl.Scope("in", frozenset({"a.md", "b.md"}))
-    assert private.scope("lee").where() == {"source": {"$in": ["b.md"]}}
-    nobody = acl.parse({"docs": {"a.md": ["kim"]}}).scope("lee")
+    assert private.scope("kim") == acl.Scope("in", frozenset({"a.md", "b.md"}), home("kim"))
+    assert private.scope(None).where() == {
+        "$and": [{"private": {"$ne": True}}, {"source": {"$in": ["b.md"]}}]
+    }
+    nobody = acl.parse({"docs": {"a.md": ["kim"]}}).scope(None)
     assert nobody.empty and not nobody.allows("new.md")  # 목록에 없는 새 문서도 막힌다
 
 
-def test_막을_문서가_없으면_조건_없이_검색한다():
-    assert acl.parse({"default": ["*"]}).scope("lee").where() is None
-    assert POLICY.scope("kim").where() is None
+def test_막을_문서가_없으면_올린_파일만_거른다():
+    assert acl.parse({"default": ["*"]}).scope(None).where() == {"private": {"$ne": True}}
+    assert POLICY.scope("kim").where() == {
+        "$or": [{"private": {"$ne": True}}, {"owner": home("kim")}]
+    }
 
 
 @pytest.mark.parametrize(

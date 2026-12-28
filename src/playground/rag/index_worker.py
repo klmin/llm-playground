@@ -35,7 +35,7 @@ from opentelemetry import trace
 from playground import telemetry
 from playground.jobs import bus
 from playground.rag import index_events
-from playground.rag.index_events import FileEvent
+from playground.rag.index_events import FileEvent, index_db
 
 log = logging.getLogger(__name__)
 
@@ -44,10 +44,6 @@ GROUP = "rag-indexers"
 
 def topic() -> str:
     return os.getenv("INDEX_EVENTS_TOPIC", "file-events")
-
-
-def index_db() -> str:
-    return os.getenv("INDEX_DB", ".index.db")
 
 
 def handle(message: Any, folder: Path, db_path: str, size: int = 400, overlap: int = 80) -> str:

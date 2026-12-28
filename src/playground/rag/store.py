@@ -19,7 +19,7 @@ from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
 from playground import tracing
-from playground.rag import opensearch, references
+from playground.rag import homes, opensearch, references
 from playground.rag import rerank as reranking
 from playground.rag.acl import Scope
 from playground.rag.cache import embedding_model
@@ -135,11 +135,15 @@ def replace_source(
     extra: 청크마다 같이 남길 값 (예: 청크 크기. 평가 결과에 어떤 설정이었는지 남길 때 쓴다)
     """
     col = collection()
+    owner = homes.owner_of(folder, source)
+    # 권한(acl.Scope)이 거르는 표시. 주인이 없으면 남기지 않는다. 벡터 검색은 구절에서 거르므로
+    # 구절에도 똑같이 남긴다
+    owned = {"private": True, "owner": owner} if owner else {}
     # 다른 폴더에 상대 경로가 같은 문서가 있어도 섞이지 않게 조회와 ID를 폴더별로 나눈다
     old_ids = set(col.get(where=_in_folder(folder, source), include=[])["ids"])
     new_ids = [f"{folder}::{c.id}" for c in chunks]
     vectors = embed([c.text for c in chunks]) if chunks else []
-    _replace_passages(source, folder, dict(zip(new_ids, chunks, strict=True)))
+    _replace_passages(source, folder, dict(zip(new_ids, chunks, strict=True)), owned)
     if chunks:
         col.upsert(
             ids=new_ids,
@@ -147,7 +151,7 @@ def replace_source(
             documents=[c.text for c in chunks],
             metadatas=[
                 {**(extra or {}), **_page(c), "source": c.source, "index": c.index}
-                | {"folder": folder}
+                | {"folder": folder, **owned}
                 for c in chunks
             ],
         )
@@ -156,11 +160,11 @@ def replace_source(
         col.delete(ids=sorted(stale))
 
 
-def _replace_passages(source: str, folder: str, chunks: dict[str, Chunk]) -> None:
-    """한 문서의 구절을 통째로 바꾼다. chunks: 청크 ID → 청크"""
+def _replace_passages(source: str, folder: str, chunks: dict[str, Chunk], owned: dict) -> None:
+    """한 문서의 구절을 통째로 바꾼다. chunks: 청크 ID → 청크, owned: 주인 표시"""
     col = _passages()
     rows = [
-        (f"{id_}/{n}", text, {"folder": folder, "source": source, "chunk": id_})
+        (f"{id_}/{n}", text, {"folder": folder, "source": source, "chunk": id_, **owned})
         for id_, chunk in chunks.items()
         for n, text in enumerate(passages(chunk.text))
     ]
@@ -186,9 +190,7 @@ def _page(c: Chunk) -> dict:
 
 def remove_missing(folder: str, keep: set[str]) -> list[str]:
     """folder에서 색인했지만 지금은 keep에 없는(삭제·이름 변경된) 문서의 청크를 지운다."""
-    col = collection()
-    metadatas = col.get(where={"folder": folder}, include=["metadatas"])["metadatas"] or []
-    gone = sorted({str(m["source"]) for m in metadatas} - keep)
+    gone = sorted(sources(folder) - keep)
     for source in gone:
         remove_source(source, folder)
     return gone
@@ -210,6 +212,16 @@ def source_fingerprint(source: str, folder: str = "") -> str | None:
     """
     got = collection().get(where=_in_folder(folder, source), include=["metadatas"])
     return _common_fingerprint(got["metadatas"] or [])
+
+
+def chunk_count(source: str, folder: str = "") -> int:
+    return len(collection().get(where=_in_folder(folder, source), include=[])["ids"])
+
+
+def sources(folder: str) -> set[str]:
+    """folder에서 색인한 문서들"""
+    metadatas = collection().get(where={"folder": folder}, include=["metadatas"])["metadatas"]
+    return {str(m["source"]) for m in metadatas or []}
 
 
 def fingerprints(folder: str) -> dict[str, str | None]:
@@ -389,6 +401,8 @@ def _follow_references(
     # 띄어쓰기만 다른 제목("출장 규정"과 PDF에서 뽑은 "출장규정")은 같은 제목이다
     places: dict[str, list[dict]] = defaultdict(list)
     for doc, meta in zip(first["documents"] or [], first["metadatas"] or [], strict=True):
+        if scope and meta.get("owner") and not _allowed(scope, meta):
+            continue  # 남이 올린 같은 제목의 파일 때문에 내 참조가 끊기지 않게 한다
         if title := references.title_key(references.doc_title(doc)):
             places[title].append(meta)
     by_path = {_display_path(m): m for metas in places.values() for m in metas}
@@ -396,7 +410,7 @@ def _follow_references(
     def locate(h: Hit, title: str) -> str | None:
         candidates = [(str(m.get("folder") or ""), _display_path(m)) for m in places[title]]
         target = references.pick_target(candidates, h.folder)
-        if target is None or (scope and not scope.allows(str(by_path[target]["source"]))):
+        if target is None or (scope and not _allowed(scope, by_path[target])):
             return None  # 가리킨 문서를 볼 수 없으면 따라가지 않는다
         return target
 
@@ -406,6 +420,10 @@ def _follow_references(
         return _closest(col, query, target)
 
     return references.follow(hits, k, list(places), locate, find)
+
+
+def _allowed(scope: Scope, meta: dict) -> bool:
+    return scope.allows(str(meta["source"]), meta.get("owner"))
 
 
 def _closest(col, query: str, where: dict) -> Hit | None:
