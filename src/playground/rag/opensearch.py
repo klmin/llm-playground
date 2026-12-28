@@ -24,7 +24,7 @@ from typing import Any
 from opensearchpy import OpenSearch, exceptions, helpers
 
 # 매핑(MAPPINGS, 분석기)을 바꾸면 올린다. 이미 만든 필드는 바꿀 수 없어 새 인덱스가 필요하다
-VERSION = 2
+VERSION = 3
 # 한 요청에 쓰고 읽는 문서 수. 본문까지 읽으므로 상한(10,000)보다 작게 잡는다
 PAGE = 1000
 MAX_RESULTS = 10_000  # index.max_result_window의 기본값
@@ -71,6 +71,8 @@ MAPPINGS = {
         "source": KEYWORD,
         "chunk": KEYWORD,
         "index": {"type": "integer"},
+        "owner": KEYWORD,
+        "private": {"type": "boolean"},
         # 파일 찾기(search_files)용. store는 모르고, 저장할 때 folder와 source로 만든다
         "file": KEYWORD,
         "type": KEYWORD,
@@ -362,11 +364,16 @@ def _filters(where: dict | None) -> list[dict]:
     [(field, condition)] = where.items()
     if field == "$and":
         return [f for part in condition for f in _filters(part)]
+    if field == "$or":
+        parts = [{"bool": {"filter": _filters(part)}} for part in condition]
+        return [{"bool": {"should": parts, "minimum_should_match": 1}}]
     if not isinstance(condition, dict):
         return [{"term": {field: condition}}]
     [(operator, values)] = condition.items()
     if operator == "$in":
         return [{"terms": {field: values}}]
+    if operator == "$ne":
+        return [{"bool": {"must_not": {"term": {field: values}}}}]
     if operator == "$nin":
         return [{"bool": {"must_not": {"terms": {field: values}}}}]
     raise ValueError(f"옮길 수 없는 조건입니다: {operator}")

@@ -84,7 +84,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --group dev --extra local-embed --extra ocr
-      - run: uv run pytest tests/test_opensearch.py tests/test_store.py
+      - run: uv run pytest tests/test_opensearch.py tests/test_store.py tests/test_uploads.py
         env:
           OPENSEARCH_TEST_URL: http://localhost:9200
       # 캐시는 retrieval-eval이 저장한다

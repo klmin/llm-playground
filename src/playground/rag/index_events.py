@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -85,6 +86,10 @@ def _relative(source: Any) -> str:
     if path is None or "\\" in source or path.is_absolute() or ".." in path.parts:
         raise ValueError(f"source는 폴더 안의 상대 경로여야 합니다: {source!r}")
     return path.as_posix()
+
+
+def index_db() -> str:
+    return os.getenv("INDEX_DB", ".index.db")
 
 
 def connect(path: str) -> sqlite3.Connection:

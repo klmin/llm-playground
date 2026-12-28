@@ -13,6 +13,7 @@
 대상: "*"(누구나, 로그인하지 않은 사용자 포함), 사용자 이름, "group:<이름>".
 ACL_PATH가 없으면 권한 검사를 하지 않는다(지금까지처럼 모든 문서). 있으면 사용자를 모를 때
 (None) "*"에 열린 문서만 본다. 권한을 몰라서 다 보여 주는 쪽으로 열리지 않게 한다.
+화면에서 올린 파일(rag/uploads.py)은 여기 적지 않아도 올린 사람만 본다.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from playground.rag.homes import home
+
 EVERYONE = "*"
 GROUP = "group:"
 
@@ -36,23 +39,37 @@ _current_user: ContextVar[str | None] = ContextVar("acl_user", default=None)
 
 @dataclass(frozen=True)
 class Scope:
-    """검색 범위. mode="in"이면 sources만, "nin"이면 sources를 뺀 나머지를 볼 수 있다."""
+    """검색 범위. mode="in"이면 sources만, "nin"이면 sources를 뺀 나머지를 볼 수 있다.
+
+    올린 파일(주인이 있는 문서)은 sources와 상관없이 주인(owner)만 본다.
+    """
 
     mode: str
     sources: frozenset[str]
+    owner: str | None = None
 
     @property
     def empty(self) -> bool:
         """볼 수 있는 문서가 하나도 없다 (Chroma에 빈 $in을 보내지 않고 바로 0건)."""
-        return self.mode == "in" and not self.sources
+        return self.mode == "in" and not self.sources and self.owner is None
 
-    def where(self) -> dict[str, Any] | None:
-        """Chroma where 조건. 막을 문서가 없으면 None (조건 없음)."""
-        if self.mode == "nin" and not self.sources:
-            return None
-        return {"source": {f"${self.mode}": sorted(self.sources)}}
+    def where(self) -> dict[str, Any]:
+        """Chroma where 조건.
 
-    def allows(self, source: str) -> bool:
+        올린 파일은 막을 목록을 만들지 않고 청크에 남긴 표시(store.replace_source)로 거른다.
+        목록은 만든 뒤에 올라온 파일을 놓쳐 남에게 보일 수 있다.
+        """
+        mine = {"owner": self.owner or ""}  # 주인 이름은 비어 있지 않아 ""는 아무것도 맞지 않는다
+        if self.mode == "in" and not self.sources:
+            return mine
+        public: dict[str, Any] = {"private": {"$ne": True}}  # 표시가 없는 청크도 맞는다
+        if self.sources:
+            public = {"$and": [public, {"source": {f"${self.mode}": sorted(self.sources)}}]}
+        return public if self.owner is None else {"$or": [public, mine]}
+
+    def allows(self, source: str, owner: str | None = None) -> bool:
+        if owner is not None:
+            return owner == self.owner
         return (source in self.sources) == (self.mode == "in")
 
 
@@ -75,11 +92,12 @@ class Acl:
         docs에 없는 문서는 default를 따른다. 색인된 문서 목록 없이 범위를 정하려고, 사용자가
         default에 해당하면 "막힌 문서를 뺀 나머지", 아니면 "허락된 문서만"으로 나타낸다.
         """
+        owner = None if user is None else home(user)
         mine = self.principals(user)
         allowed = {source for source, who in self.docs.items() if who & mine}
         if self.default & mine:
-            return Scope("nin", frozenset(set(self.docs) - allowed))
-        return Scope("in", frozenset(allowed))
+            return Scope("nin", frozenset(set(self.docs) - allowed), owner)
+        return Scope("in", frozenset(allowed), owner)
 
 
 def parse(data: Any) -> Acl:

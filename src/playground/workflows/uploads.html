@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>파일 올리기</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fbfbfa, #17181a);
+    --panel: light-dark(#ffffff, #212326);
+    --line: light-dark(#dedfdc, #383b40);
+    --text: light-dark(#1d1f21, #e8e8e6);
+    --muted: light-dark(#63686e, #a0a5ab);
+    --accent: light-dark(#1f5f8b, #8cc4ea);
+    --on-accent: light-dark(#ffffff, #10202c);
+    --mine: light-dark(#e8f0f6, #25343f);
+    --bad: light-dark(#a3271f, #f3a29b);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 max(20px, 50% - 360px) 48px;
+    background: var(--bg); color: var(--text);
+    font: 16px/1.65 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+  }
+  header { padding-block: 16px; }
+  nav { display: flex; gap: 16px; }
+  nav a { color: var(--muted); text-decoration: none; }
+  nav a[aria-current] { color: var(--text); font-weight: 600; }
+  button, input { font: inherit; color: inherit; }
+  button {
+    padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--panel); cursor: pointer;
+  }
+  button:hover:enabled { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  h1 { font-size: 1.5rem; margin: 8px 0 4px; }
+  p { margin: 0; }
+  .muted, .state { color: var(--muted); font-size: .875rem; }
+  .bad { color: var(--bad); }
+  #auth { display: flex; gap: 8px; align-items: center; margin-top: 16px; }
+  #auth[hidden] { display: none; }
+  input[type=password] {
+    flex: 1; min-width: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--panel);
+  }
+  #drop {
+    margin: 20px 0; padding: 32px 20px; text-align: center;
+    border: 2px dashed var(--line); border-radius: 12px; background: var(--panel);
+  }
+  #drop.over { border-color: var(--accent); background: var(--mine); }
+  #drop p { margin-top: 10px; }
+  #pick { padding: 10px 18px; border-radius: 10px; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li {
+    display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center;
+    padding: 12px 0; border-top: 1px solid var(--line);
+  }
+  li > div { flex: 1 1 220px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="화면">
+    <a href="/">묻기</a>
+    <a href="/files">파일 찾기</a>
+    <a href="/uploads" aria-current="page">파일 올리기</a>
+  </nav>
+</header>
+<main>
+  <h1>파일 올리기</h1>
+  <p class="muted">올리면 바로 색인해서, 물어보거나 찾을 수 있습니다. <span id="who"></span></p>
+  <label id="auth" hidden>토큰
+    <input id="token" type="password" autocomplete="off" placeholder="uv run auth-token kim 으로 만든 값">
+    <button id="login" type="button">확인</button>
+  </label>
+  <div id="drop">
+    <button id="pick" class="primary" type="button">파일 고르기</button>
+    <input id="chosen" type="file" multiple hidden accept=".md,.txt,.pdf,.docx,.hwp,.hwpx">
+    <p class="muted">여기에 끌어다 놓아도 됩니다. md, txt, pdf, docx, hwp, hwpx</p>
+  </div>
+  <ul id="sending" aria-live="polite"></ul>
+  <ul id="files"></ul>
+  <p id="status" class="muted" role="status"></p>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+// 파일 이름은 남이 지은 글이다. HTML로 읽히지 않게 늘 글자(노드)로만 넣는다
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children);
+  return node;
+}
+
+function button(label, onclick) {
+  const node = el("button", "", label);
+  node.type = "button";
+  node.onclick = onclick;
+  return node;
+}
+
+function size(bytes) {
+  return bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)}KB` : `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+}
+
+// 서버에 보낸다. 실패하면 사람이 읽을 이유를 담은 Error를 던진다 (status는 HTTP 상태)
+async function call(path, options = {}) {
+  const token = $("token").value.trim();
+  const headers = { ...options.headers, ...(token && { Authorization: `Bearer ${token}` }) };
+  let response;
+  try {
+    response = await fetch(path, { ...options, headers });
+  } catch {
+    throw new Error("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요.");
+  }
+  if (response.ok) return response.status === 204 ? null : response.json();
+  if (response.status === 401) $("auth").hidden = false;
+  const { detail } = await response.json().catch(() => ({}));
+  const reason = response.status === 401 ? "토큰이 없거나 만료됐습니다. 위에 토큰을 넣으세요."
+    : typeof detail === "string" ? detail : `실패했습니다 (${response.status})`;
+  throw Object.assign(new Error(reason), { status: response.status });
+}
+
+const at = (name) => `/uploads/files/${encodeURIComponent(name)}`;
+
+function status(text, bad = false) {
+  $("status").textContent = text;
+  $("status").className = bad ? "bad" : "muted";
+}
+
+async function refresh() {
+  try {
+    const { files, private: mine } = await call("/uploads/files");
+    $("who").textContent = mine ? "나만 찾을 수 있습니다." : "이 서버를 쓰는 모두가 찾을 수 있습니다.";
+    $("files").replaceChildren(...files.map(({ name, size: bytes, uploaded_at }) => el("li", "",
+      el("div", "", el("strong", "", name),
+        el("p", "muted", `${size(bytes)} · ${new Date(uploaded_at).toLocaleString("ko-KR")}`)),
+      button("지우기", async () => {
+        if (!confirm(`"${name}" 파일을 지울까요? 되돌릴 수 없습니다.`)) return;
+        try { await call(at(name), { method: "DELETE" }); } catch (e) { return status(e.message, true); }
+        refresh();
+      }))));
+    status(files.length ? "" : "아직 올린 파일이 없습니다.");
+  } catch (e) {
+    $("files").replaceChildren();
+    status(e.message, true);
+  }
+}
+
+// 하나씩 보낸다. 서버도 하나씩 색인한다
+let queue = Promise.resolve();
+function send(file, replace = false, row = el("li")) {
+  const state = el("span", "state", "기다리는 중");
+  row.replaceChildren(el("div", "", el("strong", "", file.name)), state);
+  if (!row.isConnected) $("sending").append(row);
+  queue = queue.then(async () => {
+    state.textContent = "올리고 색인하는 중…";
+    try {
+      const { chunks } = await call(at(file.name), {
+        method: "PUT",
+        body: file,
+        headers: replace ? {} : { "If-None-Match": "*" },
+      });
+      if (chunks) row.remove();
+      else {
+        state.textContent = "올렸지만 글을 찾지 못해 검색되지 않습니다 (스캔한 문서는 OCR을 켜야 합니다)";
+        row.append(button("확인", () => row.remove()));
+      }
+      await refresh();
+    } catch (e) {
+      state.textContent = e.message;
+      state.className = "state bad";
+      if (e.status === 412) row.append(button("바꾸기", () => send(file, true, row)));
+      else if (e.status !== 422 && e.status !== 413) row.append(button("다시", () => send(file, replace, row)));
+      row.append(button("닫기", () => row.remove()));
+    }
+  });
+}
+
+$("pick").onclick = () => $("chosen").click();
+$("chosen").onchange = () => {
+  for (const file of $("chosen").files) send(file);
+  $("chosen").value = "";  // 같은 파일을 다시 골라도 알아차리게
+};
+
+const drop = $("drop");
+// 상자 밖에 놓쳐도 브라우저가 그 파일을 열며 화면을 떠나지 않게 한다
+document.ondragover = (e) => { e.preventDefault(); drop.classList.toggle("over", drop.contains(e.target)); };
+document.ondragleave = () => drop.classList.remove("over");
+document.ondrop = (e) => {
+  e.preventDefault();
+  drop.classList.remove("over");
+  if (drop.contains(e.target)) for (const file of e.dataTransfer.files) send(file);
+};
+
+$("login").onclick = refresh;
+$("token").onkeydown = (e) => { if (e.key === "Enter") refresh(); };
+refresh();
+</script>
+</body>
+</html>

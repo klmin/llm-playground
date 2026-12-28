@@ -22,6 +22,9 @@ class Cosine:
         return "cosine"
 
 
+NOT_PRIVATE = {"bool": {"must_not": {"term": {"private": True}}}}
+
+
 @pytest.mark.parametrize(
     "where, filters",
     [
@@ -35,6 +38,20 @@ class Cosine:
         (
             {"source": {"$nin": ["a"]}},
             [{"bool": {"must_not": {"terms": {"source": ["a"]}}}}],
+        ),
+        (
+            {"$or": [{"private": {"$ne": True}}, {"owner": "kim"}]},
+            [
+                {
+                    "bool": {
+                        "should": [
+                            {"bool": {"filter": [NOT_PRIVATE]}},
+                            {"bool": {"filter": [{"term": {"owner": "kim"}}]}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
+                }
+            ],
         ),
     ],
 )

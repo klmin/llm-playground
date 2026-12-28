@@ -9,6 +9,7 @@ from opensearchpy import OpenSearchException
 
 from playground import auth, llm
 from playground.rag import acl, store
+from playground.rag.homes import home
 from playground.workflows import api, graph_agent
 from playground.workflows.agent_tools import local_tool
 from test_graph_agent import FakeModel, calls, final, find
@@ -176,7 +177,7 @@ def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다(caplo
     assert "sk-ant" not in data["message"]
 
 
-@pytest.mark.parametrize("path", ["/", "/files"])
+@pytest.mark.parametrize("path", ["/", "/files", "/uploads"])
 def test_화면은_토큰_없이_열리고_바깥과_통하지_않는다(path):
     async def make_graph(stack):
         return None
@@ -192,7 +193,7 @@ def test_화면은_토큰_없이_열리고_바깥과_통하지_않는다(path):
     assert "frame-ancestors 'none'" in policy  # 다른 사이트가 품어 승인 버튼을 누르게 하지 못한다
 
 
-@pytest.mark.parametrize("path", [api.CHAT_PAGE, api.FILES_PAGE])
+@pytest.mark.parametrize("path", [api.CHAT_PAGE, api.FILES_PAGE, api.UPLOADS_PAGE])
 def test_화면은_받은_글을_HTML로_넣지_않는다(path):
     page = path.read_text(encoding="utf-8")
     for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
@@ -219,8 +220,8 @@ def test_파일_찾기는_요청한_사용자의_권한으로_찾는다(monkeypa
             got = client.get("/files/search?q=연차&type=pdf&page=2", headers=headers)
             assert got.json() == {"total": 0}
     assert asked == [
-        ("연차", "pdf", 2, acl.Scope("in", frozenset({"a.md"}))),
-        ("연차", "pdf", 2, acl.Scope("in", frozenset())),
+        ("연차", "pdf", 2, acl.Scope("in", frozenset({"a.md"}), home("kim"))),
+        ("연차", "pdf", 2, acl.Scope("in", frozenset(), home("lee"))),
     ]
 
 

@@ -17,6 +17,11 @@
     GET  /files                파일 찾기 화면(files.html). OPENSEARCH_URL이 있어야 찾는다
     GET  /files/search?q=&type=&page=
                                → {"total", "limit", "types", "pages", "files"} (낱말이 있는 파일)
+    GET  /uploads              파일 올리기 화면(uploads.html)
+    GET  /uploads/files        → {"files", "private"} 내가 올린 파일
+    PUT  /uploads/files/{name}    파일 내용을 그대로 보낸다 → {"chunks"}. 바로 색인한다
+                               If-None-Match: * 이면 같은 이름이 있을 때 바꾸지 않고 412
+    DELETE /uploads/files/{name}
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
@@ -42,29 +47,32 @@ SSE 이벤트 (event: 이름, data: JSON)
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from langgraph.types import Command
 from opensearchpy import OpenSearchException
 from pydantic import BaseModel, Field, StrictBool
 
 from playground import auth, guardrails, llm, telemetry, tracing
-from playground.rag import acl, store
+from playground.rag import acl, store, uploads
+from playground.rag.readers import Limits, OcrUnavailable, Unreadable
 from playground.workflows import graph_agent
 
 log = logging.getLogger(__name__)
 
 CHAT_PAGE = Path(__file__).with_name("chat.html")
 FILES_PAGE = Path(__file__).with_name("files.html")
+UPLOADS_PAGE = Path(__file__).with_name("uploads.html")
 # 답에 섞인 글이 바깥으로 요청을 보내지 못하게 하고, 다른 사이트가 이 화면을 품어 승인 버튼을
 # 대신 누르게 하지 못하게 한다(frame-ancestors)
 PAGE_POLICY = (
@@ -100,6 +108,20 @@ def page(path: Path) -> FileResponse:
     # 형식을 적지 않으면 윈도우에서는 레지스트리로 짐작해 글자로 뜰 수 있다
     headers = {"Content-Security-Policy": PAGE_POLICY}
     return FileResponse(path, media_type="text/html", headers=headers)
+
+
+@contextmanager
+def search_errors() -> Iterator[None]:
+    """검색 DB나 OCR을 쓸 수 없으면 503. 우리가 만든 메시지만 그대로 알린다"""
+    try:
+        yield
+    except (store.NeedsOpenSearch, ConnectionError, OcrUnavailable) as e:
+        raise HTTPException(503, str(e)) from None
+    except OpenSearchException as e:
+        # 예외에 접속 주소(비밀번호)나 본문이 섞일 수 있어 종류와 상태 코드만 남긴다
+        status = getattr(e, "status_code", None)
+        log.error("검색 서버 오류: %s (%s)", type(e).__name__, status)
+        raise HTTPException(503, "검색 서버에서 오류가 났습니다") from None
 
 
 def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFAULT) -> FastAPI:
@@ -209,15 +231,58 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
         kind: Annotated[str | None, Query(alias="type", max_length=20)] = None,
         page: Annotated[int, Query(ge=1, le=store.MAX_PAGES)] = 1,
     ) -> dict[str, Any]:
-        try:
+        with search_errors():
             return store.find_files(q, kind, page, acl.scope_for(user))
-        except (store.NeedsOpenSearch, ConnectionError) as e:
-            raise HTTPException(503, str(e)) from None  # 우리가 만든 메시지다
-        except OpenSearchException as e:
-            # 예외에 접속 주소(비밀번호)나 찾던 본문이 섞일 수 있어 종류와 상태 코드만 남긴다
-            status = getattr(e, "status_code", None)
-            log.error("파일 찾기 실패: %s (%s)", type(e).__name__, status)
-            raise HTTPException(503, "검색 서버에서 오류가 났습니다") from None
+
+    @app.get("/uploads", include_in_schema=False)
+    async def uploads_page() -> FileResponse:
+        return page(UPLOADS_PAGE)
+
+    @app.get("/uploads/files")
+    def my_files(user: auth.CurrentUser) -> dict[str, Any]:
+        # 권한 검사를 켰고 누구인지 알 때만 올린 사람만 본다
+        private = user is not None and acl.load() is not None
+        return {"files": uploads.files(user), "private": private}
+
+    # multipart 폼이 아니라 PUT 본문으로 받는다. 다른 사이트의 페이지가 보내려면 브라우저가 먼저
+    # 물어보고(CORS preflight) 막으므로, 인증을 끈 서버에도 몰래 올리지 못한다. 지우기도 같다
+    @app.put("/uploads/files/{name}")
+    async def upload(
+        name: str,
+        request: Request,
+        user: auth.CurrentUser,
+        if_none_match: Annotated[str | None, Header()] = None,
+    ) -> dict[str, int]:
+        limit = Limits.from_env().max_bytes
+        try:
+            uploads.check_name(name)  # 다 받기 전에 거른다
+            with uploads.incoming() as received:
+                size = 0
+                with received.open("wb") as out:
+                    async for part in request.stream():
+                        size += len(part)
+                        if size > limit:
+                            raise HTTPException(413, f"파일이 너무 큽니다 ({limit >> 20}MB까지)")
+                        out.write(part)
+                with search_errors():
+                    chunks = await asyncio.to_thread(
+                        uploads.put, user, name, received, replace=if_none_match != "*"
+                    )
+            return {"chunks": chunks}
+        except (uploads.InvalidName, Unreadable) as e:
+            raise HTTPException(422, str(e)) from None
+        except uploads.AlreadyExists:
+            raise HTTPException(412, "같은 이름의 파일이 이미 있습니다") from None
+
+    @app.delete("/uploads/files/{name}", status_code=204)
+    def remove_upload(name: str, user: auth.CurrentUser) -> None:
+        try:
+            with search_errors():
+                removed = uploads.remove(user, name)
+        except uploads.InvalidName:
+            removed = False
+        if not removed:
+            raise HTTPException(404, "없는 파일입니다")
 
     @app.get("/health")
     async def health() -> dict[str, str]:

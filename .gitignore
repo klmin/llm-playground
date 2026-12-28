@@ -13,6 +13,9 @@ build/
 # 비밀값
 .env
 
+# 화면에서 올린 파일
+uploads/
+
 # 로컬 벡터 DB
 .chroma/
 
