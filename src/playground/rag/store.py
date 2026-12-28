@@ -282,6 +282,42 @@ def search(
         return hits
 
 
+FILES_PER_PAGE = 10
+
+
+class NeedsOpenSearch(RuntimeError):
+    """OpenSearch가 있어야 하는 기능인데 Chroma를 쓰고 있다"""
+
+
+def find_files(
+    query: str, type_: str | None = None, page: int = 1, scope: Scope | None = None
+) -> dict:
+    """본문이나 이름에 낱말이 있는 파일을 찾는다 (AI 없이, 드라이브의 검색창처럼).
+
+    type_: 이 종류(pdf, hwp 등)만. 돌려주는 types의 개수는 고르지 않은 종류도 센다
+    """
+    if not opensearch.url():
+        raise NeedsOpenSearch("파일 찾기에는 OpenSearch가 필요합니다 (.env의 OPENSEARCH_URL)")
+    found, types = collection().search_files(
+        query, scope.where() if scope else None, type_, (page - 1) * FILES_PER_PAGE, FILES_PER_PAGE
+    )
+    total = sum(types.values()) if type_ is None else types.get(type_, 0)
+    return {
+        "total": total,
+        "types": types,
+        "pages": -(-total // FILES_PER_PAGE),
+        "files": [
+            {
+                "path": _display_path(f),
+                "name": PurePosixPath(f["source"]).name,
+                "page": f.get("page"),
+                "snippets": f["snippets"],
+            }
+            for f in found
+        ],
+    }
+
+
 def _search_or_rerank(
     query: str, k: int, mode: str, rerank: bool, where: dict | None = None
 ) -> list[Hit]:

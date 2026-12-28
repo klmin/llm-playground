@@ -5,8 +5,10 @@ import logging
 
 import pytest
 from fastapi.testclient import TestClient
+from opensearchpy import OpenSearchException
 
-from playground import llm
+from playground import auth, llm
+from playground.rag import acl, store
 from playground.workflows import api, graph_agent
 from playground.workflows.agent_tools import local_tool
 from test_graph_agent import FakeModel, calls, final, find
@@ -174,13 +176,15 @@ def test_실패는_error_이벤트로_알리고_내부_내용은_숨긴다(caplo
     assert "sk-ant" not in data["message"]
 
 
-def test_채팅_화면은_토큰_없이_열리고_바깥과_통하지_않는다():
+@pytest.mark.parametrize("path", ["/", "/files"])
+def test_화면은_토큰_없이_열리고_바깥과_통하지_않는다(path):
     async def make_graph(stack):
         return None
 
     with TestClient(api.create_app(make_graph, auth_key="k" * 32)) as client:
-        page = client.get("/")
+        page = client.get(path)
         assert client.post("/runs", json={"question": "?"}).status_code == 401
+        assert client.get("/files/search?q=연차").status_code == 401
     assert page.status_code == 200
     assert page.headers["content-type"] == "text/html; charset=utf-8"
     policy = page.headers["content-security-policy"]
@@ -188,7 +192,52 @@ def test_채팅_화면은_토큰_없이_열리고_바깥과_통하지_않는다(
     assert "frame-ancestors 'none'" in policy  # 다른 사이트가 품어 승인 버튼을 누르게 하지 못한다
 
 
-def test_채팅_화면은_받은_글을_HTML로_넣지_않는다():
-    page = api.CHAT_PAGE.read_text(encoding="utf-8")
+@pytest.mark.parametrize("path", [api.CHAT_PAGE, api.FILES_PAGE])
+def test_화면은_받은_글을_HTML로_넣지_않는다(path):
+    page = path.read_text(encoding="utf-8")
     for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert unsafe not in page
+
+
+def files_client(auth_key=None) -> TestClient:
+    async def make_graph(stack):
+        return None
+
+    return TestClient(api.create_app(make_graph, auth_key=auth_key))
+
+
+def test_파일_찾기는_요청한_사용자의_권한으로_찾는다(monkeypatch, tmp_path):
+    rules = {"default": [], "docs": {"a.md": ["kim"]}}
+    (tmp_path / "acl.json").write_text(json.dumps(rules), encoding="utf-8")
+    monkeypatch.setenv("ACL_PATH", str(tmp_path / "acl.json"))
+    asked = []
+    monkeypatch.setattr(store, "find_files", lambda *args: asked.append(args) or {"total": 0})
+    key = "k" * 32
+    with files_client(key) as client:
+        for user in ("kim", "lee"):
+            headers = {"Authorization": f"Bearer {auth.issue(user, key)}"}
+            got = client.get("/files/search?q=연차&type=pdf&page=2", headers=headers)
+            assert got.json() == {"total": 0}
+    assert asked == [
+        ("연차", "pdf", 2, acl.Scope("in", frozenset({"a.md"}))),
+        ("연차", "pdf", 2, acl.Scope("in", frozenset())),
+    ]
+
+
+@pytest.mark.parametrize("query", ["", "q=", "q=a&page=0", "q=a&page=101", "q=" + "a" * 201])
+def test_잘못된_파일_찾기_요청은_422(query):
+    with files_client() as client:
+        assert client.get(f"/files/search?{query}").status_code == 422
+
+
+def test_검색_서버가_없거나_실패하면_503이고_내부_내용은_알리지_않는다(monkeypatch, caplog):
+    with files_client() as client:
+        got = client.get("/files/search?q=연차")
+        assert got.status_code == 503 and "OPENSEARCH_URL" in got.json()["detail"]
+
+        def broken(*args):
+            raise OpenSearchException("http://admin:pw@search 내부 내용")
+
+        monkeypatch.setattr(store, "find_files", broken)
+        got = client.get("/files/search?q=연차")
+        assert got.status_code == 503 and "내부" not in got.text

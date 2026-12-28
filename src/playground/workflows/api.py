@@ -14,6 +14,9 @@
     POST /runs/{id}/messages   {"question"}  → SSE: token·tool_call…, approval | answer
                                끝난 실행에 이어 묻는다(앞의 대화를 기억한다)
     GET  /                     채팅 화면(chat.html). 위의 API를 그대로 부른다
+    GET  /files                파일 찾기 화면(files.html). OPENSEARCH_URL이 있어야 찾는다
+    GET  /files/search?q=&type=&page=
+                               → {"total", "types", "pages", "files"} (본문·이름에 낱말이 있는 파일)
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
@@ -48,20 +51,23 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from langgraph.types import Command
+from opensearchpy import OpenSearchException
 from pydantic import BaseModel, Field, StrictBool
 
 from playground import auth, guardrails, llm, telemetry, tracing
+from playground.rag import acl, store
 from playground.workflows import graph_agent
 
 log = logging.getLogger(__name__)
 
 CHAT_PAGE = Path(__file__).with_name("chat.html")
+FILES_PAGE = Path(__file__).with_name("files.html")
 # 답에 섞인 글이 바깥으로 요청을 보내지 못하게 하고, 다른 사이트가 이 화면을 품어 승인 버튼을
 # 대신 누르게 하지 못하게 한다(frame-ancestors)
-CHAT_POLICY = (
+PAGE_POLICY = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
@@ -87,6 +93,13 @@ class ApprovalRequest(BaseModel):
 def sse(event: str, data: dict[str, Any]) -> str:
     """SSE 한 건. data는 한 줄 JSON이라 줄바꿈이 섞이지 않는다."""
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def page(path: Path) -> FileResponse:
+    # 화면에는 비밀이 없어 토큰 없이 준다. 화면이 부르는 API가 인증한다
+    # 형식을 적지 않으면 윈도우에서는 레지스트리로 짐작해 글자로 뜰 수 있다
+    headers = {"Content-Security-Policy": PAGE_POLICY}
+    return FileResponse(path, media_type="text/html", headers=headers)
 
 
 def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFAULT) -> FastAPI:
@@ -182,10 +195,27 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
 
     @app.get("/", include_in_schema=False)
     async def chat_page() -> FileResponse:
-        # 화면에는 비밀이 없어 토큰 없이 준다. 질문은 /runs가 인증한다
-        # 형식을 적지 않으면 윈도우에서는 레지스트리로 짐작해 글자로 뜰 수 있다
-        headers = {"Content-Security-Policy": CHAT_POLICY}
-        return FileResponse(CHAT_PAGE, media_type="text/html", headers=headers)
+        return page(CHAT_PAGE)
+
+    @app.get("/files", include_in_schema=False)
+    async def files_page() -> FileResponse:
+        return page(FILES_PAGE)
+
+    # 막히는 호출이라 async로 두지 않는다 (FastAPI가 다른 스레드에서 돌린다)
+    @app.get("/files/search")
+    def search_files(
+        user: auth.CurrentUser,
+        q: Annotated[str, Query(min_length=1, max_length=200)],
+        type: Annotated[str | None, Query(max_length=20)] = None,
+        page: Annotated[int, Query(ge=1, le=100)] = 1,
+    ) -> dict[str, Any]:
+        try:
+            return store.find_files(q, type, page, acl.scope_for(user))
+        except (store.NeedsOpenSearch, ConnectionError) as e:
+            raise HTTPException(503, str(e)) from None  # 우리가 만든 메시지다
+        except OpenSearchException as e:
+            log.error("파일 찾기 실패: %s", guardrails.redact(repr(e)))
+            raise HTTPException(503, "검색 서버에서 오류가 났습니다") from None
 
     @app.get("/health")
     async def health() -> dict[str, str]:
