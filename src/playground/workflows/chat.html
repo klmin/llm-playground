@@ -326,7 +326,11 @@ async function receive(path, body, reply) {
         draft = null;  // 도구를 부르기 전에 쓴 글은 그대로 두고, 다음 글은 새로 쓴다
         put(el("p", "step", step(data)));
       } else if (kind === "sources") {
-        for (const source of data.sources) { known.add(source); read.add(source); }
+        // 문서 본문이 출처 표시를 흉내 낼 수 있다. 파일 이름 같지 않은 것(빈 글, 낱말)은 버린다
+        for (const source of data.sources.filter((s) => /[^\s/]\.[a-z]\w*( p\.\d+(-\d+)?)?$/i.test(s))) {
+          known.add(source);
+          read.add(source);
+        }
       } else if (kind === "answer") {
         ended = true;
         draft ??= put(el("div", "answer"));

@@ -288,3 +288,17 @@ def test_주소를_받은_뒤_권한을_잃으면_열지_못한다(private, tmp_
         rules = {"default": ["*"], "docs": {"승진.md": ["lee"]}}
         (tmp_path / "acl.json").write_text(json.dumps(rules), encoding="utf-8")
         assert client.get(url).status_code == 404
+        (tmp_path / "acl.json").write_text('{"default": []}', encoding="utf-8")
+        assert client.get(url).status_code == 404
+
+
+def test_원본을_찾을_때_볼_수_없는_문서는_저장소에서부터_거른다(private, monkeypatch):
+    put("kim", "출장.md")
+    path = uploads.files("kim")[0]["path"]
+    got = []
+    read = store.collection().get
+    monkeypatch.setattr(
+        type(store.collection()), "get", lambda _, **kw: got.append(read(**kw)) or got[-1]
+    )
+    assert store.original(path, acl.scope_for("kim")) and got.pop()["ids"]
+    assert store.original(path, acl.scope_for("lee")) is None and not got.pop()["ids"]

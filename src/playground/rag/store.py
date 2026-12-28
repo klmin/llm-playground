@@ -338,15 +338,16 @@ def find_files(
 
 def original(label: str, scope: Scope | None = None) -> Path | None:
     """출처(Hit.source)가 label인 문서의 원본 파일. 색인에 없거나, 볼 수 없거나, 지워졌으면 None"""
+    if scope is not None and scope.empty:
+        return None
     # 어디까지가 색인 폴더인지 모르므로 뒤쪽 경로를 모두 후보로 찾고, 출처가 똑같은 것만 고른다
     parts = label.split("/")
     ends = ["/".join(parts[i:]) for i in range(len(parts))]
-    where = {"$and": [{"index": 0}, {"source": {"$in": ends}}]}
+    allowed = [scope.where()] if scope else []
+    where = {"$and": [{"index": 0}, {"source": {"$in": ends}}, *allowed]}
     for meta in collection().get(where=where, include=["metadatas"])["metadatas"] or []:
-        if _display_path(meta) != label or (scope and not _allowed(scope, meta)):
-            continue
         path = Path(str(meta.get("folder") or ""), str(meta["source"]))
-        if path.is_file():
+        if _display_path(meta) == label and path.is_file():
             return path
     return None
 
