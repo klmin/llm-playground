@@ -214,7 +214,9 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
         except (store.NeedsOpenSearch, ConnectionError) as e:
             raise HTTPException(503, str(e)) from None  # 우리가 만든 메시지다
         except OpenSearchException as e:
-            log.error("파일 찾기 실패: %s", guardrails.redact(repr(e)))
+            # 예외에 접속 주소(비밀번호)나 찾던 본문이 섞일 수 있어 종류와 상태 코드만 남긴다
+            status = getattr(e, "status_code", None)
+            log.error("파일 찾기 실패: %s (%s)", type(e).__name__, status)
             raise HTTPException(503, "검색 서버에서 오류가 났습니다") from None
 
     @app.get("/health")

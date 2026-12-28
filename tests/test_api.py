@@ -241,3 +241,5 @@ def test_검색_서버가_없거나_실패하면_503이고_내부_내용은_알�
         monkeypatch.setattr(store, "find_files", broken)
         got = client.get("/files/search?q=연차")
         assert got.status_code == 503 and "내부" not in got.text
+        assert "OpenSearchException" in caplog.text
+        assert "내부" not in caplog.text and "pw" not in caplog.text

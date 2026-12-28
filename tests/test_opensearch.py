@@ -152,15 +152,15 @@ def files(client, monkeypatch):
     monkeypatch.setenv("OPENSEARCH_URL", SERVER)
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
     store.reset()
-    put("규정/출장비_안내.pdf", "국내는 하루 10만원", "해외는 20만원", page=3)
+    put("규정/출장비_안내.pdf", "국내는 하루 10만원", "해외는 20만원", page=3, last_page=4)
     put("a.md", "출장비는 <b>2주</b> 안에 정산한다", "출장비 한도")
     put("b.md", "연차는 15일")
     yield
     store.reset()
 
 
-def put(source: str, *texts: str, page: int | None = None) -> None:
-    store.replace_source(source, [Chunk(t, source, i, page) for i, t in enumerate(texts)])
+def put(source: str, *texts: str, **pages: int) -> None:
+    store.replace_source(source, [Chunk(t, source, i, **pages) for i, t in enumerate(texts)])
 
 
 def names(found: dict) -> list[str]:
@@ -174,7 +174,7 @@ def test_파일_이름과_본문에서_찾고_파일마다_한_번만_나온다(
     assert (found["total"], found["types"]) == (2, {"md": 1, "pdf": 1})
     # 이름으로 찾은 파일은 첫 청크를, 쪽 번호와 함께 보여 준다
     [pdf] = [f for f in found["files"] if f["name"].endswith("pdf")]
-    assert (pdf["path"], pdf["page"]) == ("규정/출장비_안내.pdf", 3)
+    assert (pdf["path"], pdf["page"], pdf["last_page"]) == ("규정/출장비_안내.pdf", 3, 4)
     assert pdf["snippets"] == [[{"text": "국내는 하루 10만원", "hit": False}]]
 
 

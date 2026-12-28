@@ -311,6 +311,7 @@ def find_files(
                 "path": _display_path(f),
                 "name": PurePosixPath(f["source"]).name,
                 "page": f.get("page"),
+                "last_page": f.get("last_page"),
                 "snippets": f["snippets"],
             }
             for f in found
