@@ -12,6 +12,8 @@ from test_api import files_client
 from test_store import FakeEmbedding, temp_store  # noqa: F401  (autouse)
 
 KEY = "k" * 32
+# 구절로 나뉠 만큼 긴 글. 벡터 검색은 청크가 아니라 구절에서 찾아 올 수도 있다
+LONG = "출장비는 하루 5만원까지 쓸 수 있다. " * 8
 
 
 @pytest.fixture(autouse=True)
@@ -36,8 +38,14 @@ def put(user, name, text: str | bytes = "출장비는 5만원", **options) -> in
 
 
 def found(user, query="출장비") -> list[str]:
-    hits = store.search(query, k=10, mode="keyword", scope=acl.scope_for(user))
-    return sorted(h.text for h in hits)
+    """찾은 글. 어떤 방식으로 찾아도 같아야 한다 (권한을 거르는 길이 방식마다 다르다)"""
+    scope = acl.scope_for(user)
+    by_mode = [
+        sorted(h.text for h in store.search(query, k=10, mode=mode, scope=scope))
+        for mode in store.SEARCH_MODES
+    ]
+    assert all(texts == by_mode[0] for texts in by_mode)
+    return by_mode[0]
 
 
 def names(user) -> list[str]:
@@ -81,8 +89,9 @@ def test_권한을_켜면_올린_사람만_찾는다(private, tmp_path):
 
 def test_검색_범위를_정한_뒤에_올라온_남의_파일도_나오지_않는다(private):
     scope = acl.scope_for("lee")
-    put("kim", "a.md")
-    assert store.search("출장비", mode="keyword", scope=scope) == []
+    put("kim", "a.md", LONG)
+    assert store._passages().count() > 0
+    assert [store.search("출장비", mode=m, scope=scope) for m in store.SEARCH_MODES] == [[], [], []]
 
 
 def test_모두에게_막힌_설정에서도_내_파일은_찾는다(private, tmp_path):
@@ -122,6 +131,29 @@ def test_실패하면_올리기_전으로_되돌린다(before, broken):
     FakeEmbedding.fail = False
     assert found("kim") == ([before] if before else [])
     assert names("kim") == (["a.md"] if before else [])
+
+
+def test_청크를_쓰다_실패하면_먼저_쓴_구절도_되돌린다(monkeypatch):
+    put("kim", "a.md", LONG)
+
+    def passages() -> list:
+        got = store._passages().query(
+            query_embeddings=store.embed([LONG]), n_results=50, include=["distances"]
+        )
+        return sorted(zip(got["ids"][0], got["distances"][0], strict=True))
+
+    before, upsert, failed = passages(), type(store.collection()).upsert, []
+
+    def fail_once(col, *args, **kwargs):
+        if kwargs.get("documents") and not failed:
+            failed.append(True)
+            raise ConnectionError("꺼짐")
+        upsert(col, *args, **kwargs)
+
+    monkeypatch.setattr(type(store.collection()), "upsert", fail_once)
+    with pytest.raises(ConnectionError):
+        put("kim", "a.md", LONG.replace("하루", "이틀 동안"), replace=True)
+    assert before and passages() == before and found("kim") == [LONG.strip()]
 
 
 def test_지우다_실패하면_파일이_남는다(monkeypatch):

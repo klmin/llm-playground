@@ -136,13 +136,14 @@ def replace_source(
     """
     col = collection()
     owner = homes.owner_of(folder, source)
-    # 권한(acl.Scope)이 거르는 표시. 주인이 없으면 남기지 않는다
+    # 권한(acl.Scope)이 거르는 표시. 주인이 없으면 남기지 않는다. 벡터 검색은 구절에서 거르므로
+    # 구절에도 똑같이 남긴다
     owned = {"private": True, "owner": owner} if owner else {}
     # 다른 폴더에 상대 경로가 같은 문서가 있어도 섞이지 않게 조회와 ID를 폴더별로 나눈다
     old_ids = set(col.get(where=_in_folder(folder, source), include=[])["ids"])
     new_ids = [f"{folder}::{c.id}" for c in chunks]
     vectors = embed([c.text for c in chunks]) if chunks else []
-    _replace_passages(source, folder, dict(zip(new_ids, chunks, strict=True)))
+    _replace_passages(source, folder, dict(zip(new_ids, chunks, strict=True)), owned)
     if chunks:
         col.upsert(
             ids=new_ids,
@@ -159,11 +160,11 @@ def replace_source(
         col.delete(ids=sorted(stale))
 
 
-def _replace_passages(source: str, folder: str, chunks: dict[str, Chunk]) -> None:
-    """한 문서의 구절을 통째로 바꾼다. chunks: 청크 ID → 청크"""
+def _replace_passages(source: str, folder: str, chunks: dict[str, Chunk], owned: dict) -> None:
+    """한 문서의 구절을 통째로 바꾼다. chunks: 청크 ID → 청크, owned: 주인 표시"""
     col = _passages()
     rows = [
-        (f"{id_}/{n}", text, {"folder": folder, "source": source, "chunk": id_})
+        (f"{id_}/{n}", text, {"folder": folder, "source": source, "chunk": id_, **owned})
         for id_, chunk in chunks.items()
         for n, text in enumerate(passages(chunk.text))
     ]

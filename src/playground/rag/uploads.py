@@ -110,7 +110,7 @@ def _change(path: Path, new: Path | None) -> None:
             else:
                 path.unlink(missing_ok=True)
             try:
-                _index(path)
+                _index(path, force=True)
             except Exception as e:  # 검색 서버가 꺼졌으면 되돌리는 것도 실패한다
                 log.error("색인을 되돌리지 못했습니다: %s", type(e).__name__)
             raise
@@ -139,7 +139,7 @@ def _source(path: Path) -> str:
     return path.relative_to(root()).as_posix()
 
 
-def _index(path: Path) -> index_events.Outcome:
+def _index(path: Path, force: bool = False) -> index_events.Outcome:
     # sync: 지금 폴더에 있는 대로 맞춘다. 파일이 없으면 색인에서 뺀다
     with closing(index_events.connect(index_events.index_db())) as conn:
-        return index_events.apply(FileEvent("sync", _source(path), 0), root(), conn)
+        return index_events.apply(FileEvent("sync", _source(path), 0), root(), conn, force=force)

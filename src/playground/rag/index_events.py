@@ -101,9 +101,17 @@ def connect(path: str) -> sqlite3.Connection:
 
 
 def apply(
-    event: FileEvent, folder: Path, conn: sqlite3.Connection, size: int = 400, overlap: int = 80
+    event: FileEvent,
+    folder: Path,
+    conn: sqlite3.Connection,
+    size: int = 400,
+    overlap: int = 80,
+    force: bool = False,
 ) -> Outcome:
-    """이벤트 하나를 색인과 장부에 반영하고, 무엇을 했는지 돌려준다."""
+    """이벤트 하나를 색인과 장부에 반영하고, 무엇을 했는지 돌려준다.
+
+    force: 내용이 같아도 다시 색인한다 (색인하다 실패해 구절만 바뀌었을 수 있을 때)
+    """
     root = folder.resolve()
     key = root.as_posix()
     if not supported(event.source):
@@ -129,7 +137,7 @@ def apply(
         return outcome
 
     fp = fingerprint(pages, size, overlap)
-    if store.source_fingerprint(event.source, key) == fp:
+    if not force and store.source_fingerprint(event.source, key) == fp:
         _record(conn, key, event.source, version, fp)
         return "unchanged"
     chunks = chunk_pages(pages, event.source, size, overlap)
