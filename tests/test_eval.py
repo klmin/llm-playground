@@ -147,11 +147,13 @@ def test_한도에_걸리면_그때까지만_평가하고_묶어서_채점한다
         calls["answer"] += 1
         if calls["answer"] == 3:
             raise llm.RateLimitError("하루 한도")
-        return "답", fake_hits("근거 있음")
+        return "답", fake_hits("근거 <있음>", "또")
 
     def fake_ask_json(prompt, schema, **kwargs):
         calls["judge"] += 1
         assert kwargs["model"] == "judge-model"
+        # 문서에 있는 말을 덧붙인 답을 지어냈다고 보지 않게, 모델이 읽은 글도 함께 준다
+        assert prompt.count("<read>[a.md]\n근거 &lt;있음&gt;\n\n[a.md]\n또</read>") == 2
         return {"grades": [{"id": "0", "verdict": "correct", "reason": "ok"}]}
 
     monkeypatch.setattr(ev, "answer", fake_answer)
