@@ -5,7 +5,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 
 | 명령 | 하는 일 | 코드 |
 |---|---|---|
-| `rag-ingest` | 문서(.md .txt .pdf .docx .hwp .hwpx)를 청크로 쪼개 벡터 DB(Chroma)에 저장 | `src/playground/rag/ingest.py` |
+| `rag-ingest` | 문서(.md .txt .pdf .docx .hwp .hwpx)를 청크로 쪼개 벡터 DB(Chroma나 OpenSearch)에 저장 | `src/playground/rag/ingest.py` |
 | `rag-index-worker` | 파일 변경 이벤트(Kafka)를 받아 그 파일만 다시 색인 (증분 색인) | `src/playground/rag/index_worker.py` |
 | `rag-check` | 색인하기 전에 문서의 글이 제대로 뽑히는지 점검한다 (띄어쓰기·끊긴 줄·글 없는 쪽, 원본과 대조) | `src/playground/rag/check.py` |
 | `rag-index-reconcile` | 폴더와 색인을 맞춰 보고, 잃은 이벤트로 어긋난 파일을 sync 이벤트로 고친다 | `src/playground/rag/index_worker.py` |
@@ -164,6 +164,27 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 ```
 
 `wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출. OpenAI는 SDK에 없어 `llm.py`가 직접 돈다)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
+
+### 검색 DB 고르기 (Chroma / OpenSearch)
+
+기본은 설치 없이 폴더에 저장하는 Chroma다. Docker가 있으면 OpenSearch로 바꿀 수 있다.
+
+```powershell
+docker compose up -d --wait opensearch    # 처음에는 이미지를 받고 만드느라 몇 분 걸린다
+```
+
+`.env`에 `OPENSEARCH_URL=http://localhost:9200`을 넣고 `uv run rag-ingest`를 다시 돌린다. 나머지 명령과 채팅 화면은 그대로 쓴다. 줄을 지우면 Chroma로 돌아간다.
+
+| | Chroma | OpenSearch |
+|---|---|---|
+| 벡터 검색 | HNSW | HNSW (`knn_vector`). 평가 질문 37개에서 결과가 같다 |
+| 키워드 검색 | 검색할 때마다 모든 청크를 읽어 BM25를 계산 (한글은 두 글자씩). 청크 2만 개에서 2초쯤 | 미리 만든 역색인에서 BM25 (nori 형태소 분석, 조사를 뺀다). 청크 2만 개에서 10ms 아래 |
+| 임베딩 모델을 바꾸면 | `.chroma`를 지우고 다시 색인 | 모델마다 인덱스가 따로라 다시 색인만 |
+| 권한 | 검색 조건으로 거른다 | 같다. 다만 BM25의 드문 낱말 계산(IDF)에는 볼 수 없는 문서도 들어간다 |
+
+- 저장할 때는 합친 말을 나눠서도 넣고(`출장비` → 출장비, 출장, 비) 검색어는 나누지 않는다. `출장`으로 `출장비`를 찾지만, `출장비`로 `출장`만 있는 글까지 찾지는 않는다.
+- 문서가 적은 이 평가 세트에서는 nori가 점수를 올리지 않는다(`docs/progress.md` 「검색 DB를 OpenSearch로」). 이득은 문서가 많을 때의 속도와, 엉뚱한 일치(`출장비` → `장비`)가 없는 것이다.
+- `docker-compose.yml`은 연습용이라 로그인과 TLS를 껐고 이 PC에서만 연다. 메모리를 1.5GB쯤 쓴다.
 
 ### 문서 권한 (ACL)
 
@@ -641,6 +662,12 @@ jobs-worker        └─ execute_tool search_docs     도구 한 번 (실패면
 ```powershell
 uv run ruff check .
 uv run pytest
+```
+
+OpenSearch 테스트는 서버 주소를 줄 때만 돈다(CI에서는 늘 돈다). 임시 인덱스를 만들고 지우므로 색인해 둔 문서는 그대로다.
+
+```powershell
+$env:OPENSEARCH_TEST_URL = "http://localhost:9200"; uv run pytest tests/test_opensearch.py tests/test_store.py
 ```
 
 테스트는 API 키 없이 돈다. PR을 열면 CI와 Codex 리뷰가 자동으로 돈다.

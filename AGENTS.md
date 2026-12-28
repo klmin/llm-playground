@@ -8,14 +8,14 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 
 - Python 3.12, 패키지 관리 uv
 - LLM: `.env`의 `LLM_PROVIDER`로 고름. Claude(`anthropic`, 기본 `claude-opus-5-5`), Gemini(`google-genai`, 기본 `gemini-3.6-flash`), OpenAI(`openai` Chat Completions, 기본 `gpt-6.2-sol`), 로컬(`local`: OpenAI 호환 서버 `LOCAL_BASE_URL`, 기본 Ollama `qwen3.5:4b`, `LOCAL_THINKING`이 아니면 `reasoning_effort=none`)
-- 벡터 저장소: Chroma (로컬 파일, `.chroma/`), 임베딩은 Chroma 기본 모델 또는 sentence-transformers
+- 벡터 저장소: Chroma (로컬 파일, `.chroma/`)나 `OPENSEARCH_URL`이 있으면 OpenSearch(`rag/opensearch.py`, nori), 임베딩은 Chroma 기본 모델 또는 sentence-transformers
 - 테스트: pytest, 린트: ruff
 
 ## 구성
 
 ```
 src/playground/llm.py          LLM 호출 래퍼: Claude·Gemini·OpenAI (모델·fallback·거절 처리를 한 곳에)
-src/playground/rag/            청킹 → 저장(Chroma) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py, 한글 문서는 hwp.py, PDF 글자 자리는 pdf.py, 시간 상한을 둔 별도 프로세스는 isolated.py), 색인 전 문서 점검(check.py)
+src/playground/rag/            청킹 → 저장(Chroma 또는 OpenSearch) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py, 한글 문서는 hwp.py, PDF 글자 자리는 pdf.py, 시간 상한을 둔 별도 프로세스는 isolated.py), 색인 전 문서 점검(check.py)
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 조율자·담당으로 나눈 멀티 에이전트, 에이전트 HTTP API(SSE)
 src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
@@ -73,6 +73,7 @@ uv run pytest
   - 평가(`shop/eval.py`): 정답 SQL과 질문의 조건(기간, 취소 포함 여부) 불일치, 동점·빈 결과로 정답이 하나가 아닌 질문, 값 찾기가 다른 숫자의 일부를 맞은 것으로 셈
   - 인젝션 방어(`wf-graph`의 `guardrails.fence`, 승인의 `read`): 그래프에서 자료 태그 없이 모델에 넘어가는 도구 결과, 승인 화면에 읽은 도구 결과가 빠지는 경로
   - 문서 권한(`rag/acl.py`, `store.search(scope=...)`): 범위를 거치지 않는 검색 경로(벡터·키워드·리랭킹·참조 따라가기), 사용자를 모르거나 ACL을 못 읽을 때 모든 문서가 열리는 경로, 모델이 도구 인자로 사용자를 바꿀 수 있는 경로
+  - OpenSearch(`rag/opensearch.py`): 권한 조건(`where`)을 빼먹거나 찾은 뒤에 거르는 경로, 매핑을 바꿨는데 `VERSION`을 올리지 않은 것, 오류·로그에 접속 주소의 비밀번호나 본문이 나오는 경로, Chroma와 동작이 달라지는 것(`tests/test_store.py`는 둘 다에서 돈다)
   - 인증(`auth.py`, `agent-api`, `jobs-api`): 토큰 검사를 건너뛰는 경로(alg 혼동, exp·sub 누락), 사용자를 요청 본문·Kafka 메시지·도구 인자에서 받는 경로, 남의 실행·작업을 보거나 승인·이어 묻는 경로, 남의 것인지에 따라 응답이 달라 있는지 알 수 있는 경로, 인증 없이 이 PC 밖에 여는 경로
   - 답 캐시(`rag/cache.py`, `ask._cached_answer`): 근거(발췌 내용·출처·권한 범위의 결과)가 다른데 답을 다시 쓰는 경로, 저장한 답과 돌려주는 발췌 순서가 어긋나 인용 번호가 틀리는 경로, 모델·시스템 프롬프트가 바뀌었는데 예전 답을 쓰는 경로, 실패·찾지 못함을 캐시하는 경로
   - 파일 읽기(`rag/readers.py`, `rag/hwp.py`, `rag/pdf.py`): 깨진·암호 걸린 파일 하나가 색인 전체를 멈추는 경로, 읽지 못하게 바뀐 파일의 옛 내용이 색인에 남는 경로, 쪽 번호가 실제 쪽과 어긋나는 경로(쪽을 넘는 청크의 시작·끝 쪽, `PAGED_CHUNKING`을 올리지 않아 옛 방식 청크가 남는 경로), 형식을 확장자 대소문자·링크 대상 이름으로 잘못 고르는 경로, 상한(크기·쪽 수·풀었을 때 크기·글자 수)을 보기 전에 파일 전체를 읽거나 푸는 경로, HWP 레코드의 크기·깊이를 믿고 범위 밖을 읽거나 표 칸·캡션·머리말을 본문과 섞는 경로, PDF 머리글·바닥글 제거가 가장자리가 아닌 본문 줄이나 한 번만 나온 줄을 지우는 경로, 제목 알아보기(`find_title`·`mark_title`)가 제목이 아닌 본문 줄을 지우거나 머리글·개체 안의 글·뒤쪽 큰 글자를 제목으로 다는 경로, 글자 모양 번호·레코드 길이를 믿고 범위 밖을 읽는 경로, 띄어쓰기를 뺀 참조 찾기가 다른 제목 안을 잘못 맞히는 경로, PDF 줄 만들기(`rag/pdf.py`)가 그린 글자를 잃거나 다른 단·칸의 글을 섞는 경로, 글자 사이 좁은 간격(kerning)을 띄어쓰기로 보거나 낱말 사이·문단 끝의 줄바꿈을 붙이는 경로, pdfminer가 스트림을 상한(`_Stream`) 없이 푸는 경로, 색인이 `isolated.read`를 거치지 않고 파싱하는 경로, 끊긴 파싱의 늦은 답을 다음 파일의 답으로 읽는 경로(`rag/isolated.py`), 자식 프로세스를 띄우지 못한 것을 읽을 수 없는 파일로 보고 색인을 지우는 경로
