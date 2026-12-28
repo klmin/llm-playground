@@ -550,9 +550,9 @@ CI(`.github/workflows/ci.yml`의 `retrieval-eval`)는 PR마다 검색만 채점�
 
 참조 따라가기는 기본으로 켠다. 비슷한 주제의 문서가 정확한 규정을 다른 문서로 미루는 경우가 많아서, 그대로면 검색이 미루는 문장만 가져온다. 켜면 CI 설정에서 hit가 62%에서 76%로 오르고 검색 한 번에 20ms 안팎이 더 든다(`docs/progress.md` 「참조 따라가기」). 제목과 참조는 띄어쓰기를 빼고 비교한다. 파일에서 뽑은 글은 낱말 사이 공백이 빠지거나 줄바꿈으로 낱말이 갈리기도 해서("출장규정문서", "출장 규\n정") 제목 "출장 규정"과 그대로는 맞지 않는다.
 
-리랭킹(`--rerank`)은 기본으로 켜지 않는다. 켜면 k=2 hit가 76%에서 88%로 오르고, CPU 4코어에서 검색 한 번에 1초쯤 더 걸린다. 처음 켤 때 모델(약 570MB)을 내려받고 메모리를 1.2GB쯤 더 쓴다. 추가 설치는 없다. LLM 답이 몇 초 걸리는 것에 견주면 `rag-ask`에서는 켜는 편이 낫다(자세한 비교는 `docs/progress.md` 「리랭킹 빠르게 하기」).
+리랭킹은 `rag-ask`와 에이전트(`wf-agent`, `wf-graph`, `agent-api`, `jobs-worker`), `wf-chain`에서 기본으로 켠다. 실제 모델로 잰 에이전트의 답 점수가 88%에서 96%로 올랐다. 켜면 k=2 hit가 76%에서 88%로 오르고, CPU 4코어에서 검색 한 번에 1초쯤 더 걸린다. 처음 쓸 때 모델(약 570MB)을 내려받고 메모리를 1.2GB쯤 더 쓴다. 추가 설치는 없다. (자세한 비교는 `docs/progress.md` 「리랭킹 빠르게 하기」).
 
-`.env`에 `RERANK=1`을 넣으면 `rag-ask`와 `wf-chain`, 그리고 에이전트(`wf-agent`, `wf-graph`, `agent-api`, `jobs-worker`)의 문서 검색에 모두 켜진다. 한 번만 바꾸려면 `rag-ask --rerank`·`--no-rerank`를 쓴다. 평가 명령은 설정에 따라 점수가 달라지지 않게 `RERANK`를 보지 않고 `--rerank`만 본다. 서버로 띄울 때는 먼저 `rag-ask --rerank`를 한 번 돌려 모델을 받아 둔다(안 받아 두면 첫 요청이 내려받기를 기다린다). 검색이 겹치면 CPU를 나눠 써서 동시에 3개면 3~4초씩 걸린다.
+끄려면 `.env`에 `RERANK=0`을 넣는다. 한 번만 바꾸려면 `rag-ask --no-rerank`를 쓴다. `agent-api`는 뜰 때 뒤에서 모델을 미리 받아 읽는다. 다 받기 전이거나 받지 못하면(인터넷이 막힌 PC) 리랭킹 없이 찾고 5분 뒤에 다시 해 본다. 평가 명령은 설정에 따라 점수가 달라지지 않게 `RERANK`를 보지 않고 `--rerank`만 보며, 모델이 없으면 실패한다. 검색이 겹치면 CPU를 나눠 써서 동시에 3개면 3~4초씩 걸린다.
 
 ### 프롬프트 인젝션 평가 (`injection-eval`)
 
@@ -588,7 +588,7 @@ uv run injection-eval --multi      # 조율자 + 담당 에이전트 (권한 분
 `rag-eval`과 같은 질문 37개를 문서 검색 도구만 준 에이전트(`wf-graph`와 같은 그래프·시스템 프롬프트)로 풀게 하고, 답은 `rag-eval`과 같은 방식으로 채점한다. `rag-eval`은 질문 그대로 한 번 검색하지만, 에이전트는 검색어를 스스로 정하고 여러 번 찾는다. 리랭킹을 켜면 답이 나아지는지, 다시 찾는 횟수가 주는지 볼 때 쓴다.
 
 ```powershell
-uv run agent-eval                            # 전체, 리랭킹 끔
+uv run agent-eval                            # 전체, 리랭킹 끔 (RERANK와 상관없이)
 uv run agent-eval --rerank                   # 리랭킹 켬
 uv run agent-eval --type multi paraphrase    # 이 유형만
 uv run agent-eval --judge-provider gemini    # 답은 LLM_PROVIDER, 채점만 Gemini

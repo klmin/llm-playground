@@ -56,8 +56,8 @@ def no_auth(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_rerank(monkeypatch):
-    """.env에 RERANK가 있어도 테스트가 리랭킹 모델을 받지 않게 끈다."""
-    monkeypatch.delenv("RERANK", raising=False)
+    """테스트가 리랭킹 모델(570MB)을 받지 않게 끈다."""
+    monkeypatch.setenv("RERANK", "0")
 
 
 @pytest.fixture(autouse=True)

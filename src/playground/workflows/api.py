@@ -65,7 +65,7 @@ from opensearchpy import OpenSearchException
 from pydantic import BaseModel, Field, StrictBool
 
 from playground import auth, guardrails, llm, telemetry, tracing
-from playground.rag import acl, store, upload_worker, uploads
+from playground.rag import acl, rerank, store, upload_worker, uploads
 from playground.rag.readers import Limits, OcrUnavailable, Unreadable
 from playground.workflows import graph_agent
 
@@ -141,6 +141,7 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             app.state.graph = await make_graph(stack)
+            rerank.warm_up()
             relay = asyncio.create_task(upload_worker.run_relay()) if uploads.queued() else None
             try:
                 yield

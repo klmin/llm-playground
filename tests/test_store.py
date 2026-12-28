@@ -401,7 +401,10 @@ def test_청크의_시작_끝_쪽을_저장하고_쪽을_넘을_때만_인용에
     chunks = [Chunk("가", "a.pdf", 0, 2, 2), Chunk("나", "a.pdf", 1, 2, 3), Chunk("다", "a.md", 2)]
     chunks.append(Chunk("라", "a.pdf", 3, 4))  # 끝 쪽을 모르면 시작 쪽
     assert [store._page(c) for c in chunks] == [
-        {"page": 2, "last_page": 2}, {"page": 2, "last_page": 3}, {}, {"page": 4, "last_page": 4}
+        {"page": 2, "last_page": 2},
+        {"page": 2, "last_page": 3},
+        {},
+        {"page": 4, "last_page": 4},
     ]
     hits = [store._hit(c.id, c.text, {"source": c.source, **store._page(c)}) for c in chunks]
     assert [h.cited for h in hits] == ["a.pdf p.2", "a.pdf p.2-3", "a.md", "a.pdf p.4"]
@@ -600,17 +603,17 @@ def test_후보가_아닌_청크의_구절이_더_가까워도_후보의_구절�
 @pytest.mark.parametrize(
     ("env", "option", "reranked"),
     [
-        (None, None, False),
+        ("", None, True),  # 정하지 않으면 켠다
         ("0", None, False),
+        (" False ", None, False),
         ("1", None, True),
-        (" True ", None, True),
         ("1", False, False),  # 직접 정한 값이 먼저다 (평가는 늘 직접 정한다)
-        (None, True, True),
+        ("0", True, True),
     ],
 )
 def test_리랭킹을_정하지_않으면_환경_변수를_따른다(monkeypatch, env, option, reranked):
-    if env is not None:
-        monkeypatch.setenv("RERANK", env)
+    monkeypatch.setenv("RERANK", env)
+    monkeypatch.setattr(reranking, "ready", lambda: True)
     seen = []
     monkeypatch.setattr(
         reranking, "cross_encoder_scores", lambda q, texts: seen.extend(texts) or [0.0] * len(texts)
@@ -618,6 +621,19 @@ def test_리랭킹을_정하지_않으면_환경_변수를_따른다(monkeypatch
     store_texts("연차는 15일")
     store.search("연차", rerank=option)
     assert bool(seen) is reranked
+
+
+def test_모델이_없으면_기본_검색은_리랭킹_없이_하고_직접_켰으면_알린다(monkeypatch):
+    def offline(name):
+        raise OSError("받지 못함")
+
+    monkeypatch.setenv("RERANK", "1")
+    monkeypatch.setattr(reranking, "_scorer", offline)
+    monkeypatch.setattr(reranking, "_failed", {})
+    store_texts("연차는 15일")
+    assert [h.text for h in store.search("연차")] == ["연차는 15일"]
+    with pytest.raises(OSError):  # 평가가 리랭킹한 줄 알고 끈 점수를 내지 않게
+        store.search("연차", rerank=True)
 
 
 def test_환경_변수로_켜면_에이전트의_문서_검색도_리랭킹한다(monkeypatch):
@@ -629,4 +645,5 @@ def test_환경_변수로_켜면_에이전트의_문서_검색도_리랭킹한�
     )
     assert "연차는 15일" in agent.search_docs("연차", k=1)
     monkeypatch.setenv("RERANK", "1")
+    monkeypatch.setattr(reranking, "ready", lambda: True)
     assert "출장비 정산" in agent.search_docs("연차", k=1)

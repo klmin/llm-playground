@@ -5,16 +5,19 @@
 1차 검색으로 후보를 좁힌 뒤(store.CANDIDATES개) 그 안에서만 다시 매긴다. 시간은 읽는 길이에
 비례하므로 청크 전체 대신 제목과 질문에 가까운 구절만 읽힌다(store._excerpts).
 
-켜기: .env의 RERANK=1 (rag-ask와 에이전트에 함께 적용), 한 번만이면 rag-ask --rerank.
+기본으로 켠다 (rag-ask와 에이전트에 함께 적용). 끄기: .env의 RERANK=0, 한 번만이면 rag-ask
+--no-rerank. 따로 켜라고 하지 않았는데 모델을 받지 못하면 리랭킹 없이 찾는다(ready).
 모델: .env의 RERANK_MODEL. "저장소:파일.onnx"면 onnxruntime으로 돌리고(기본, 추가 설치 없음),
 저장소 이름만 쓰면 sentence-transformers로 돌린다(uv sync --extra local-embed).
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import cache
@@ -23,12 +26,17 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from playground.rag.store import Hit
 
+log = logging.getLogger(__name__)
+
 # BAAI/bge-reranker-v2-m3을 int8로 양자화한 것 (약 570MB). 원본과 점수가 비슷하면서 CPU에서
 # 몇 배 빠르다(docs/progress.md 「리랭킹 빠르게 하기」). 원본은 RERANK_MODEL=BAAI/bge-reranker-v2-m3
 DEFAULT_MODEL = "onnx-community/bge-reranker-v2-m3-ONNX:onnx/model_int8.onnx"
 MAX_TOKENS = 512
 BATCH_SIZE = 8
+RETRY_SECONDS = 300  # 모델을 읽지 못하면 이만큼 뒤에 다시 해 본다. 검색마다 기다리지 않게
 _loading = threading.Lock()
+_failed: dict[str, float] = {}  # 모델 이름 → 읽지 못한 시각
+_loaded: set[str] = set()
 
 # (질문, 청크 텍스트들) → 청크마다 관련도 점수. 클수록 관련 있다
 Scorer = Callable[[str, list[str]], Sequence[float]]
@@ -57,7 +65,40 @@ def rerank(
 
 def enabled() -> bool:
     """검색할 때 따로 정하지 않으면 리랭킹할지 (RERANK)"""
-    return os.getenv("RERANK", "").strip().lower() in ("1", "true", "yes", "on")
+    return os.getenv("RERANK", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def ready() -> bool:
+    """모델을 쓸 수 있는지. 처음이면 받아서 읽는다(약 570MB).
+
+    받지 못하거나 다른 스레드가 읽는 중이면 기다리게 하지 않고 False. 부르는 쪽이 리랭킹 없이 찾는다
+    """
+    name = model_name()
+    if name in _loaded:
+        return True
+    if time.monotonic() - _failed.get(name, -math.inf) < RETRY_SECONDS:
+        return False
+    if not _loading.acquire(blocking=False):
+        return False
+    try:
+        _scorer(name)
+        _loaded.add(name)
+        return True
+    except Exception as e:
+        _failed[name] = time.monotonic()
+        log.warning(
+            "리랭킹 모델을 읽지 못해 리랭킹 없이 찾습니다 (%s). 쓰지 않으려면 RERANK=0",
+            type(e).__name__,
+        )
+        return False
+    finally:
+        _loading.release()
+
+
+def warm_up() -> None:
+    """서버가 뜰 때 뒤에서 미리 읽는다. 첫 질문이 내려받기를 기다리지 않게 한다"""
+    if enabled():
+        threading.Thread(target=ready, name="rerank-warm-up", daemon=True).start()
 
 
 def model_name() -> str:
