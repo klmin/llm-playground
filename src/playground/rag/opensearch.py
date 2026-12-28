@@ -72,7 +72,9 @@ class Client:
     def __init__(self, url: str, model: str) -> None:
         self._os = OpenSearch(url, timeout=30, max_retries=2, retry_on_timeout=True)
         self._prefix = os.getenv("OPENSEARCH_INDEX_PREFIX") or "playground"
-        self._model = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
+        # 읽을 수 있는 이름에 원래 이름의 해시를 붙인다. embed_v1과 embed-v1이 같아지지 않게
+        name = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")[-60:]
+        self._model = f"{name}-{_key(model)[:8]}"
         try:
             self._os.info()
         except exceptions.ConnectionError as e:

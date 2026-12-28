@@ -89,10 +89,14 @@ def test_nori로_조사와_띄어쓰기가_달라도_찾는다(client, query, fo
 @needs_server
 def test_모델이_다르면_다른_인덱스를_쓴다(client):
     col = client.get_or_create_collection("docs", Cosine)
-    assert col.index.endswith("-docs-some-model-v1")
+    assert "-docs-some-model-" in col.index
     add(col, a="연차")
-    other = opensearch.Client(SERVER, "other").get_or_create_collection("docs", Cosine)
-    assert (col.count(), other.count(), other.get()["ids"]) == (1, 0, [])
+    # 인덱스 이름에 쓸 수 없는 글자만 다른 모델도, 이름이 아주 긴 모델도 섞이지 않는다
+    for model in ("모델/Some-Model", "a" * 300):
+        other = opensearch.Client(SERVER, model).get_or_create_collection("docs", Cosine)
+        assert (col.count(), other.count(), other.get()["ids"]) == (1, 0, [])
+        add(other, b="병가")
+        assert col.get()["ids"] == ["a"]
 
 
 @needs_server
