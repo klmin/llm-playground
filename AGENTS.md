@@ -8,14 +8,14 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 
 - Python 3.12, 패키지 관리 uv
 - LLM: `.env`의 `LLM_PROVIDER`로 고름. Claude(`anthropic`, 기본 `claude-opus-5-5`), Gemini(`google-genai`, 기본 `gemini-3.6-flash`), OpenAI(`openai` Chat Completions, 기본 `gpt-6.2-sol`), 로컬(`local`: OpenAI 호환 서버 `LOCAL_BASE_URL`, 기본 Ollama `qwen3.5:4b`, `LOCAL_THINKING`이 아니면 `reasoning_effort=none`)
-- 벡터 저장소: Chroma (로컬 파일, `.chroma/`)나 `OPENSEARCH_URL`이 있으면 OpenSearch(`rag/opensearch.py`, nori), 임베딩은 Chroma 기본 모델 또는 sentence-transformers
+- 벡터 저장소: 기본은 OpenSearch(`rag/opensearch.py`, nori), `SEARCH_DB=chroma`면 Chroma(로컬 파일, `.chroma/`). 테스트는 Chroma로 돈다, 임베딩은 Chroma 기본 모델 또는 sentence-transformers
 - 테스트: pytest, 린트: ruff
 
 ## 구성
 
 ```
 src/playground/llm.py          LLM 호출 래퍼: Claude·Gemini·OpenAI (모델·fallback·거절 처리를 한 곳에)
-src/playground/rag/            청킹 → 저장(Chroma 또는 OpenSearch) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py, 한글 문서는 hwp.py, PDF 글자 자리는 pdf.py, 시간 상한을 둔 별도 프로세스는 isolated.py), 색인 전 문서 점검(check.py), 화면에서 올린 파일(uploads.py, 주인은 homes.py)
+src/playground/rag/            청킹 → 저장(Chroma 또는 OpenSearch) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py, 한글 문서는 hwp.py, PDF 글자 자리는 pdf.py, 시간 상한을 둔 별도 프로세스는 isolated.py), 색인 전 문서 점검(check.py), 화면에서 올린 파일(uploads.py, 주인은 homes.py, 큐로 색인은 upload_worker.py와 upload_state.py)
 src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 조율자·담당으로 나눈 멀티 에이전트, 에이전트 HTTP API(SSE)
 src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
@@ -79,6 +79,7 @@ uv run pytest
   - 파일 읽기(`rag/readers.py`, `rag/hwp.py`, `rag/pdf.py`): 깨진·암호 걸린 파일 하나가 색인 전체를 멈추는 경로, 읽지 못하게 바뀐 파일의 옛 내용이 색인에 남는 경로, 쪽 번호가 실제 쪽과 어긋나는 경로(쪽을 넘는 청크의 시작·끝 쪽, `PAGED_CHUNKING`을 올리지 않아 옛 방식 청크가 남는 경로), 형식을 확장자 대소문자·링크 대상 이름으로 잘못 고르는 경로, 상한(크기·쪽 수·풀었을 때 크기·글자 수)을 보기 전에 파일 전체를 읽거나 푸는 경로, HWP 레코드의 크기·깊이를 믿고 범위 밖을 읽거나 표 칸·캡션·머리말을 본문과 섞는 경로, PDF 머리글·바닥글 제거가 가장자리가 아닌 본문 줄이나 한 번만 나온 줄을 지우는 경로, 제목 알아보기(`find_title`·`mark_title`)가 제목이 아닌 본문 줄을 지우거나 머리글·개체 안의 글·뒤쪽 큰 글자를 제목으로 다는 경로, 글자 모양 번호·레코드 길이를 믿고 범위 밖을 읽는 경로, 띄어쓰기를 뺀 참조 찾기가 다른 제목 안을 잘못 맞히는 경로, PDF 줄 만들기(`rag/pdf.py`)가 그린 글자를 잃거나 다른 단·칸의 글을 섞는 경로, 글자 사이 좁은 간격(kerning)을 띄어쓰기로 보거나 낱말 사이·문단 끝의 줄바꿈을 붙이는 경로, pdfminer가 스트림을 상한(`_Stream`) 없이 푸는 경로, 색인이 `isolated.read`를 거치지 않고 파싱하는 경로, 끊긴 파싱의 늦은 답을 다음 파일의 답으로 읽는 경로(`rag/isolated.py`), 자식 프로세스를 띄우지 못한 것을 읽을 수 없는 파일로 보고 색인을 지우는 경로
   - 문서 점검(`rag/check.py`): `--show` 없이 문서의 글이 나오거나 요약에 파일 이름·글이 섞이는 경로, 다른 자리끼리 대조해 맞는 띄어쓰기를 틀렸다고(또는 거꾸로) 세는 경로, 색인·네트워크를 건드리는 경로
   - 파일 올리기(`rag/uploads.py`, `rag/homes.py`): 남이 올린 파일이 검색·파일 찾기·참조 따라가기에 나오는 경로(주인 표시 `private`·`owner`가 빠진 청크), 이름으로 폴더를 벗어나는 경로, 실패했을 때 파일과 색인이 올리기 전으로 돌아가지 않는 경로, 다른 사이트가 인증 없는 서버에 올리거나 지울 수 있는 요청 형식
+  - 올린 파일의 큐(`rag/upload_state.py`, `rag/upload_worker.py`): 파일을 옮기기 전에 메시지를 보내 옛 내용으로 끝났다고 적는 경로, 어디서 죽든 할 일이 사라지는 경로, 옛 버전의 결과가 새 버전의 상태를 덮는 경로, 지운 파일이 검색에 도로 남는 경로, 끝난 일을 또 하는 경로
   - 증분 색인(`rag/index_events.py`): 늦게 온 옛 이벤트(재전달·순서 뒤바뀜)가 새 상태를 덮거나 지운 파일을 되살리는 경로, 장부를 색인보다 먼저 써서 실패 시 반영이 빠지는 경로, 이벤트 경로로 맡은 폴더 밖 파일을 읽는 경로, 내용이 같은데 다시 임베딩하는 경로, 맞춰 보기(`drift`, `sync` 이벤트)가 어긋난 파일을 놓치거나 맞는 파일을 어긋났다고 하는 경로, `sync`가 장부의 version을 바꿔 파일 서비스의 다음 이벤트를 막는 경로
   - 멀티 에이전트(`workflows/multi_agent.py`): 바깥 글을 읽는 담당 에이전트가 쓰기 도구를 갖거나 승인 없이 쓰는 경로, 담당의 답이 자료 태그 없이 조율자에게 가는 경로, 담당의 도구 호출이 평가 집계에서 빠지는 경로
   - 평가(`workflows/injection_eval.py`): 공격을 따랐는데 막은 것으로 세는 경로(canary 대소문자·위치, 상한·오류로 끝난 시도, 승인 거절된 쓰기 호출 누락), canary가 정상 답에도 나올 수 있는 시나리오

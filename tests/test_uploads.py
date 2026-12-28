@@ -20,6 +20,7 @@ LONG = "출장비는 하루 5만원까지 쓸 수 있다. " * 8
 def folder(tmp_path, monkeypatch, temp_store):  # noqa: F811
     monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / "up"))
     monkeypatch.setenv("INDEX_DB", str(tmp_path / "index.db"))
+    monkeypatch.setenv("UPLOAD_INDEXING", "direct")
     return tmp_path / "up"
 
 
@@ -31,7 +32,7 @@ def private(tmp_path, monkeypatch):
     monkeypatch.setenv("ACL_PATH", str(path))
 
 
-def put(user, name, text: str | bytes = "출장비는 5만원", **options) -> int:
+def put(user, name, text: str | bytes = "출장비는 5만원", **options) -> str:
     with uploads.incoming() as received:
         received.write_bytes(text.encode() if isinstance(text, str) else text)
         return uploads.put(user, name, received, **options)
@@ -53,7 +54,7 @@ def names(user) -> list[str]:
 
 
 def test_올리면_바로_찾고_지우면_사라진다(folder):
-    assert put("kim", "출장.md") == 1
+    assert put("kim", "출장.md") == "done"
     assert found("kim") == ["출장비는 5만원"] and names("kim") == ["출장.md"]
     assert uploads.remove("kim", "출장.md") and not uploads.remove("kim", "출장.md")
     assert found("kim") == [] and names("kim") == []
@@ -194,7 +195,7 @@ def test_HTTP로_올리고_보고_지운다(private):
         assert client.put(path, content="출장비").status_code == 401
         assert client.delete(path).status_code == client.get("/uploads/files").status_code == 401
         got = client.put(path, content="출장비", headers=as_("kim"))
-        assert got.json() == {"chunks": 1}
+        assert got.json() == {"state": "done"}
         again = client.put(path, content="새것", headers=as_("kim") | {"If-None-Match": "*"})
         assert again.status_code == 412
         assert client.put(path, content="출장비 새것", headers=as_("kim")).status_code == 200

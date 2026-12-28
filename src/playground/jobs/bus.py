@@ -58,6 +58,31 @@ def bootstrap() -> str:
     return os.getenv("KAFKA_BOOTSTRAP", "localhost:9092")
 
 
+async def ensure_topic(name: str, partitions: int) -> None:
+    """없으면 만든다. 저절로 만들어지게 두면 파티션이 하나라 작업자를 늘려도 하나만 일한다.
+
+    복제본은 연습용 브로커 하나에 맞춰 1이다. 운영에서는 토픽을 미리 만들어 둔다(있으면 그대로 쓴다)
+    """
+    from aiokafka.admin import AIOKafkaAdminClient, NewTopic
+    from aiokafka.errors import KafkaConnectionError, TopicAlreadyExistsError, for_code
+
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap())
+    try:
+        await admin.start()
+        made = await admin.create_topics([NewTopic(name, partitions, replication_factor=1)])
+    except KafkaConnectionError:
+        raise ConnectionError(
+            f"Kafka에 연결하지 못했습니다({bootstrap()})."
+            " docker compose up -d --wait kafka 로 켜세요"
+        ) from None
+    finally:
+        await admin.close()
+    for _, code, *_ in made.topic_errors:
+        error = for_code(code)
+        if code and error is not TopicAlreadyExistsError:
+            raise error(name)
+
+
 @asynccontextmanager
 async def producer(name: str | None = None, key: str = "job_id") -> AsyncIterator[Publish]:
     """name 토픽(기본은 작업 토픽)으로 보낸다. 메시지의 key 필드를 Kafka key로 쓴다."""
@@ -99,11 +124,13 @@ async def consume(
     on_dead: OnDead | None = None,
     attempts: int = MAX_ATTEMPTS,
     backoff: float = BACKOFF_SECONDS,
+    max_minutes: float = 5,
 ) -> None:
     """메시지를 하나씩 처리하고, 끝난 뒤 커밋한다. 멈출 때까지 돈다.
 
     handle이 예외를 내면 attempts번까지 다시 하고, 그래도 안 되면 DLQ(<토픽>.dlq)로 옮긴다.
     name, group: 읽을 토픽과 컨슈머 그룹. 기본은 작업 토픽과 작업자 그룹
+    max_minutes: 메시지 하나에 걸릴 수 있는 시간. 넘으면 Kafka가 다른 작업자에게 넘긴다
     """
     from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 
@@ -113,6 +140,7 @@ async def consume(
         group_id=group,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
+        max_poll_interval_ms=int(max_minutes * 60_000),
     )
     dead = AIOKafkaProducer(bootstrap_servers=bootstrap(), acks="all", enable_idempotence=True)
     await dead.start()

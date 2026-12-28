@@ -5,8 +5,9 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 
 | 명령 | 하는 일 | 코드 |
 |---|---|---|
-| `rag-ingest` | 문서(.md .txt .pdf .docx .hwp .hwpx)를 청크로 쪼개 벡터 DB(Chroma나 OpenSearch)에 저장 | `src/playground/rag/ingest.py` |
+| `rag-ingest` | 문서(.md .txt .pdf .docx .hwp .hwpx)를 청크로 쪼개 검색 DB(OpenSearch나 Chroma)에 저장 | `src/playground/rag/ingest.py` |
 | `rag-index-worker` | 파일 변경 이벤트(Kafka)를 받아 그 파일만 다시 색인 (증분 색인) | `src/playground/rag/index_worker.py` |
+| `rag-upload-worker` | 화면에서 올린 파일을 Kafka로 받아 색인한다 | `src/playground/rag/upload_worker.py` |
 | `rag-check` | 색인하기 전에 문서의 글이 제대로 뽑히는지 점검한다 (띄어쓰기·끊긴 줄·글 없는 쪽, 원본과 대조) | `src/playground/rag/check.py` |
 | `rag-index-reconcile` | 폴더와 색인을 맞춰 보고, 잃은 이벤트로 어긋난 파일을 sync 이벤트로 고친다 | `src/playground/rag/index_worker.py` |
 | `rag-ask` | 질문과 가까운 청크를 찾아 그 내용만 근거로 답 | `src/playground/rag/ask.py` |
@@ -64,6 +65,14 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
    ```
 
    `.env`에 `EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`(약 470MB, CI와 같음)를 넣는다. 기본 모델은 영어 위주라 한국어 검색 품질이 떨어진다. 검색 품질이 더 중요하면 `EMBEDDING_MODEL=BAAI/bge-m3`(약 2.3GB)를 쓴다. 문서 30개에서 k=2 hit가 76%에서 79%로(MRR 0.63 → 0.74), 리랭킹과 함께면 88%에서 91%로 오른다. 대신 CPU에서 색인이 22초에서 3분으로 늘고 검색 한 번에 0.1초쯤 더 걸린다(`docs/progress.md` 「구절로 찾고 청크로 답하기」).
+
+5. 검색 DB(OpenSearch)와 메시지 큐(Kafka) 켜기. [Docker Desktop](https://www.docker.com/products/docker-desktop/)이 필요하다. 메모리를 합쳐 2GB쯤 쓴다.
+
+   ```powershell
+   docker compose up -d --wait opensearch kafka    # 처음에는 몇 분 걸린다
+   ```
+
+   Docker 없이 쓰려면 `.env`에 `SEARCH_DB=chroma`를 넣는다. 로컬 폴더에 저장하고, 올린 파일은 큐 없이 바로 색인한다(파일 찾기 화면은 쓸 수 없다).
 
 ## 실행
 
@@ -165,15 +174,9 @@ RAG       문서 → 청킹 → 임베딩 → Chroma 저장
 
 `wf-agent`는 SDK(Claude `tool_runner`, Gemini 자동 함수 호출. OpenAI는 SDK에 없어 `llm.py`가 직접 돈다)가 모델 → 도구 → 모델 루프를 대신 돌아 중간에 끼어들 곳이 없다. `wf-graph`는 모델을 한 번만 부르는 `llm.chat`으로 루프를 LangGraph 노드·엣지로 직접 그린다. 모델 메시지(thinking 서명 포함)는 회사별 형식 그대로 대화 기록에 쌓고, 도구가 없거나 인자가 틀리면 멈추지 않고 실패를 모델에 돌려준다. 
 
-### 검색 DB 고르기 (Chroma / OpenSearch)
+### 검색 DB 고르기 (OpenSearch / Chroma)
 
-기본은 설치 없이 폴더에 저장하는 Chroma다. Docker가 있으면 OpenSearch로 바꿀 수 있다.
-
-```powershell
-docker compose up -d --wait opensearch    # 처음에는 이미지를 받고 만드느라 몇 분 걸린다
-```
-
-`.env`에 `OPENSEARCH_URL=http://localhost:9200`을 넣고 `uv run rag-ingest`를 다시 돌린다. 나머지 명령과 채팅 화면은 그대로 쓴다. 줄을 지우면 Chroma로 돌아간다.
+기본은 OpenSearch다(`OPENSEARCH_URL`, 기본 `http://localhost:9200`). `.env`에 `SEARCH_DB=chroma`를 넣으면 설치 없이 폴더에 저장하는 Chroma를 쓴다. 바꾼 뒤에는 `uv run rag-ingest`를 다시 돌린다. 나머지 명령과 채팅 화면은 그대로 쓴다.
 
 | | Chroma | OpenSearch |
 |---|---|---|
@@ -199,14 +202,29 @@ OpenSearch를 쓰면 `agent-api`의 http://127.0.0.1:8000/files 에서 드라이
 
 ### 화면에서 파일 올리기
 
-`agent-api`의 http://127.0.0.1:8000/uploads 에서 파일을 고르거나 끌어다 놓으면 바로 색인되어, 다음 질문과 파일 찾기에 쓰인다. `rag-ingest`를 돌리지 않아도 된다. Chroma와 OpenSearch 모두 된다.
+`agent-api`의 http://127.0.0.1:8000/uploads 에서 파일을 고르거나 끌어다 놓으면 저장만 하고 바로 끝난다. 색인은 작업자가 뒤에서 하고, 화면에 파일마다 대기·색인 중·실패가 보인다.
+
+```powershell
+uv run agent-api            # 터미널 1: 화면
+uv run rag-upload-worker    # 터미널 2: 색인하는 작업자. 밀리면 4개까지 더 띄운다
+```
+
+```
+화면 → 파일 저장 + 할 일 적기(SQLite) → 중계(agent-api 안) → Kafka → rag-upload-worker → OpenSearch
+         └ 여기까지가 요청                                             └ 상태를 적는다
+```
+
+- Kafka나 작업자가 꺼져 있어도 올릴 수 있다. 켜지면 밀린 것부터 한다. 보낸 메시지를 Kafka가 잃어도 10분 뒤 다시 보낸다.
+- 색인하다 작업자가 죽으면 다시 띄웠을 때 그 파일부터 다시 한다. 세 번 해도 안 되면 실패로 표시하고 메시지는 DLQ(`upload-events.dlq`)에 남긴다. 화면의 "다시"나 `uv run rag-upload-worker --retry-failed`로 다시 시킨다.
+- 지운 파일은 작업자를 기다리지 않고 바로 검색에서 빠진다.
+- `UPLOAD_INDEXING=direct`나 `SEARCH_DB=chroma`면 큐 없이 요청 안에서 색인한다. Chroma는 한 폴더를 두 프로세스가 함께 쓸 수 없다.
 
 - 파일은 `uploads/`(`UPLOAD_DIR`)에 사용자마다 따로 둔다. git에는 올라가지 않는다.
 - 권한(ACL)과 로그인을 켜면 **올린 사람만** 찾고 물어볼 수 있다. 켜지 않으면 이 서버를 쓰는 모두가 본다.
-- 같은 이름이 있으면 바꿀지 묻는다. 읽을 수 없는 파일은 받지 않고, 바꾸다 실패하면 옛 파일과 색인으로 되돌린다.
-- 한 번에 하나씩 색인한다. 크기와 시간의 상한은 `rag-ingest`와 같다(`INGEST_MAX_MB` 등).
+- 같은 이름이 있으면 바꿀지 묻는다. 깨진 파일은 큐를 쓰면 색인할 때 알게 되어 실패로 남고, 바로 색인하면 받지 않고 옛 파일로 되돌린다.
+- 크기와 시간의 상한은 `rag-ingest`와 같다(`INGEST_MAX_MB` 등).
 - 임베딩 모델이나 검색 DB를 바꿨으면 `uv run rag-ingest uploads`로 다시 색인한다. 주인은 그대로다.
-- API: `PUT /uploads/files/출장.md`(본문이 파일 내용), `GET /uploads/files`, `DELETE /uploads/files/출장.md`
+- API: `PUT /uploads/files/출장.md`(본문이 파일 내용), `GET /uploads/files`, `PUT /uploads/files/출장.md/index`(다시 색인), `DELETE /uploads/files/출장.md`
 
 ### 문서 권한 (ACL)
 
@@ -689,7 +707,7 @@ uv run pytest
 OpenSearch 테스트는 서버 주소를 줄 때만 돈다(CI에서는 늘 돈다). 임시 인덱스를 만들고 지우므로 색인해 둔 문서는 그대로다.
 
 ```powershell
-$env:OPENSEARCH_TEST_URL = "http://localhost:9200"; uv run pytest tests/test_opensearch.py tests/test_store.py tests/test_uploads.py
+$env:OPENSEARCH_TEST_URL = "http://localhost:9200"; uv run pytest tests/test_opensearch.py tests/test_store.py tests/test_uploads.py tests/test_upload_queue.py
 ```
 
 테스트는 API 키 없이 돈다. PR을 열면 CI와 Codex 리뷰가 자동으로 돈다.

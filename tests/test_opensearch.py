@@ -166,6 +166,7 @@ def test_없는_문서를_지워도_실패하지_않는다(client):
 @pytest.fixture
 def files(client, monkeypatch):
     """파일 셋: 출장비가 이름에 있는 pdf, 본문 두 청크에 있는 md, 없는 md"""
+    monkeypatch.setenv("SEARCH_DB", "opensearch")
     monkeypatch.setenv("OPENSEARCH_URL", SERVER)
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
     store.reset()
@@ -271,6 +272,7 @@ def test_쪽을_넘기며_모든_파일을_한_번씩_본다(files, monkeypatch)
 
 @needs_server
 def test_색인하기_전에는_찾은_파일이_없다(client, monkeypatch):
+    monkeypatch.setenv("SEARCH_DB", "opensearch")
     monkeypatch.setenv("OPENSEARCH_URL", SERVER)
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
     store.reset()
@@ -280,5 +282,5 @@ def test_색인하기_전에는_찾은_파일이_없다(client, monkeypatch):
 
 
 def test_OpenSearch가_없으면_파일_찾기는_이유를_알린다():
-    with pytest.raises(store.NeedsOpenSearch, match="OPENSEARCH_URL"):
+    with pytest.raises(store.NeedsOpenSearch, match="SEARCH_DB"):
         store.find_files("출장비")

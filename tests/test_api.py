@@ -234,7 +234,7 @@ def test_잘못된_파일_찾기_요청은_422(query):
 def test_검색_서버가_없거나_실패하면_503이고_내부_내용은_알리지_않는다(monkeypatch, caplog):
     with files_client() as client:
         got = client.get("/files/search?q=연차")
-        assert got.status_code == 503 and "OPENSEARCH_URL" in got.json()["detail"]
+        assert got.status_code == 503 and "SEARCH_DB" in got.json()["detail"]
 
         def broken(*args):
             raise OpenSearchException("http://admin:pw@search 내부 내용")

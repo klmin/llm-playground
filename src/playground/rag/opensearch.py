@@ -1,7 +1,7 @@
-"""OpenSearch 저장소. OPENSEARCH_URL이 있으면 store가 Chroma 대신 쓴다.
+"""OpenSearch 저장소. 기본 검색 DB다 (SEARCH_DB=chroma면 store가 Chroma를 쓴다).
 
     docker compose up -d --wait opensearch
-    OPENSEARCH_URL=http://localhost:9200 uv run rag-ingest
+    uv run rag-ingest
 
 store가 쓰는 Chroma의 동작(get·query·upsert·delete·count)만 같은 모양으로 옮긴 어댑터다. 그래서
 권한·리랭킹·참조 따라가기는 저장소가 무엇이든 같은 코드로 돈다. 다른 점은 둘이다.
@@ -86,7 +86,13 @@ _MARK, _UNMARK = "\ue000", "\ue001"
 
 
 def url() -> str | None:
-    return os.getenv("OPENSEARCH_URL") or None
+    """OpenSearch 주소. Chroma를 쓰기로 했으면 None"""
+    database = os.getenv("SEARCH_DB") or "opensearch"
+    if database not in ("opensearch", "chroma"):
+        raise ValueError(f"SEARCH_DB는 opensearch나 chroma여야 합니다: {database}")
+    if database == "chroma":
+        return None
+    return os.getenv("OPENSEARCH_URL") or "http://localhost:9200"
 
 
 class Client:
@@ -104,7 +110,8 @@ class Client:
             # 원래 오류는 주소(비밀번호가 있을 수 있다)를 담고 있어 잇지 않는다
             raise ConnectionError(
                 f"OpenSearch에 연결하지 못했습니다({type(e).__name__}). OPENSEARCH_URL을 확인하거나"
-                " docker compose up -d --wait opensearch 로 켜세요"
+                " docker compose up -d --wait opensearch 로 켜세요."
+                " Docker 없이 쓰려면 .env에 SEARCH_DB=chroma를 넣습니다"
             ) from None
 
     def get_or_create_collection(

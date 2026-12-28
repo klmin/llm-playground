@@ -11,6 +11,7 @@ ANSWER_CACHE가 있으면 같은 근거로 비슷한 질문에 답한 적이 있
 from __future__ import annotations
 
 import argparse
+import sys
 from html import escape
 
 from playground import llm, tracing, usage
@@ -126,17 +127,20 @@ def main() -> None:
     args = parser.parse_args()
     cache = None if args.no_cache else answer_cache.from_env()
 
-    with tracing.trace("rag-ask", input=args.question) as trace:
-        text, hits = answer(
-            args.question,
-            args.k,
-            args.search,
-            rerank=args.rerank,
-            follow_refs=args.follow_refs,
-            user=args.user,
-            cache=cache,
-        )
-        trace.update(output=text)
+    try:
+        with tracing.trace("rag-ask", input=args.question) as trace:
+            text, hits = answer(
+                args.question,
+                args.k,
+                args.search,
+                rerank=args.rerank,
+                follow_refs=args.follow_refs,
+                user=args.user,
+                cache=cache,
+            )
+            trace.update(output=text)
+    except ConnectionError as e:  # 검색 서버가 꺼져 있다. 켜는 법이 메시지에 있다
+        sys.exit(str(e))
     print(text)
     if cache and cache.last:
         saved = usage.describe(cache.last.usage)

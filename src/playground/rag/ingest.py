@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from playground.rag.chunking import chunk_pages
@@ -55,7 +56,10 @@ def main() -> None:
         parser.error(f"폴더가 없습니다: {args.folder}")
     if args.size <= 0 or not 0 <= args.overlap < args.size:
         parser.error("--size는 1 이상, --overlap은 0 이상 size 미만이어야 합니다")
-    total = ingest(args.folder, args.size, args.overlap)
+    try:
+        total = ingest(args.folder, args.size, args.overlap)
+    except ConnectionError as e:  # 검색 서버가 꺼져 있다. 켜는 법이 메시지에 있다
+        sys.exit(str(e))
     print(f"완료: 청크 {total}개 저장")
 
 
