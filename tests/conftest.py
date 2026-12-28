@@ -68,8 +68,10 @@ def no_ocr(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_opensearch(monkeypatch):
-    """.env에 OPENSEARCH_URL이 있어도 테스트가 실제 색인을 바꾸지 않게 끈다."""
+    """기본인 OpenSearch 대신 임시 폴더의 Chroma로 돌린다. 테스트가 실제 색인을 바꾸지 않게 한다."""
+    monkeypatch.setenv("SEARCH_DB", "chroma")
     monkeypatch.delenv("OPENSEARCH_URL", raising=False)
+    monkeypatch.delenv("UPLOAD_INDEXING", raising=False)
 
 
 @pytest.fixture(autouse=True)

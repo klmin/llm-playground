@@ -1,6 +1,6 @@
 """벡터 저장소. 청크를 임베딩해서 저장하고, 질문과 가까운 청크를 찾는다.
 
-저장소는 Chroma(로컬 폴더)나, OPENSEARCH_URL이 있으면 OpenSearch다(rag/opensearch.py).
+저장소는 OpenSearch(rag/opensearch.py)나, SEARCH_DB=chroma면 Chroma(로컬 폴더)다.
 
 컬렉션은 둘이다. docs는 청크(본문과 벡터), docs-passages는 청크를 나눈 구절의 벡터와 청크 ID다.
 벡터 검색은 둘을 함께 보고, 청크마다 자신과 구절 가운데 가장 가까운 거리로 줄 세운다.
@@ -115,7 +115,7 @@ def embed(texts: list[str]) -> list[list[float]]:
 
 
 def reset() -> None:
-    """설정(OPENSEARCH_URL, CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
+    """설정(SEARCH_DB, CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
     _query_vector.cache_clear()
     _passages.cache_clear()
     collection.cache_clear()
@@ -312,7 +312,7 @@ def find_files(
     total은 찾은 전부이고, limit보다 많으면 앞의 limit개까지만 넘겨 볼 수 있다
     """
     if not opensearch.url():
-        raise NeedsOpenSearch("파일 찾기에는 OpenSearch가 필요합니다 (.env의 OPENSEARCH_URL)")
+        raise NeedsOpenSearch("파일 찾기에는 OpenSearch가 필요합니다 (.env의 SEARCH_DB)")
     found, types = collection().search_files(
         query, scope.where() if scope else None, type_, (page - 1) * FILES_PER_PAGE, FILES_PER_PAGE
     )

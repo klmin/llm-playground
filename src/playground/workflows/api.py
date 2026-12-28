@@ -18,9 +18,10 @@
     GET  /files/search?q=&type=&page=
                                → {"total", "limit", "types", "pages", "files"} (낱말이 있는 파일)
     GET  /uploads              파일 올리기 화면(uploads.html)
-    GET  /uploads/files        → {"files", "private"} 내가 올린 파일
-    PUT  /uploads/files/{name}    파일 내용을 그대로 보낸다 → {"chunks"}. 바로 색인한다
+    GET  /uploads/files        → {"files", "private"} 내가 올린 파일과 색인 상태
+    PUT  /uploads/files/{name}    파일 내용을 그대로 보낸다 → {"state"}. 색인은 작업자가 한다
                                If-None-Match: * 이면 같은 이름이 있을 때 바꾸지 않고 412
+    PUT  /uploads/files/{name}/index   다시 색인한다 (실패한 파일)
     DELETE /uploads/files/{name}
     GET  /health
 
@@ -64,7 +65,7 @@ from opensearchpy import OpenSearchException
 from pydantic import BaseModel, Field, StrictBool
 
 from playground import auth, guardrails, llm, telemetry, tracing
-from playground.rag import acl, store, uploads
+from playground.rag import acl, store, upload_worker, uploads
 from playground.rag.readers import Limits, OcrUnavailable, Unreadable
 from playground.workflows import graph_agent
 
@@ -96,6 +97,9 @@ class ApprovalRequest(BaseModel):
     # (StrictBool: 그냥 bool이면 "yes"·"1"·"on" 같은 문자열도 true로 바꿔 받는다).
     # 개수 상한은 두지 않는다. 물은 호출 수와 같아야 하므로 그 검사가 상한이 된다
     decisions: list[StrictBool]
+
+
+FILE_IN_USE = "지금 색인하고 있는 파일입니다. 잠시 뒤 다시 해 보세요"
 
 
 def sse(event: str, data: dict[str, Any]) -> str:
@@ -137,7 +141,13 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             app.state.graph = await make_graph(stack)
-            yield
+            relay = asyncio.create_task(upload_worker.run_relay()) if uploads.queued() else None
+            try:
+                yield
+            finally:
+                if relay:
+                    relay.cancel()
+                    await asyncio.gather(relay, return_exceptions=True)
 
     app = FastAPI(title="llm-playground agent", lifespan=lifespan)
     telemetry.instrument_app(app)
@@ -252,7 +262,7 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
         request: Request,
         user: auth.CurrentUser,
         if_none_match: Annotated[str | None, Header()] = None,
-    ) -> dict[str, int]:
+    ) -> dict[str, str]:
         limit = Limits.from_env().max_bytes
         try:
             uploads.check_name(name)  # 다 받기 전에 거른다
@@ -265,14 +275,27 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
                             raise HTTPException(413, f"파일이 너무 큽니다 ({limit >> 20}MB까지)")
                         out.write(part)
                 with search_errors():
-                    chunks = await asyncio.to_thread(
+                    state = await asyncio.to_thread(
                         uploads.put, user, name, received, replace=if_none_match != "*"
                     )
-            return {"chunks": chunks}
+            return {"state": state}
         except (uploads.InvalidName, Unreadable) as e:
             raise HTTPException(422, str(e)) from None
         except uploads.AlreadyExists:
             raise HTTPException(412, "같은 이름의 파일이 이미 있습니다") from None
+        except PermissionError:
+            # 윈도우는 다른 프로세스가 읽고 있는 파일을 바꾸지 못한다
+            raise HTTPException(409, FILE_IN_USE) from None
+
+    @app.put("/uploads/files/{name}/index", status_code=204)
+    def index_again(name: str, user: auth.CurrentUser) -> None:
+        try:
+            with search_errors():
+                found = uploads.retry(user, name)
+        except uploads.InvalidName:
+            found = False
+        if not found:
+            raise HTTPException(404, "없는 파일입니다")
 
     @app.delete("/uploads/files/{name}", status_code=204)
     def remove_upload(name: str, user: auth.CurrentUser) -> None:
@@ -281,6 +304,8 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
                 removed = uploads.remove(user, name)
         except uploads.InvalidName:
             removed = False
+        except PermissionError:
+            raise HTTPException(409, FILE_IN_USE) from None
         if not removed:
             raise HTTPException(404, "없는 파일입니다")
 
@@ -360,6 +385,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         auth.check_exposure(args.host, auth.secret())
+        uploads.queued()  # 함께 쓸 수 없는 설정이면 켜기 전에 알린다
     except ValueError as e:
         parser.error(str(e))
     telemetry.setup("agent-api")

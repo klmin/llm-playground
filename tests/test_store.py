@@ -57,6 +57,7 @@ def temp_store(request, tmp_path, monkeypatch, no_opensearch):
     monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
     prefix = f"test-{uuid.uuid4().hex}"
     if request.param == "opensearch":
+        monkeypatch.setenv("SEARCH_DB", "opensearch")
         monkeypatch.setenv("OPENSEARCH_URL", OPENSEARCH)
         monkeypatch.setenv("OPENSEARCH_INDEX_PREFIX", prefix)
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)

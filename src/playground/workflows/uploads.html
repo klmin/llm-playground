@@ -71,7 +71,7 @@
 </header>
 <main>
   <h1>파일 올리기</h1>
-  <p class="muted">올리면 바로 색인해서, 물어보거나 찾을 수 있습니다. <span id="who"></span></p>
+  <p class="muted">올리면 뒤에서 색인합니다. 끝나면 물어보거나 찾을 수 있습니다. <span id="who"></span></p>
   <label id="auth" hidden>토큰
     <input id="token" type="password" autocomplete="off" placeholder="uv run auth-token kim 으로 만든 값">
     <button id="login" type="button">확인</button>
@@ -133,13 +133,34 @@ function status(text, bad = false) {
   $("status").className = bad ? "bad" : "muted";
 }
 
+const STATES = { queued: "대기 중", indexing: "색인 중…", failed: "실패" };
+
+function progress({ state, reason, chunks, slow }) {
+  if (state === "failed") return el("p", "bad", `실패: ${reason}`);
+  if (slow) return el("p", "bad", "대기 중. 오래 걸리면 작업자가 켜져 있는지 확인하세요 (uv run rag-upload-worker)");
+  if (state !== "done") return el("p", "muted", STATES[state]);
+  if (chunks === 0) return el("p", "muted", "글을 찾지 못해 검색되지 않습니다 (스캔한 문서는 OCR을 켜야 합니다)");
+  return "";
+}
+
+let shown = "";  // 마지막으로 그린 목록. 그대로면 다시 그리지 않아 누르려던 단추가 바뀌지 않는다
+let timer;
 async function refresh() {
+  clearTimeout(timer);
   try {
     const { files, private: mine } = await call("/uploads/files");
     $("who").textContent = mine ? "나만 찾을 수 있습니다." : "이 서버를 쓰는 모두가 찾을 수 있습니다.";
-    $("files").replaceChildren(...files.map(({ name, size: bytes, uploaded_at }) => el("li", "",
+    if (files.some((f) => f.state === "queued" || f.state === "indexing")) timer = setTimeout(refresh, 1500);
+    if (JSON.stringify(files) === shown) return;
+    shown = JSON.stringify(files);
+    $("files").replaceChildren(...files.map(({ name, size: bytes, uploaded_at, ...now }) => el("li", "",
       el("div", "", el("strong", "", name),
-        el("p", "muted", `${size(bytes)} · ${new Date(uploaded_at).toLocaleString("ko-KR")}`)),
+        el("p", "muted", `${size(bytes)} · ${new Date(uploaded_at).toLocaleString("ko-KR")}`),
+        progress(now)),
+      ...(now.state === "failed" ? [button("다시", async () => {
+        try { await call(`${at(name)}/index`, { method: "PUT" }); } catch (e) { return status(e.message, true); }
+        refresh();
+      })] : []),
       button("지우기", async () => {
         if (!confirm(`"${name}" 파일을 지울까요? 되돌릴 수 없습니다.`)) return;
         try { await call(at(name), { method: "DELETE" }); } catch (e) { return status(e.message, true); }
@@ -147,30 +168,27 @@ async function refresh() {
       }))));
     status(files.length ? "" : "아직 올린 파일이 없습니다.");
   } catch (e) {
+    shown = "";
     $("files").replaceChildren();
     status(e.message, true);
   }
 }
 
-// 하나씩 보낸다. 서버도 하나씩 색인한다
+// 하나씩 보낸다
 let queue = Promise.resolve();
 function send(file, replace = false, row = el("li")) {
   const state = el("span", "state", "기다리는 중");
   row.replaceChildren(el("div", "", el("strong", "", file.name)), state);
   if (!row.isConnected) $("sending").append(row);
   queue = queue.then(async () => {
-    state.textContent = "올리고 색인하는 중…";
+    state.textContent = "올리는 중…";
     try {
-      const { chunks } = await call(at(file.name), {
+      await call(at(file.name), {
         method: "PUT",
         body: file,
         headers: replace ? {} : { "If-None-Match": "*" },
       });
-      if (chunks) row.remove();
-      else {
-        state.textContent = "올렸지만 글을 찾지 못해 검색되지 않습니다 (스캔한 문서는 OCR을 켜야 합니다)";
-        row.append(button("확인", () => row.remove()));
-      }
+      row.remove();
       await refresh();
     } catch (e) {
       state.textContent = e.message;
