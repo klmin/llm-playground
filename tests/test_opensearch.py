@@ -8,7 +8,9 @@ import uuid
 
 import pytest
 
-from playground.rag import opensearch
+from playground.rag import acl, opensearch, store
+from playground.rag.chunking import Chunk
+from test_store import FakeEmbedding
 
 SERVER = os.getenv("OPENSEARCH_TEST_URL")
 needs_server = pytest.mark.skipif(not SERVER, reason="OPENSEARCH_TEST_URL이 없음")
@@ -142,3 +144,124 @@ def test_없는_문서를_지워도_실패하지_않는다(client):
     add(col, a="연차")
     col.delete(ids=["없음", "a"])
     assert col.count() == 0
+
+
+@pytest.fixture
+def files(client, monkeypatch):
+    """파일 셋: 출장비가 이름에 있는 pdf, 본문 두 청크에 있는 md, 없는 md"""
+    monkeypatch.setenv("OPENSEARCH_URL", SERVER)
+    monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
+    store.reset()
+    put("규정/출장비_안내.pdf", "국내는 하루 10만원", "해외는 20만원", page=3, last_page=4)
+    put("a.md", "출장비는 <b>2주</b> 안에 정산한다", "출장비 한도")
+    put("b.md", "연차는 15일")
+    yield
+    store.reset()
+
+
+def put(source: str, *texts: str, **pages: int) -> None:
+    store.replace_source(source, [Chunk(t, source, i, **pages) for i, t in enumerate(texts)])
+
+
+def names(found: dict) -> list[str]:
+    return [f["name"] for f in found["files"]]
+
+
+@needs_server
+def test_파일_이름과_본문에서_찾고_파일마다_한_번만_나온다(files):
+    found = store.find_files("출장비")
+    assert sorted(names(found)) == ["a.md", "출장비_안내.pdf"]
+    assert (found["total"], found["types"]) == (2, {"md": 1, "pdf": 1})
+    # 이름으로 찾은 파일은 첫 청크를, 쪽 번호와 함께 보여 준다
+    [pdf] = [f for f in found["files"] if f["name"].endswith("pdf")]
+    assert (pdf["path"], pdf["page"], pdf["last_page"]) == ("규정/출장비_안내.pdf", 3, 4)
+    assert pdf["snippets"] == [[{"text": "국내는 하루 10만원", "hit": False}]]
+
+
+@needs_server
+def test_낱말이_이름과_본문에_나뉘어_있어도_찾고_하나라도_없으면_찾지_않는다(files):
+    assert names(store.find_files("출장비 해외")) == ["출장비_안내.pdf"]
+    assert store.find_files("출장비 연차")["total"] == 0
+
+
+@needs_server
+@pytest.mark.parametrize(
+    "text, word",
+    [
+        ("서류는 매달 낸다", "매달"),  # nori가 버리는 부사
+        ("한도는 1인당 3만원", "인당"),  # 숫자에 붙은 말
+        ("계약번호 A-2024-031", "2024-031"),
+        ("ThinkfreeDrive 안내", "drive"),  # 낱말의 일부
+    ],
+)
+def test_nori가_놓쳐도_글자_그대로_있으면_찾고_표시한다(files, text, word):
+    put("d.md", text)
+    [file] = store.find_files(word)["files"]
+    marked = "".join(p["text"] for p in file["snippets"][0] if p["hit"])
+    assert (file["name"], marked.lower()) == ("d.md", word.replace("-", ""))
+
+
+@needs_server
+def test_이름의_일부로도_찾는다(files):
+    put("2026예산안_v3.md", "표")
+    for word in ("예산", "2026", "예산안_v3", "v3"):
+        assert names(store.find_files(word)) == ["2026예산안_v3.md"], word
+
+
+@needs_server
+def test_찾은_낱말을_HTML이_아니라_조각으로_표시한다(files):
+    [file] = store.find_files("정산")["files"]
+    assert file["snippets"] == [
+        [
+            {"text": "출장비는 <b>2주</b> 안에 ", "hit": False},
+            {"text": "정산", "hit": True},
+            {"text": "한다", "hit": False},
+        ]
+    ]
+
+
+@needs_server
+def test_종류를_골라도_다른_종류의_개수를_센다(files):
+    found = store.find_files("출장비", type_="pdf")
+    assert names(found) == ["출장비_안내.pdf"]
+    assert (found["total"], found["types"]) == (1, {"md": 1, "pdf": 1})
+    assert store.find_files("출장비", type_="hwp")["total"] == 0
+
+
+@needs_server
+def test_볼_수_없는_파일은_결과에도_개수에도_없다(files):
+    found = store.find_files("출장비", scope=acl.Scope("nin", frozenset({"a.md"})))
+    assert (names(found), found["types"]) == (["출장비_안내.pdf"], {"pdf": 1})
+    found = store.find_files("출장비", scope=acl.Scope("in", frozenset({"a.md"})))
+    assert (names(found), found["types"]) == (["a.md"], {"md": 1})
+    assert store.find_files("출장비", scope=acl.Scope("in", frozenset()))["total"] == 0
+
+
+@needs_server
+def test_쪽을_넘기며_모든_파일을_한_번씩_본다(files, monkeypatch):
+    monkeypatch.setattr(store, "FILES_PER_PAGE", 2)
+    for n in range(3):
+        put(f"c{n}.md", "출장비 신청")
+    pages = [store.find_files("출장비", page=n) for n in (1, 2, 3, 4)]
+    assert [len(p["files"]) for p in pages] == [2, 2, 1, 0]
+    assert len({n for p in pages for n in names(p)}) == 5
+    assert (pages[0]["total"], pages[0]["pages"]) == (5, 3)
+    # 넘겨 볼 수 있는 쪽을 넘으면 전체 개수는 그대로 알리고 쪽만 줄인다
+    monkeypatch.setattr(store, "MAX_PAGES", 2)
+    found = store.find_files("출장비")
+    assert (found["total"], found["pages"], found["limit"]) == (5, 2, 4)
+
+
+@needs_server
+def test_색인하기_전에는_찾은_파일이_없다(client, monkeypatch):
+    monkeypatch.setenv("OPENSEARCH_URL", SERVER)
+    monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
+    store.reset()
+    found = store.find_files("출장비")
+    assert (found["total"], found["pages"], found["types"], found["files"]) == (0, 0, {}, [])
+    store.reset()
+
+
+def test_OpenSearch가_없으면_파일_찾기는_이유를_알린다():
+    with pytest.raises(store.NeedsOpenSearch, match="OPENSEARCH_URL"):
+        store.find_files("출장비")

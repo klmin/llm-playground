@@ -282,6 +282,47 @@ def search(
         return hits
 
 
+FILES_PER_PAGE = 10
+# 뒤쪽일수록 앞의 것을 모두 다시 줄 세워야 해서 끝까지 넘기게 하지 않는다. 낱말을 더 넣어 좁힌다
+MAX_PAGES = 100
+
+
+class NeedsOpenSearch(RuntimeError):
+    """OpenSearch가 있어야 하는 기능인데 Chroma를 쓰고 있다"""
+
+
+def find_files(
+    query: str, type_: str | None = None, page: int = 1, scope: Scope | None = None
+) -> dict:
+    """본문이나 이름에 낱말이 있는 파일을 찾는다 (AI 없이, 드라이브의 검색창처럼).
+
+    type_: 이 종류(pdf, hwp 등)만. 돌려주는 types의 개수는 고르지 않은 종류도 센다.
+    total은 찾은 전부이고, limit보다 많으면 앞의 limit개까지만 넘겨 볼 수 있다
+    """
+    if not opensearch.url():
+        raise NeedsOpenSearch("파일 찾기에는 OpenSearch가 필요합니다 (.env의 OPENSEARCH_URL)")
+    found, types = collection().search_files(
+        query, scope.where() if scope else None, type_, (page - 1) * FILES_PER_PAGE, FILES_PER_PAGE
+    )
+    total = sum(types.values()) if type_ is None else types.get(type_, 0)
+    return {
+        "total": total,
+        "types": types,
+        "pages": min(-(-total // FILES_PER_PAGE), MAX_PAGES),
+        "limit": FILES_PER_PAGE * MAX_PAGES,  # 넘겨 볼 수 있는 파일 수
+        "files": [
+            {
+                "path": _display_path(f),
+                "name": PurePosixPath(f["source"]).name,
+                "page": f.get("page"),
+                "last_page": f.get("last_page"),
+                "snippets": f["snippets"],
+            }
+            for f in found
+        ],
+    }
+
+
 def _search_or_rerank(
     query: str, k: int, mode: str, rerank: bool, where: dict | None = None
 ) -> list[Hit]:

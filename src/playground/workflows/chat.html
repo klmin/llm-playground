@@ -25,7 +25,9 @@
   }
   header, main, form { padding-inline: max(20px, 50% - 360px); }
   header { display: flex; align-items: center; justify-content: space-between; padding-block: 12px; }
-  h1 { font-size: 1rem; margin: 0; }
+  nav { display: flex; gap: 16px; }
+  nav a { color: var(--muted); text-decoration: none; }
+  nav a[aria-current] { color: var(--text); font-weight: 600; }
   main { flex: 1; overflow-y: auto; padding-block: 8px 24px; }
   button, textarea, input { font: inherit; color: inherit; }
   button {
@@ -38,7 +40,7 @@
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   #intro { padding-top: 14vh; }
-  #intro h2 { font-size: 1.5rem; margin: 0 0 4px; }
+  #intro h1 { font-size: 1.5rem; margin: 0 0 4px; }
   #intro p { margin: 0 0 20px; color: var(--muted); }
   #intro div { display: flex; flex-wrap: wrap; gap: 8px; }
   #intro:not(:only-child) { display: none; }
@@ -86,12 +88,15 @@
 </head>
 <body>
 <header>
-  <h1>문서에 묻기</h1>
+  <nav aria-label="화면">
+    <a href="/" aria-current="page">묻기</a>
+    <a href="/files">파일 찾기</a>
+  </nav>
   <button id="reset" type="button">새 대화</button>
 </header>
 <main id="log">
   <section id="intro">
-    <h2>무엇이 궁금하세요?</h2>
+    <h1>무엇이 궁금하세요?</h1>
     <p>등록한 문서를 찾아보고 답합니다. 이어서 물어도 됩니다.</p>
     <div>
       <button type="button">연차는 며칠이야?</button>

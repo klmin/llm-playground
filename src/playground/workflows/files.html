@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>파일 찾기</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fbfbfa, #17181a);
+    --panel: light-dark(#ffffff, #212326);
+    --line: light-dark(#dedfdc, #383b40);
+    --text: light-dark(#1d1f21, #e8e8e6);
+    --muted: light-dark(#63686e, #a0a5ab);
+    --accent: light-dark(#1f5f8b, #8cc4ea);
+    --on-accent: light-dark(#ffffff, #10202c);
+    --mine: light-dark(#e8f0f6, #25343f);
+    --bad: light-dark(#a3271f, #f3a29b);
+    --hit: light-dark(#ffe9a8, #5c4a12);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 max(20px, 50% - 360px) 48px;
+    background: var(--bg); color: var(--text);
+    font: 16px/1.65 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+  }
+  header { padding-block: 16px; }
+  nav { display: flex; gap: 16px; }
+  nav a { color: var(--muted); text-decoration: none; }
+  nav a[aria-current] { color: var(--text); font-weight: 600; }
+  button, input { font: inherit; color: inherit; }
+  button {
+    padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--panel); cursor: pointer;
+  }
+  button:hover:enabled { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  form { position: sticky; top: 0; padding-block: 8px 12px; background: var(--bg); }
+  .ask, #auth { display: flex; gap: 8px; align-items: center; }
+  #auth { margin-bottom: 8px; }
+  #auth[hidden] { display: none; }
+  input {
+    flex: 1; min-width: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--panel);
+  }
+  .ask button { padding: 10px 18px; border-radius: 10px; }
+  #status { margin: 8px 0; color: var(--muted); }
+  #status.error { color: var(--bad); }
+  #types { display: flex; flex-wrap: wrap; gap: 8px; }
+  #types button[aria-pressed=true] { background: var(--mine); border-color: var(--accent); }
+  ol { margin: 12px 0; padding: 0; list-style: none; }
+  li { padding: 14px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  li h2 { font-size: 1.05rem; margin: 0; }
+  li p { margin: 4px 0 0; }
+  .path { color: var(--muted); font-size: .875rem; }
+  mark { background: var(--hit); color: inherit; border-radius: 3px; }
+  #pages { display: flex; gap: 12px; align-items: center; justify-content: center; }
+  #pages[hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="화면">
+    <a href="/">묻기</a>
+    <a href="/files" aria-current="page">파일 찾기</a>
+  </nav>
+</header>
+<main>
+  <form id="form" role="search">
+    <label id="auth" hidden>토큰
+      <input id="token" type="password" autocomplete="off" placeholder="uv run auth-token kim 으로 만든 값">
+    </label>
+    <div class="ask">
+      <input id="query" type="search" maxlength="200" required autofocus
+             aria-label="찾을 낱말" placeholder="파일 이름이나 본문에 있는 낱말">
+      <button class="primary">찾기</button>
+    </div>
+  </form>
+  <p id="status" role="status">예: 출장비, 연차 이월, VPN</p>
+  <div id="types" aria-label="파일 종류"></div>
+  <ol id="files"></ol>
+  <div id="pages" hidden>
+    <button id="prev" type="button">이전</button>
+    <span id="where"></span>
+    <button id="next" type="button">다음</button>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+let now = null;        // 보고 있는 검색 {q, type, page}
+let request = null;
+
+// 파일 이름과 본문은 남이 쓴 글이다. HTML로 읽히지 않게 늘 글자(노드)로만 넣는다
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children);
+  return node;
+}
+
+function status(text, error = false) {
+  $("status").textContent = text;
+  $("status").className = error ? "error" : "";
+}
+
+function clear() {
+  $("files").replaceChildren();
+  $("types").replaceChildren();
+  $("pages").hidden = true;
+}
+
+async function find(search) {
+  request?.abort();
+  const mine = request = new AbortController();
+  const token = $("token").value.trim();
+  const params = new URLSearchParams({ q: search.q, page: search.page });
+  if (search.type) params.set("type", search.type);
+  status("찾는 중…");
+  try {
+    const response = await fetch(`/files/search?${params}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: mine.signal,
+    });
+    const found = await response.json().catch(() => ({}));
+    if (mine.signal.aborted) return;
+    if (response.ok) {
+      now = search;
+      return draw(found);
+    }
+    clear();
+    if (response.status === 401) {
+      $("auth").hidden = false;
+      return status("토큰이 없거나 만료됐습니다. 위에 토큰을 넣고 다시 찾으세요.", true);
+    }
+    status(typeof found.detail === "string" ? found.detail : `찾지 못했습니다 (${response.status})`, true);
+  } catch {
+    if (mine.signal.aborted) return;
+    clear();
+    status("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요.", true);
+  }
+}
+
+// 쪽이 있는 형식(PDF)만 쪽을 붙인다. 찾은 글이 쪽을 넘으면 3-4쪽
+function place({ path, page, last_page }) {
+  if (!page) return path;
+  return `${path} · ${last_page > page ? `${page}-${last_page}` : page}쪽`;
+}
+
+function draw({ total, limit, types, pages, files }) {
+  const more = total > limit ? ` (앞의 ${limit.toLocaleString()}개까지 볼 수 있습니다. 낱말을 더 넣어 좁혀 보세요)` : "";
+  status(total ? `파일 ${total.toLocaleString()}개${more}` : `"${now.q}"이(가) 있는 파일이 없습니다`);
+  const all = Object.values(types).reduce((sum, n) => sum + n, 0);
+  $("types").replaceChildren(...(all ? [[null, "전체", all], ...Object.entries(types).map(([t, n]) => [t, t, n])] : [])
+    .map(([type, label, n]) => {
+      const button = el("button", "", `${label} ${n}`);
+      button.type = "button";
+      button.ariaPressed = String(now.type === type);
+      button.onclick = () => find({ ...now, type, page: 1 });
+      return button;
+    }));
+  $("files").replaceChildren(...files.map((file) => el("li", "",
+    el("h2", "", file.name),
+    el("p", "path", place(file)),
+    ...file.snippets.map((parts) => el("p", "",
+      ...parts.map(({ text, hit }) => hit ? el("mark", "", text) : text))),
+  )));
+  $("pages").hidden = pages < 2;
+  $("where").textContent = `${now.page} / ${pages}`;
+  $("prev").disabled = now.page <= 1;
+  $("next").disabled = now.page >= pages;
+}
+
+function turn(step) {
+  find({ ...now, page: now.page + step });
+  scrollTo(0, 0);
+}
+$("prev").onclick = () => turn(-1);
+$("next").onclick = () => turn(1);
+
+$("form").onsubmit = (e) => {
+  e.preventDefault();
+  const q = $("query").value.trim();
+  if (q) find({ q, type: null, page: 1 });
+};
+</script>
+</body>
+</html>
