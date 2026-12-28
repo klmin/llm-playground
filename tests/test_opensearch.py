@@ -246,6 +246,10 @@ def test_쪽을_넘기며_모든_파일을_한_번씩_본다(files, monkeypatch)
     assert [len(p["files"]) for p in pages] == [2, 2, 1, 0]
     assert len({n for p in pages for n in names(p)}) == 5
     assert (pages[0]["total"], pages[0]["pages"]) == (5, 3)
+    # 넘겨 볼 수 있는 쪽을 넘으면 전체 개수는 그대로 알리고 쪽만 줄인다
+    monkeypatch.setattr(store, "MAX_PAGES", 2)
+    found = store.find_files("출장비")
+    assert (found["total"], found["pages"], found["limit"]) == (5, 2, 4)
 
 
 @needs_server
@@ -253,7 +257,8 @@ def test_색인하기_전에는_찾은_파일이_없다(client, monkeypatch):
     monkeypatch.setenv("OPENSEARCH_URL", SERVER)
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
     store.reset()
-    assert store.find_files("출장비") == {"total": 0, "types": {}, "pages": 0, "files": []}
+    found = store.find_files("출장비")
+    assert (found["total"], found["pages"], found["types"], found["files"]) == (0, 0, {}, [])
     store.reset()
 
 

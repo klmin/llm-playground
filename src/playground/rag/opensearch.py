@@ -232,7 +232,10 @@ class Collection:
             "aggs": {
                 "types": {
                     "terms": {"field": "type", "size": 20},
-                    "aggs": {"files": {"cardinality": {"field": "file"}}},
+                    "aggs": {
+                        # 기본(3,000)을 넘으면 어림값이다. 셀 수 있는 가장 큰 값까지 올린다
+                        "files": {"cardinality": {"field": "file", "precision_threshold": 40_000}}
+                    },
                 }
             },
         }

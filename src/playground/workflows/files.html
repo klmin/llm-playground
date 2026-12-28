@@ -90,7 +90,6 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const PAGE_LIMIT = 100;  // 서버가 받는 마지막 쪽
 
 let now = null;        // 보고 있는 검색 {q, type, page}
 let request = null;
@@ -151,8 +150,9 @@ function place({ path, page, last_page }) {
   return `${path} · ${last_page > page ? `${page}-${last_page}` : page}쪽`;
 }
 
-function draw({ total, types, pages, files }) {
-  status(total ? `파일 ${total}개` : `"${now.q}"이(가) 있는 파일이 없습니다`);
+function draw({ total, limit, types, pages, files }) {
+  const more = total > limit ? ` (앞의 ${limit.toLocaleString()}개까지 볼 수 있습니다. 낱말을 더 넣어 좁혀 보세요)` : "";
+  status(total ? `파일 ${total.toLocaleString()}개${more}` : `"${now.q}"이(가) 있는 파일이 없습니다`);
   const all = Object.values(types).reduce((sum, n) => sum + n, 0);
   $("types").replaceChildren(...(all ? [[null, "전체", all], ...Object.entries(types).map(([t, n]) => [t, t, n])] : [])
     .map(([type, label, n]) => {
@@ -168,11 +168,10 @@ function draw({ total, types, pages, files }) {
     ...file.snippets.map((parts) => el("p", "",
       ...parts.map(({ text, hit }) => hit ? el("mark", "", text) : text))),
   )));
-  const last = Math.min(pages, PAGE_LIMIT);
-  $("pages").hidden = last < 2;
-  $("where").textContent = `${now.page} / ${last}`;
+  $("pages").hidden = pages < 2;
+  $("where").textContent = `${now.page} / ${pages}`;
   $("prev").disabled = now.page <= 1;
-  $("next").disabled = now.page >= last;
+  $("next").disabled = now.page >= pages;
 }
 
 function turn(step) {

@@ -16,7 +16,7 @@
     GET  /                     채팅 화면(chat.html). 위의 API를 그대로 부른다
     GET  /files                파일 찾기 화면(files.html). OPENSEARCH_URL이 있어야 찾는다
     GET  /files/search?q=&type=&page=
-                               → {"total", "types", "pages", "files"} (본문·이름에 낱말이 있는 파일)
+                               → {"total", "limit", "types", "pages", "files"} (낱말이 있는 파일)
     GET  /health
 
 SSE 이벤트 (event: 이름, data: JSON)
@@ -207,7 +207,7 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
         user: auth.CurrentUser,
         q: Annotated[str, Query(min_length=1, max_length=200)],
         kind: Annotated[str | None, Query(alias="type", max_length=20)] = None,
-        page: Annotated[int, Query(ge=1, le=100)] = 1,
+        page: Annotated[int, Query(ge=1, le=store.MAX_PAGES)] = 1,
     ) -> dict[str, Any]:
         try:
             return store.find_files(q, kind, page, acl.scope_for(user))
