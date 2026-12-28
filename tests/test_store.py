@@ -1,11 +1,14 @@
 """색인 교체·정리 동작 (임시 폴더의 Chroma와 가짜 임베딩으로, 네트워크 없음)."""
 
 import json
+import os
 import shutil
+import uuid
 from pathlib import Path
 
 import pytest
 from chromadb import Documents, EmbeddingFunction, Embeddings
+from opensearchpy import OpenSearch
 
 from playground.rag import acl, store
 from playground.rag import rerank as reranking
@@ -38,14 +41,32 @@ class FakeEmbedding(EmbeddingFunction[Documents]):
         return FakeEmbedding()
 
 
-@pytest.fixture(autouse=True)
-def temp_store(tmp_path, monkeypatch):
+OPENSEARCH = os.getenv("OPENSEARCH_TEST_URL")  # 없으면 Chroma로만 돈다
+DATABASES = [
+    "chroma",
+    pytest.param(
+        "opensearch",
+        marks=pytest.mark.skipif(not OPENSEARCH, reason="OPENSEARCH_TEST_URL이 없음"),
+    ),
+]
+
+
+@pytest.fixture(autouse=True, params=DATABASES)
+def temp_store(request, tmp_path, monkeypatch, no_opensearch):
+    """모든 테스트를 두 저장소에서 똑같이 돌린다"""
     monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
+    prefix = f"test-{uuid.uuid4().hex}"
+    if request.param == "opensearch":
+        monkeypatch.setenv("OPENSEARCH_URL", OPENSEARCH)
+        monkeypatch.setenv("OPENSEARCH_INDEX_PREFIX", prefix)
     monkeypatch.setattr(store, "_embedding_function", FakeEmbedding)
     FakeEmbedding.fail = False
     store.reset()
-    yield
+    yield request.param
     store.reset()
+    if request.param == "opensearch":
+        with OpenSearch(OPENSEARCH) as client:
+            client.indices.delete(index=f"{prefix}-*")
 
 
 def ids(source: str) -> list[str]:
@@ -438,7 +459,7 @@ def test_문서를_바꾸거나_지우면_구절도_따라_바뀐다():
     assert passage_ids() == []
 
 
-def test_구절이_많아도_Chroma가_한_번에_받는_만큼씩_나눠_쓰고_지운다(monkeypatch):
+def test_구절이_많아도_저장소가_한_번에_받는_만큼씩_나눠_쓰고_지운다(monkeypatch):
     client = store._client()
     monkeypatch.setattr(client, "get_max_batch_size", lambda: 3)
     calls = []
@@ -505,7 +526,9 @@ def test_구절_없이_색인한_예전_청크도_찾는다():
     assert {h.index for h in store.search("출장비", k=2, mode="vector")} == {0, 1}
 
 
-def test_구절의_거리_함수는_청크_컬렉션을_따른다():
+def test_구절의_거리_함수는_청크_컬렉션을_따른다(temp_store):
+    if temp_store != "chroma":
+        pytest.skip("예전 버전으로 만든 색인이 있는 것은 Chroma뿐이다")
     store._client().create_collection(
         store.COLLECTION,
         embedding_function=FakeEmbedding(),

@@ -1,4 +1,6 @@
-"""Chroma 벡터 저장소. 청크를 임베딩해서 저장하고, 질문과 가까운 청크를 찾는다.
+"""벡터 저장소. 청크를 임베딩해서 저장하고, 질문과 가까운 청크를 찾는다.
+
+저장소는 Chroma(로컬 폴더)나, OPENSEARCH_URL이 있으면 OpenSearch다(rag/opensearch.py).
 
 컬렉션은 둘이다. docs는 청크(본문과 벡터), docs-passages는 청크를 나눈 구절의 벡터와 청크 ID다.
 벡터 검색은 둘을 함께 보고, 청크마다 자신과 구절 가운데 가장 가까운 거리로 줄 세운다.
@@ -17,9 +19,10 @@ from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
 
 from playground import tracing
-from playground.rag import references
+from playground.rag import opensearch, references
 from playground.rag import rerank as reranking
 from playground.rag.acl import Scope
+from playground.rag.cache import embedding_model
 from playground.rag.chunking import Chunk, passages
 from playground.rag.keyword import BM25, rrf
 
@@ -82,6 +85,8 @@ def embedder():
 
 @cache
 def _client():
+    if url := opensearch.url():
+        return opensearch.Client(url, embedding_model())
     return chromadb.PersistentClient(path=os.getenv("CHROMA_PATH", ".chroma"))
 
 
@@ -110,7 +115,7 @@ def embed(texts: list[str]) -> list[list[float]]:
 
 
 def reset() -> None:
-    """설정(CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
+    """설정(OPENSEARCH_URL, CHROMA_PATH, 임베딩 함수)을 바꾼 뒤 다시 읽게 한다 (테스트)"""
     _query_vector.cache_clear()
     _passages.cache_clear()
     collection.cache_clear()
@@ -161,7 +166,7 @@ def _replace_passages(source: str, folder: str, chunks: dict[str, Chunk]) -> Non
     ]
     old_ids = set(col.get(where=_in_folder(folder, source), include=[])["ids"])
     vectors = embed([text for _, text, _ in rows]) if rows else []
-    # 구절은 청크보다 몇 배 많아 긴 문서면 Chroma가 한 번에 받는 수를 넘는다
+    # 구절은 청크보다 몇 배 많아 긴 문서면 저장소가 한 번에 받는 수를 넘는다
     size = _client().get_max_batch_size()
     for at in range(0, len(rows), size):
         ids, _, metadatas = zip(*rows[at : at + size], strict=True)
@@ -434,6 +439,8 @@ def _vector_search(col, query: str, n: int, where: dict | None = None) -> list[H
 
 
 def _keyword_search(col, query: str, n: int, where: dict | None = None) -> list[Hit]:
+    if isinstance(col, opensearch.Collection):
+        return [_hit(id_, doc, m, score=score) for id_, doc, m, score in col.match(query, n, where)]
     # 검색할 때마다 (볼 수 있는) 전체 청크로 BM25를 만든다. 연습용 문서 수에서는 충분히 빠르다.
     # 범위 안에서 만들어야 볼 수 없는 문서가 IDF 같은 통계로도 결과에 끼어들지 않는다
     data = col.get(where=where, include=["documents", "metadatas"])
