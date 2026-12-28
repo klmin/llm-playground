@@ -206,11 +206,11 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     def search_files(
         user: auth.CurrentUser,
         q: Annotated[str, Query(min_length=1, max_length=200)],
-        type: Annotated[str | None, Query(max_length=20)] = None,
+        kind: Annotated[str | None, Query(alias="type", max_length=20)] = None,
         page: Annotated[int, Query(ge=1, le=100)] = 1,
     ) -> dict[str, Any]:
         try:
-            return store.find_files(q, type, page, acl.scope_for(user))
+            return store.find_files(q, kind, page, acl.scope_for(user))
         except (store.NeedsOpenSearch, ConnectionError) as e:
             raise HTTPException(503, str(e)) from None  # 우리가 만든 메시지다
         except OpenSearchException as e:
