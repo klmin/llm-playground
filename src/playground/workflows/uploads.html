@@ -34,6 +34,10 @@
   }
   button:hover:enabled { border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
+  button.open {
+    padding: 0; border: 0; border-radius: 2px; background: none; color: var(--accent);
+    text-align: left; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere;
+  }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   h1 { font-size: 1.5rem; margin: 8px 0 4px; }
@@ -126,6 +130,14 @@ async function call(path, options = {}) {
   throw Object.assign(new Error(reason), { status: response.status });
 }
 
+// 원본을 연다. PDF와 글은 새 탭에서 보고 나머지는 내려받는다. 새 탭에는 토큰을 실어 보낼 수 없어
+// 잠깐 쓸 주소를 먼저 받는다. 열지 못하면 이유를 담은 Error를 던진다
+async function openFile(path) {
+  const { url, view } = await call(`/files/link?${new URLSearchParams({ path })}`);
+  if (!view) location.assign(url);
+  else if (!window.open(url)) throw new Error("브라우저가 새 탭을 막았습니다. 팝업을 허용하고 다시 누르세요.");
+}
+
 const at = (name) => `/uploads/files/${encodeURIComponent(name)}`;
 
 function status(text, bad = false) {
@@ -153,8 +165,8 @@ async function refresh() {
     if (files.some((f) => f.state === "queued" || f.state === "indexing")) timer = setTimeout(refresh, 1500);
     if (JSON.stringify(files) === shown) return;
     shown = JSON.stringify(files);
-    $("files").replaceChildren(...files.map(({ name, size: bytes, uploaded_at, ...now }) => el("li", "",
-      el("div", "", el("strong", "", name),
+    $("files").replaceChildren(...files.map(({ name, path, size: bytes, uploaded_at, ...now }) => el("li", "",
+      el("div", "", Object.assign(button(name, () => openFile(path).catch((e) => status(e.message, true))), { className: "open" }),
         el("p", "muted", `${size(bytes)} · ${new Date(uploaded_at).toLocaleString("ko-KR")}`),
         progress(now)),
       ...(now.state === "failed" ? [button("다시", async () => {

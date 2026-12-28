@@ -201,6 +201,20 @@ def test_담당이_읽은_문서_출처도_승인_화면에_남는다():
     assert read[0]["via"][0]["sources"] == ["data/docs/policy.md"]
 
 
+def test_담당이_읽은_문서도_화면에_알린다():
+    boss = FakeModel(calls(("ask_docs", {"task": "연차 규정"})), final("끝"))
+    worker = FakeModel(calls(("search_docs", {"query": "연차"})), final("15일"))
+    graph = multi_agent.build(TOOLS, chat=boss, worker_chat=worker)
+
+    async def collect():
+        config = {"configurable": {"thread_id": "t"}}
+        inputs = graph_agent.initial_state("연차?")
+        return [e async for e in graph_agent.events(graph, inputs, config)]
+
+    found = [e["sources"] for e in asyncio.run(collect()) if e["type"] == "sources"]
+    assert found == [["data/docs/policy.md"]]
+
+
 def approve(read):
     async def deny(calls_, before):
         read.extend(before)

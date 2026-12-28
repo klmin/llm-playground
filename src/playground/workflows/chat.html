@@ -36,6 +36,10 @@
   }
   button:hover:enabled { border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
+  button.open {
+    padding: 0; border: 0; border-radius: 2px; background: none; color: var(--accent);
+    text-align: left; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere;
+  }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -125,6 +129,7 @@ const intro = $("intro");
 
 let run = null;        // 이어 물을 실행. null이면 다음 질문이 새 대화를 연다
 let request = null;    // 받고 있는 응답을 끊는 AbortController
+let known = new Set(); // 이 대화에서 도구가 읽은 문서들. 답에 이 이름이 나오면 열 수 있게 한다
 
 // 답과 도구 인자에는 문서에서 온 글이 섞인다. HTML로 읽히지 않게 늘 글자(노드)로만 넣는다
 function el(tag, className = "", ...children) {
@@ -142,13 +147,66 @@ function follow() {
   followed = log.scrollTop;
 }
 
+// 원본을 연다. PDF와 글은 새 탭에서 보고 나머지는 내려받는다. 새 탭에는 토큰을 실어 보낼 수 없어
+// 잠깐 쓸 주소를 먼저 받는다. 열지 못하면 이유를 담은 Error를 던진다
+async function openFile(path, page) {
+  const token = $("token").value.trim();
+  let response;
+  try {
+    response = await fetch(`/files/link?${new URLSearchParams({ path })}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch {
+    throw new Error("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요.");
+  }
+  if (response.status === 401) {
+    $("auth").hidden = false;
+    throw new Error("토큰이 없거나 만료됐습니다. 토큰을 넣고 다시 누르세요.");
+  }
+  const { url, view, detail } = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof detail === "string" ? detail : `열지 못했습니다 (${response.status})`);
+  if (!view) location.assign(url);
+  else if (!window.open(page ? `${url}#page=${page}` : url))
+    throw new Error("브라우저가 새 탭을 막았습니다. 팝업을 허용하고 다시 누르세요.");
+}
+
+// "docs/규정.pdf p.3-4"의 원본을 3쪽에서 여는 단추
+function link(source) {
+  const [, path, page] = source.match(/^(.*?)(?: p\.(\d+)(?:-\d+)?)?$/);
+  const button = el("button", "open", source);
+  button.type = "button";
+  button.onclick = async () => {
+    button.parentNode.querySelector(".error")?.remove();
+    try { await openFile(path, page); } catch (e) { button.after(el("span", "error", ` ${e.message}`)); }
+  };
+  return button;
+}
+
+// 글에 나온 문서 이름을 단추로 바꾼다. 모델이 쓴 글이 아니라 도구가 읽은 문서만 링크가 된다
+function linked(text) {
+  const names = [...known].flatMap((s) => [s, s.replace(/ p\.\d+(-\d+)?$/, "")]);
+  const out = [];
+  while (text) {
+    let at = -1, found = "";
+    for (const name of names) {  // 가장 먼저 나온 것. 같은 자리면 긴 것(쪽까지 있는 것)
+      const i = text.indexOf(name);
+      if (i >= 0 && (at < 0 || i < at || (i === at && name.length > found.length))) [at, found] = [i, name];
+    }
+    if (at < 0) return [...out, text];
+    if (at) out.push(text.slice(0, at));
+    out.push(link(found));
+    text = text.slice(at + found.length);
+  }
+  return out;
+}
+
 // ---- 마크다운: 모델이 자주 쓰는 것만 ----
 
 function inline(text) {
-  return text.split(/(\*\*.+?\*\*|`[^`]+`)/).map((part) => {
-    if (/^\*\*.+\*\*$/.test(part)) return el("strong", "", part.slice(2, -2));
-    if (/^`.+`$/.test(part)) return el("code", "", part.slice(1, -1));
-    return part;
+  return text.split(/(\*\*.+?\*\*|`[^`]+`)/).flatMap((part) => {
+    if (/^\*\*.+\*\*$/.test(part)) return el("strong", "", ...linked(part.slice(2, -2)));
+    if (/^`.+`$/.test(part)) return el("code", "", ...linked(part.slice(1, -1)));
+    return linked(part);
   });
 }
 
@@ -230,6 +288,7 @@ async function receive(path, body, reply) {
   const waiting = el("div", "busy");
   const put = (node) => { waiting.before(node); follow(); return node; };
   const fail = (message) => put(el("p", "error", message));
+  const read = new Set();
   let draft = null, ended = false, asked = false;
   reply.append(waiting);
   follow();
@@ -266,10 +325,15 @@ async function receive(path, body, reply) {
       } else if (kind === "tool_call") {
         draft = null;  // 도구를 부르기 전에 쓴 글은 그대로 두고, 다음 글은 새로 쓴다
         put(el("p", "step", step(data)));
+      } else if (kind === "sources") {
+        for (const source of data.sources) { known.add(source); read.add(source); }
       } else if (kind === "answer") {
         ended = true;
         draft ??= put(el("div", "answer"));
         draft.replaceChildren(...markdown(data.text));
+        // 답이 출처를 적지 않았거나 다르게 적었으면 읽은 문서를 따로 보여 준다
+        if (read.size && !draft.querySelector(".open"))
+          put(el("p", "step", "찾아본 문서: ", ...[...read].flatMap((s, i) => (i ? [", ", link(s)] : [link(s)]))));
         follow();
       } else if (kind === "approval") {
         ended = asked = true;
@@ -299,8 +363,8 @@ function approval({ run_id, approval_id, calls, read }, reply) {
   const decisions = calls.map(() => null);
   const box = el("div", "approval", el("p", "", "실행해도 될까요?"));
   for (const call of read) {
-    const found = call.sources?.length ? ` → ${call.sources.join(", ")}` : "";
-    box.append(el("p", "step", `앞서 한 일: ${step(call)}${found}`));
+    const found = (call.sources ?? []).flatMap((s, i) => [i ? ", " : " → ", link(s)]);
+    box.append(el("p", "step", `앞서 한 일: ${step(call)}`, ...found));
   }
   calls.forEach((call, n) => {
     const row = el("div", "call", el("div", "", el("strong", "", call.name), el("p", "step", args(call.args))));
@@ -353,6 +417,7 @@ intro.onclick = (e) => { if (e.target.matches("button")) ask(e.target.textConten
 $("reset").onclick = () => {
   request?.abort();
   request = run = null;
+  known = new Set();
   log.replaceChildren(intro);
   busy(false);
 };

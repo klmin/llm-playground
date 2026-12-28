@@ -52,15 +52,35 @@ class InvalidToken(Exception):
 def verify(token: str, key: str) -> str:
     """토큰의 사용자(sub). 서명·만료·필수 값이 틀리면 InvalidToken"""
     try:
-        claims = jwt.decode(
-            token, key, algorithms=[ALGORITHM], options={"require": ["sub", "exp"]}
-        )
+        claims = jwt.decode(token, key, algorithms=[ALGORITHM], options={"require": ["sub", "exp"]})
     except jwt.InvalidTokenError as e:
         raise InvalidToken(type(e).__name__) from None
     user = claims["sub"]
     if not isinstance(user, str) or not user.strip():
         raise InvalidToken("sub")
     return user
+
+
+LINK = "file-link"  # 링크의 aud. aud가 있는 토큰은 verify가 받지 않아 로그인에 쓸 수 없다
+
+
+def issue_link(user: str, path: str, key: str, ttl: timedelta = timedelta(minutes=5)) -> str:
+    """user가 path 파일 하나를 여는 표. 새 탭으로 열 때는 Authorization 헤더를 붙일 수 없어
+    주소에 넣는다. 주소는 기록에 남으므로 곧 만료되고 다른 데 쓸 수 없는 것으로 만든다"""
+    claims = {"sub": user, "path": path, "aud": LINK, "exp": datetime.now(UTC) + ttl}
+    return jwt.encode(claims, key, algorithm=ALGORITHM)
+
+
+def verify_link(ticket: str, path: str, key: str) -> str:
+    """표를 받은 사용자. 만료됐거나 다른 파일의 표면 InvalidToken"""
+    required = {"require": ["sub", "exp", "aud", "path"]}
+    try:
+        claims = jwt.decode(ticket, key, algorithms=[ALGORITHM], audience=LINK, options=required)
+    except jwt.InvalidTokenError as e:
+        raise InvalidToken(type(e).__name__) from None
+    if claims["path"] != path:
+        raise InvalidToken("path")
+    return claims["sub"]
 
 
 DEFAULT: Any = object()  # install의 기본값: AUTH_SECRET을 읽는다

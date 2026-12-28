@@ -364,6 +364,13 @@ def sources(text: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"\[source: ([^\]\n]+)\]", text)))
 
 
+def _all_sources(reads: list[dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+    for r in reads:
+        found += [*(r.get("sources") or []), *_all_sources(r.get("via") or [])]
+    return list(dict.fromkeys(found))
+
+
 def initial_state(question: str) -> State:
     """질문 하나의 입력. 새 스레드면 대화를 시작하고, 끝난 스레드에 넣으면 이어 묻는다.
 
@@ -399,6 +406,7 @@ async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterat
                                            도구를 부르기 전에 쓴 글도 온다.
                                            다 모은 답은 answer로 다시 온다
     {"type": "tool_call", "name", "args"}  모델이 도구를 불렀다
+    {"type": "sources", "sources"}         도구가 읽은 문서들. 담당 에이전트가 읽은 것도 든다
     {"type": "approval", "id", "calls", "read"}
                                            쓰기 도구 승인을 기다리며 멈췄다. 여기서 끝난다.
                                            id는 멈춘 지점(interrupt)마다 다르다. read는 이번
@@ -419,6 +427,8 @@ async def events(graph: Any, inputs: Any, config: dict[str, Any]) -> AsyncIterat
         if "__interrupt__" in update:
             yield approval_event(update["__interrupt__"][0])
             continue
+        if found := _all_sources((update.get("tools") or {}).get("reads") or []):
+            yield {"type": "sources", "sources": found}
         changes = update.get("model")
         if not changes:
             continue

@@ -17,6 +17,9 @@
     GET  /files                파일 찾기 화면(files.html). OPENSEARCH_URL이 있어야 찾는다
     GET  /files/search?q=&type=&page=
                                → {"total", "limit", "types", "pages", "files"} (낱말이 있는 파일)
+    GET  /files/link?path=     → {"url", "view"} 출처(path)의 원본을 여는 주소. 로그인을 켰으면
+                               5분짜리 표가 붙는다. view가 false면 내려받는 형식이다
+    GET  /files/open?path=&ticket=   원본 파일. 헤더의 토큰 대신 주소의 표로 확인한다
     GET  /uploads              파일 올리기 화면(uploads.html)
     GET  /uploads/files        → {"files", "private"} 내가 올린 파일과 색인 상태
     PUT  /uploads/files/{name}    파일 내용을 그대로 보낸다 → {"state"}. 색인은 작업자가 한다
@@ -29,6 +32,7 @@ SSE 이벤트 (event: 이름, data: JSON)
     run        {"run_id"}                  첫 이벤트. 승인을 보낼 때 쓴다
     token      {"text"}                    모델이 쓰는 중인 글 조각. 이어 붙이면 그 턴의 글이 된다
     tool_call  {"name", "args"}            모델이 도구를 불렀다
+    sources    {"sources"}                 도구가 읽은 문서들. 쪽이 있으면 "docs/규정.pdf p.3"
     approval   {"run_id", "approval_id", "calls", "read"}
                                            쓰기 도구 승인을 기다린다. 여기서 스트림이 끝난다.
                                            read는 이번 질문에서 그 전에 실행한 도구
@@ -57,6 +61,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -80,6 +85,20 @@ PAGE_POLICY = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+
+# 새 탭에서 바로 볼 형식. 나머지는 내려받게 한다. HTML처럼 스크립트가 도는 형식은 넣지 않는다
+VIEWABLE = {
+    ".pdf": "application/pdf",
+    ".md": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
+FILE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, no-store",
+    "Referrer-Policy": "no-referrer",
+}
+FilePath = Annotated[str, Query(min_length=1, max_length=1000)]
 
 # 서버가 뜰 때 그래프를 만든다. MCP 연결처럼 서버가 내려갈 때 닫을 것은 stack에 올린다
 GraphFactory = Callable[[AsyncExitStack], Awaitable[Any]]
@@ -243,6 +262,41 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     ) -> dict[str, Any]:
         with search_errors():
             return store.find_files(q, kind, page, acl.scope_for(user))
+
+    def original(path: str, user: auth.User) -> Path:
+        # 볼 수 없는 파일은 있는지도 알리지 않는다
+        with search_errors():
+            file = uploads.original(user, path) or store.original(path, acl.scope_for(user))
+        if file is None:
+            raise HTTPException(404, "파일이 없습니다")
+        return file
+
+    @app.get("/files/link")
+    def file_link(path: FilePath, user: auth.CurrentUser) -> dict[str, Any]:
+        """출처(path)의 원본을 여는 주소. 로그인을 켰으면 잠깐만 쓸 수 있다"""
+        view = original(path, user).suffix.lower() in VIEWABLE
+        query = {"path": path}
+        if key := app.state.auth_key:
+            query["ticket"] = auth.issue_link(user, path, key)
+        return {"url": f"/files/open?{urlencode(query)}", "view": view}
+
+    @app.get("/files/open")
+    def open_file(path: FilePath, ticket: str = "") -> FileResponse:
+        user = None
+        if key := app.state.auth_key:
+            try:
+                user = auth.verify_link(ticket, path, key)
+            except auth.InvalidToken:
+                raise HTTPException(401, "만료된 주소입니다. 화면에서 다시 여세요") from None
+        file = original(path, user)  # 주소를 만든 뒤에 권한이 바뀌었을 수 있어 다시 본다
+        viewed = VIEWABLE.get(file.suffix.lower())
+        return FileResponse(
+            file,
+            media_type=viewed or "application/octet-stream",
+            filename=file.name,
+            content_disposition_type="inline" if viewed else "attachment",
+            headers=FILE_HEADERS,
+        )
 
     @app.get("/uploads", include_in_schema=False)
     async def uploads_page() -> FileResponse:
