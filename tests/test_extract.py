@@ -308,6 +308,17 @@ def test_긴_글은_나눠_읽고_겹친_곳의_같은_규정은_하나로_합�
     assert max(len(p) for p, _ in model.asked) < extract.LOCAL_SIZE + extract.LOCAL_AGAIN
 
 
+def test_조각의_끝에서_잘린_금액은_전체_글과_견주어_거른다(model, monkeypatch):
+    rule = "100만 원 이상 구매는 팀장 승인을 받는다."
+    cut = item(rule.removeprefix("10"), "팀장", amount_from="0만 원")
+    whole = item(rule, "팀장", amount_from="100만 원")
+    monkeypatch.setattr(extract, "split_text", lambda *_: [f"앞 글. {rule}", cut["quote"]])
+    model.answers = [[whole], [cut], [cut]]
+    found = extract.extract(f"앞 글. {rule}")
+    assert [a.amount_from for a in found.approvals] == ["100만 원"]
+    assert [r.item for r in found.rejected] == [cut]
+
+
 def test_한_조각이라도_실패하면_표를_만들지_않는다(model):
     model.answers = [[SMALL], llm.LLMError("거절")]
     with pytest.raises(llm.LLMError):
@@ -351,8 +362,9 @@ def test_명령은_표를_찍고_읽지_못한_것을_알린다(model, monkeypat
     with pytest.raises(SystemExit) as e:
         extract.main()
     out = capsys.readouterr().out
-    assert "| a.md | 구매 계약 등 | 본부장 | 1,000,000원~10,000,000원 | - |" in out
-    assert "| a.md | 일 | 팀장 | - | 14일 전 |" in out
+    assert "| a.md | 구매 계약 등 | 본부장 | 1,000,000원~10,000,000원 | - |"
+        f" {MIDDLE['quote']} |" in out
+    assert f"| a.md | 일 | 팀장 | - | 14일 전 | {TRIP['quote']} |" in out
     assert "b.md: 읽지 못함. 거절" in str(e.value)
 
 

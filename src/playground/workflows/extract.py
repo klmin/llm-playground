@@ -157,11 +157,12 @@ def extract(text: str) -> Extraction:
         return result
     for part in split_text(text, LOCAL_SIZE if llm.PROVIDER == "local" else PART_SIZE, OVERLAP):
         raw = _ask(part)
-        approvals, rejected = check(raw, part)
+        # 조각의 끝에서는 숫자나 이름이 잘려 있을 수 있어 전체 글과 견준다
+        approvals, rejected = check(raw, text)
         _add(result.approvals, approvals)
         skipped = uncovered(raw, part)
         if rejected or skipped:
-            fixed, rejected = _again(rejected, skipped, part)
+            fixed, rejected = _again(rejected, skipped, part, text)
             _add(result.approvals, fixed)
         result.raw += raw
         result.rejected += rejected
@@ -169,7 +170,7 @@ def extract(text: str) -> Extraction:
 
 
 def _again(
-    wrong: Sequence[Rejected], skipped: Sequence[str], text: str
+    wrong: Sequence[Rejected], skipped: Sequence[str], part: str, text: str
 ) -> tuple[list[Approval], list[Rejected]]:
     """틀린 항목과 다루지 않은 문장만 다시 묻는다.
 
@@ -184,7 +185,7 @@ def _again(
             request.append(f"{FIX}\n{guardrails.fence(listed, '고칠 항목')}")
         if sentences := [f"- {x}" for x in batch if isinstance(x, str)]:
             request.append(f"{FILL}\n{guardrails.fence('\n'.join(sentences), '남은 문장')}")
-        again += _ask(text, "\n\n".join(request))
+        again += _ask(part, "\n\n".join(request))
     fixed, rejected = check(again, text)
     # 근거 문장이 맞으면 모델이 고치는 대신 뺐어도 규정일 수 있다. 사라지지 않게 남긴다
     return fixed, rejected + [r for r in _unanswered(wrong, again) if is_rule(r.item, text)]
@@ -384,10 +385,10 @@ def overlaps(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def table(rows: Sequence[tuple[str, Approval]]) -> str:
-    """(문서, 규정)들을 마크다운 표로."""
-    lines = ["| 문서 | 할 일 | 승인자 | 금액 | 기한 |", "|---|---|---|---|---|"]
+    """(문서, 규정)들을 마크다운 표로. 이상인지 초과인지는 근거 문장에서 본다."""
+    lines = ["| 문서 | 할 일 | 승인자 | 금액 | 기한 | 근거 |", "|---|---|---|---|---|---|"]
     for source, a in rows:
-        cells = (source, a.task, ", ".join(a.approvers), _amount(a), _deadline(a))
+        cells = (source, a.task, ", ".join(a.approvers), _amount(a), _deadline(a), a.quote)
         lines.append("| " + " | ".join(re.sub(r"\s*[|\n]\s*", " ", c) for c in cells) + " |")
     return "\n".join(lines)
 
