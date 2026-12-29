@@ -73,6 +73,51 @@ def test_첫_검색과_모든_검색에서_근거를_찾았는지_따로_잰다(
     assert (none.evidence_rank, none.found, none.queries) == (None, False, [])
 
 
+def test_앞_질문을_같은_대화에서_먼저_묻고_마지막_질문만_잰다(searched):
+    seen = []
+
+    class Remembering(FakeModel):
+        def __call__(self, messages, **options):
+            seen.append([m["content"] for m in messages if m["role"] == "user"])
+            return super().__call__(messages, **options)
+
+    item = Item("fu", "followup", "병가는?", "10일", ["병가 10일"], before=["연차는?", "휴가는?"])
+    model = Remembering(
+        find("연차"), final("15일"), find("휴가"), final("몰라요"), find("병가"), final("10일"),
+        final("15일"),
+    )  # fmt: skip
+    asked, alone = agent_eval.evaluate([item, LEAVE], chat=model)
+    assert (asked.answer, asked.queries, asked.evidence_rank) == ("10일", ["병가"], 1)
+    assert [q for q in seen[-2] if isinstance(q, str)] == ["연차는?", "휴가는?", "병가는?"]
+    assert len(asked.read) == 2  # 앞에서 읽은 것도 모델에 다시 갔으니 채점 모델에도 보인다
+    assert seen[-1] == ["연차는?"]  # 다음 문제는 새 대화다
+
+
+def test_앞에서_읽은_것으로_답하면_검색은_0번이고_근거는_찾은_것이다(searched):
+    item = Item("fu", "followup", "며칠?", "15일", ["연차 15일"], before=["연차는?"])
+    (r,) = agent_eval.evaluate([item], chat=FakeModel(find("연차"), final("네"), final("15일")))
+    assert (r.found, r.queries, r.evidence_rank, r.search_seconds) == (True, [], None, 0)
+
+
+def test_토큰은_마지막_질문의_것만_센다(searched):
+    def chat(*args, **options):
+        usage.record("claude", "m", {"input": 10})
+        return final("답")
+
+    item = Item("fu", "followup", "며칠?", "15일", before=["연차는?", "휴가는?"])
+    with usage.meter() as total:
+        (r,) = agent_eval.evaluate([item], chat=chat)
+    assert (r.usage["input"], total.summary()["input"]) == (10, 30)
+
+
+def test_앞_질문에_답하지_못하면_오류로_센다(searched):
+    item = Item("fu", "followup", "며칠?", "15일", before=["연차는?"])
+    model = FakeModel(llm.LLMError("거절"), final("15일"))
+    broken, after = agent_eval.evaluate([item, LEAVE], chat=model)
+    assert (broken.verdict, broken.answer) == (agent_eval.ERROR, None)
+    assert after.answer == "15일"
+
+
 def test_모델이_보는_도구는_search_docs와_같다(searched, monkeypatch):
     model = FakeModel(find("연차"), final("15일"))
     agent_eval.evaluate([LEAVE], chat=model)

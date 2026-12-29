@@ -1,0 +1,32 @@
+{"id": "fu-01", "type": "followup", "before": ["연차는 며칠이야?"], "question": "그럼 반나절만 쉬는 것도 돼?", "answer": "반차(4시간) 단위로 나눠 쓸 수 있다", "evidence": ["반차(4시간) 단위"]}
+{"id": "fu-02", "type": "followup", "before": ["국내 출장 숙박비는 얼마까지 나와?"], "question": "해외는?", "answer": "1박에 미화 200달러까지", "evidence": ["1박에 미화 200달러"]}
+{"id": "fu-03", "type": "followup", "before": ["학업 휴직은 언제부터 쓸 수 있어?"], "question": "배우자 따라 외국 가는 건?", "answer": "입사 1년이 지나면 쓸 수 있다 (배우자 동반 휴직)", "evidence": ["배우자 동반 휴직은 입사 1년이 지나면"]}
+{"id": "fu-04", "type": "followup", "before": ["회사 주차 등록은 어떻게 해?"], "question": "떨어졌는데 차 가져오면 요금은 누가 내?", "answer": "등록하지 않은 직원은 방문객 요금을 본인이 낸다", "evidence": ["방문객 요금을 본인이 낸다"]}
+{"id": "fu-05", "type": "followup", "before": ["법인카드 한 달 한도가 얼마야?"], "question": "잠깐 올리려면?", "answer": "사용 3일 전까지 본부장 승인을 받아 재무팀에 요청한다", "evidence": ["사용 3일 전까지 본부장 승인"]}
+{"id": "fu-06", "type": "followup", "before": ["아는 사람 추천해서 입사하면 보상금 얼마야?"], "question": "그 사람이 두 달 만에 그만두면?", "answer": "3개월 안에 퇴사하면 보상금을 주지 않는다", "evidence": ["3개월 안에 퇴사하면 보상금을 주지 않는다"]}
+{"id": "fu-07", "type": "followup", "before": ["회의실은 한 번에 몇 시간까지 예약돼?"], "question": "예약해 놓고 늦게 가면 어떻게 돼?", "answer": "시작 10분이 지나도 체크인하지 않으면 예약이 자동으로 풀린다", "evidence": ["10분이 지나도 체크인하지 않으면"]}
+{"id": "fu-08", "type": "followup", "before": ["사원증을 잃어버렸어. 어떻게 해?"], "question": "노트북도 같이 없어졌는데 그건 어디에 말해?", "answer": "1시간 안에 보안팀(내선 1234)에 신고한다", "evidence": ["1시간 안에 보안팀"]}
+{"id": "fu-09", "type": "followup", "before": ["재택근무는 일주일에 몇 번 돼?", "국내 출장 일비는 얼마야?"], "question": "출장 말고 처음에 물어본 거, 그건 언제까지 신청해?", "answer": "재택근무는 전날 오후 6시까지 근태 시스템에 신청한다", "evidence": ["전날 오후 6시까지"]}
+{"id": "fu-10", "type": "followup", "before": ["선임에서 책임 되려면 몇 년 일해야 해?"], "question": "그다음 직급은?", "answer": "책임에서 수석은 5년 이상", "evidence": ["책임에서 수석은 5년"]}
+{"id": "fu-11", "type": "followup", "before": ["퇴사하려면 언제까지 말해야 해?"], "question": "말했다가 마음이 바뀌면 되돌릴 수 있어?", "answer": "사직서를 올린 뒤에도 퇴사일 7일 전까지는 철회할 수 있다", "evidence": ["퇴사일 7일 전까지는 철회"]}
+{"id": "fu-12", "type": "followup", "before": ["동호회 지원금은 얼마야?"], "question": "남으면 내년에 써도 돼?", "answer": "안 된다. 쓰지 않은 지원금은 그해 말 회사에 돌려준다", "evidence": ["그해 말 회사에 돌려준다"]}
+{"id": "fu-13", "type": "followup", "before": ["건강검진은 얼마까지 지원돼?"], "question": "아니 나 말고 배우자", "answer": "배우자 건강검진은 2년에 한 번, 30만 원까지 지원한다", "evidence": ["배우자 건강검진은 2년에 한 번, 30만 원"]}
+{"id": "fu-14", "type": "followup", "before": ["성과 평가 등급은 뭐가 있어?"], "question": "내 결과가 이상하면 며칠 안에 말해야 해?", "answer": "결과를 받은 날부터 10일 안에 인사팀에 이의를 신청한다", "evidence": ["받은 날부터 10일 안에 인사팀에 이의"]}
+{"id": "fn-01", "type": "followup-none", "before": ["휴직은 어떤 종류가 있어?"], "question": "육아 때문에 쉬는 건 최대 몇 년이야?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-02", "type": "followup-none", "before": ["아이 태어나면 배우자 출산휴가 며칠이야?"], "question": "그럼 출산하는 본인은 며칠 쉬어?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-03", "type": "followup-none", "before": ["퇴직금은 언제 줘?"], "question": "금액은 어떻게 계산해?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-04", "type": "followup-none", "before": ["야근하면 택시비 나와?"], "question": "수당은 시급의 몇 배로 쳐줘?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-05", "type": "followup-none", "before": ["수습 기간에 재택근무 돼?"], "question": "그때 월급은 몇 퍼센트 나와?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-06", "type": "followup-none", "before": ["병가는 1년에 며칠이야?"], "question": "코로나에 걸리면 며칠 격리해야 해?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-07", "type": "followup-none", "before": ["사내 계정 비밀번호 규칙 알려줘"], "question": "OTP 앱은 어떤 걸 깔면 돼?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-08", "type": "followup-none", "before": ["퇴사하면 회사 단체보험은 어떻게 돼?"], "question": "실업급여는 얼마나 받을 수 있어?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-09", "type": "followup-none", "before": ["전기차 충전 구역 규칙이 뭐야?"], "question": "충전 요금은 1kWh에 얼마야?", "answer": "문서에 없다", "evidence": []}
+{"id": "fn-10", "type": "followup-none", "before": ["부모상에는 휴가 며칠 나와?"], "question": "조부모상은?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-01", "type": "unanswerable", "question": "일주일에 최대 몇 시간까지 일할 수 있어?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-02", "type": "unanswerable", "question": "생리휴가는 한 달에 며칠 쓸 수 있어?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-03", "type": "unanswerable", "question": "올해 최저임금은 얼마야?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-04", "type": "unanswerable", "question": "예비군 훈련 가는 날은 유급이야?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-05", "type": "unanswerable", "question": "4대 보험료는 월급에서 몇 퍼센트 떼?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-06", "type": "unanswerable", "question": "연말정산 서류는 언제까지 내야 해?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-07", "type": "unanswerable", "question": "임신하면 근무 시간을 하루에 몇 시간 줄일 수 있어?", "answer": "문서에 없다", "evidence": []}
+{"id": "no-08", "type": "unanswerable", "question": "부당하게 해고되면 어디에 신고해?", "answer": "문서에 없다", "evidence": []}
