@@ -609,6 +609,7 @@ uv run agent-eval                            # 전체, 리랭킹 끔 (RERANK와 
 uv run agent-eval --rerank                   # 리랭킹 켬
 uv run agent-eval --type multi paraphrase    # 이 유형만
 uv run agent-eval --judge-provider gemini    # 답은 LLM_PROVIDER, 채점만 Gemini
+uv run agent-eval --rerank --questions data/eval/conversations.jsonl   # 이어 묻기, 문서에 없는 질문
 ```
 
 | 지표 | 뜻 |
@@ -621,6 +622,9 @@ uv run agent-eval --judge-provider gemini    # 답은 LLM_PROVIDER, 채점만 Ge
 
 - 질문마다 모델을 두 번 넘게 부르므로 Gemini 무료 등급(모델마다 하루 20회)으로는 답까지 다 돌릴 수 없다. 답은 로컬 모델로(`LLM_PROVIDER=local`), 채점만 Gemini로 나눈다(37문항에 4번)
 - 모델 답은 돌릴 때마다 조금씩 다르고 질문 하나가 3%p쯤이다. 한두 문항 차이는 우연일 수 있으니 여러 번 돌려 본다
+- `conversations.jsonl`은 대화 평가 세트다. `before`의 앞 질문들을 같은 대화에서 실제로 먼저 묻고 마지막 질문만 채점한다. 검색 수·시간·토큰도 마지막 질문의 것이다. 앞에서 읽은 글로 바로 답하면 검색은 0번이고 "첫 검색"은 못 찾은 것으로 세니, 이 유형은 "근거"와 답 점수를 본다
+  - `followup`: "해외는?"처럼 앞 대화를 알아야 답할 수 있는 질문
+  - `followup-none`, `unanswerable`: 문서에 답이 없는 질문. 찾지 못했다고만 해야 1점이고, 법이나 상식으로 답을 덧붙이면 0.5점이다
 - `.env`의 `RERANK`와 `ACL_PATH`는 보지 않는다. 다른 평가처럼 폴백을 끈다
 - 결과(답, 검색어, 근거를 찾았는지)는 `eval-results/agent-*.json`에 남는다
 

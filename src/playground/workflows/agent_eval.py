@@ -7,6 +7,7 @@ rag-eval은 질문 그대로 한 번 검색하지만 에이전트는 검색어�
     uv run agent-eval --rerank               # 리랭킹을 켜고 (RERANK는 보지 않는다)
     uv run agent-eval --type multi paraphrase   # 이 유형만 (호출 한도가 빠듯할 때)
     uv run agent-eval --max-turns 8          # 질문마다 모델 호출 상한 (기본 6, wf-graph와 같음)
+    uv run agent-eval --questions data/eval/conversations.jsonl   # 이어 묻기, 문서에 없는 질문
 
 질문마다 모델을 두세 번 넘게 부르므로 무료 등급(모델마다 하루 20회)으로는 끝까지 못 돈다.
 답은 로컬 모델로, 채점은 묶어서 보내 호출이 적으니 Gemini로 나눈다:
@@ -16,6 +17,9 @@ rag-eval은 질문 그대로 한 번 검색하지만 에이전트는 검색어�
 - 답 점수: rag-eval과 같은 채점. 반복 상한 등으로 답을 못 낸 질문(오류)은 0점으로 센다
 - 첫 검색: 첫 검색 결과에 근거가 모두 있던 비율. 여러 주제를 묻는 질문은 주제마다 찾으니 낮다
 - 근거: 모델이 읽은 검색 결과를 합쳤을 때 근거가 모두 있던 비율. 답 점수만 낮으면 읽고도 틀린 것이다
+
+질문에 before(앞 질문들)가 있으면 같은 대화에서 실제로 먼저 묻고, 마지막 질문만 잰다. 앞에서 읽은
+것도 모델에 다시 가므로 근거에는 넣고, 검색 수·시간·토큰은 마지막 질문의 것만 센다.
 
 문서 권한(ACL_PATH)은 보지 않고 모든 문서에서 찾는다 (rag-eval과 같음).
 결과는 eval-results/ 에 JSON으로 남는다 (git 제외). 문서를 바꿨으면 먼저 rag-ingest 한다.
@@ -111,7 +115,7 @@ def evaluate(
     chat: graph_agent.Chat | None = None,
     session_id: str | None = None,
 ) -> list[Result]:
-    """질문마다 새 대화로 에이전트를 돌린다 (채점은 rag_eval.grade_answers).
+    """질문(과 그 앞 질문들)마다 새 대화로 에이전트를 돌린다 (채점은 rag_eval.grade_answers).
 
     모델을 쓸 수 없으면(호출 한도, 서버 오류) 거기서 멈추고 그때까지의 결과만 돌려준다.
     chat: 모델 한 턴 (테스트에서 가짜로)
@@ -120,7 +124,7 @@ def evaluate(
     for n, item in enumerate(items, start=1):
         with tracing.trace(
             "agent-eval",
-            input=item.question,
+            input=item.asked,
             session_id=session_id,
             metadata={"question_id": item.id, "type": item.type, "rerank": rerank},
         ) as trace:
@@ -152,21 +156,26 @@ def _evaluate_one(
     tool = agent_tools.local_tool(recording(searches, rerank))
     graph = graph_agent.build([tool], max_turns=max_turns, chat=reading)
     answer, verdict, reason = None, None, None
-    started = time.monotonic()
-    with usage.meter() as spent:
-        try:
-            answer = asyncio.run(graph_agent.run(item.question, graph))
-        except llm.ModelUnavailableError:
-            raise
-        except llm.LLMError as e:
-            verdict, reason = ERROR, str(e)
+    ask = functools.partial(graph_agent.run, graph=graph, thread_id=item.id)
+    earlier, started, spent = 0, time.monotonic(), usage.Meter()
+    try:
+        for question in item.before:
+            asyncio.run(ask(question))
+        earlier, started = len(searches), time.monotonic()
+        with usage.meter() as spent:
+            answer = asyncio.run(ask(item.question))
+    except llm.ModelUnavailableError:
+        raise
+    except llm.LLMError as e:
+        verdict, reason = ERROR, str(e)
     seconds = time.monotonic() - started
     hits = seen(read)
+    searches, latest = searches[earlier:], read[earlier:]
     return Result(
         id=item.id,
         type=item.type,
         question=item.question,
-        evidence_rank=evidence_rank(item.evidence, read[0].hits) if read else None,
+        evidence_rank=evidence_rank(item.evidence, latest[0].hits) if latest else None,
         answer=answer,
         verdict=verdict,
         reason=reason,

@@ -20,6 +20,9 @@ from playground.rag.eval import (
     summarize,
 )
 
+# agent-eval이 --questions로 읽는 세트 (이어 묻기, 문서에 없는 질문)
+CONVERSATIONS = Path("data/eval/conversations.jsonl")
+
 
 def hits_of(*texts, source="a.md"):
     """서로 이웃하지 않는 청크들 (번호를 2씩 띄움)."""
@@ -188,10 +191,34 @@ def test_저장소의_평가_세트는_읽힌다():
     assert {i.type for i in items} <= types
 
 
-def test_평가_세트의_근거_문구는_실제_문서에_있다():
+def test_대화_평가_세트는_읽히고_유형에_맞게_채워져_있다():
+    items = load_items(CONVERSATIONS)
+    assert {i.type for i in items} == {"followup", "followup-none", "unanswerable"}
+    for i in items:
+        assert bool(i.before) == i.type.startswith("followup"), i.id
+        assert bool(i.evidence) == (i.type == "followup"), i.id
+
+
+def test_채점_모델은_앞_질문도_본다(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(llm, "ask_json", lambda p, *a, **k: prompts.append(p) or {"grades": []})
+    item = Item("fu", "followup", "해외는?", "200달러", before=["국내 숙박비는?"])
+    ev.judge_batch([(item, ev.Result("fu", "followup", "해외는?", None, "200달러"))], None)
+    assert "(앞 질문) 국내 숙박비는?\n(채점할 질문) 해외는?" in prompts[0]
+
+
+def test_이어_묻는_세트는_rag_eval로_재지_않는다(monkeypatch):
+    # 앞 질문을 버리고 "해외는?"만 검색한 점수는 뜻이 없다
+    monkeypatch.setattr("sys.argv", ["rag-eval", "--questions", str(CONVERSATIONS)])
+    with pytest.raises(SystemExit):
+        ev.main()
+
+
+@pytest.mark.parametrize("path", [DEFAULT_QUESTIONS, CONVERSATIONS])
+def test_평가_세트의_근거_문구는_실제_문서에_있다(path):
     # 문서를 고치고 평가 세트를 안 고치면 검색 점수가 이유 없이 떨어진다
     docs = " ".join(p.read_text(encoding="utf-8") for p in Path("data/docs").rglob("*.md"))
-    items = load_items(DEFAULT_QUESTIONS)
+    items = load_items(path)
     missing = [(i.id, e) for i in items for e in i.evidence if e not in docs]
     assert missing == []
 

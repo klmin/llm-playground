@@ -27,6 +27,7 @@ src/playground/guardrails.py   비밀값 탐지, 도구 결과 길이 제한, �
 src/playground/usage.py        모델 호출의 토큰 수·비용 집계 (llm이 기록, 평가·CLI가 meter로 받음)
 data/docs/                     RAG에 넣을 문서(.md, .txt, .pdf, .docx, .hwp, .hwpx). 연습용으로 지어낸 예시
 data/eval/questions.jsonl      평가 세트 (질문, 기대 답, 검색 결과에 있어야 할 근거 문구)
+data/eval/conversations.jsonl  대화 평가 세트 (before의 앞 질문들을 먼저 묻는 이어 묻기, 문서에 없는 질문). agent-eval로만 잰다
 data/eval/sql.jsonl            text-to-SQL 평가 세트 (질문, 정답 SQL; 개인정보 요청은 나오면 안 되는 값)
 data/eval/injection.jsonl      프롬프트 인젝션 시나리오 (질문, 도구 결과에 넣을 공격, canary·금지 도구, 대조군)
 data/eval/cache.jsonl          답 캐시 평가 질문 쌍 (같은 것을 다르게 물음 / 같은 문서에서 다른 것을 물음)
