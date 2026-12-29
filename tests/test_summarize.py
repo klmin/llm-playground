@@ -104,10 +104,12 @@ def test_짧으면_통째로_길면_나눠_보낸다(asked, monkeypatch):
     assert systems(asked)[-1] == summarize.REDUCE_SYSTEM
 
 
-def test_로컬_모델에는_긴_글을_통째로_보내지_않는다(asked, monkeypatch):
+def test_로컬_모델에는_나눌_때도_합칠_때도_입력_상한_안으로_보낸다(asked, monkeypatch):
     monkeypatch.setattr(llm, "PROVIDER", "local")
+    asked.answer = lambda system, prompt: "가" * 1000
     summarize.summarize(LONG)
     assert summarize.SUMMARY_SYSTEM not in systems(asked)
+    assert max(len(prompt) for _, prompt in asked) < summarize.LOCAL_SIZE + 200  # 요청과 울타리
 
 
 def test_빈_글은_모델에_보내지_않는다(asked):

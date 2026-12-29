@@ -37,6 +37,9 @@ PART_SIZE = 8000  # 조각 하나의 글자 수
 OVERLAP = 200  # 조각 경계에 걸친 규정이 양쪽에 다 들어가게
 NOTE_LIMIT = 1500  # 조각마다 뽑는 메모의 글자 수. 없으면 넓은 요청에서 원문을 거의 옮겨 적는다
 MERGE_SIZE = 16000  # 한 번에 합치는 메모의 글자 수. 넘으면 몇 개씩 먼저 합친다
+# 로컬 서버는 입력이 상한을 넘으면 알리지 않고 앞을 잘라 버린다. Ollama 기본 상한 4096토큰에
+# 지시, 글(1000자에 570토큰쯤), 답이 함께 들어가는 크기로 나누고 합친다
+LOCAL_SIZE = 3000
 NOTHING = "없음"  # 조각에 관련 있는 것이 없을 때의 메모
 NOT_FOUND = "요청에 맞는 내용이 글에 없습니다."
 LIMIT = 3000  # 요약의 글자 수 (모델에 부탁하는 값)
@@ -66,8 +69,7 @@ REDUCE_SYSTEM = f"""너는 긴 글의 조각마다 뽑은 메모를 하나로 �
 
 def summarize(text: str, request: str = DEFAULT_REQUEST) -> str:
     """글이 한 번에 보낼 만하면 통째로, 아니면 나눠서 요약한다."""
-    # 로컬 서버는 입력이 상한(Ollama 기본 4천 토큰쯤)을 넘으면 알리지 않고 앞을 잘라 버린다
-    limit = PART_SIZE if llm.PROVIDER == "local" else WHOLE_SIZE
+    limit = LOCAL_SIZE if llm.PROVIDER == "local" else WHOLE_SIZE
     return (whole if len(text) <= limit else map_reduce)(text, request)
 
 
@@ -80,14 +82,17 @@ def map_reduce(
     text: str,
     request: str = DEFAULT_REQUEST,
     *,
-    size: int = PART_SIZE,
+    size: int | None = None,
     limit: int = LIMIT,
     workers: int = WORKERS,
 ) -> str:
-    """글을 size 글자로 나눠 요약한다. 한 조각이면 통째로 보낸다.
+    """글을 size 글자(기본은 모델에 맞게)로 나눠 요약한다. 한 조각이면 통째로 보낸다.
 
     조각 하나라도 실패하면 LLMError를 그대로 낸다. 빠진 조각이 있는 요약은 겉으로 알 수 없다.
     """
+    local = llm.PROVIDER == "local"
+    size = size or (LOCAL_SIZE if local else PART_SIZE)
+    merge_size = LOCAL_SIZE if local else MERGE_SIZE
     parts = split_text(_checked(text), size, min(OVERLAP, size // 10))
     if len(parts) == 1:
         return whole(text, request, limit=limit)
@@ -110,7 +115,7 @@ def map_reduce(
             return [note for note in notes if note.strip('".') != NOTHING]
 
         notes = each(MAP_SYSTEM, parts)
-        while notes and len(groups := _grouped(notes, MERGE_SIZE)) > 1:
+        while notes and len(groups := _grouped(notes, merge_size)) > 1:
             notes = each(MAP_SYSTEM, groups)
     if not notes:
         return NOT_FOUND
