@@ -49,10 +49,13 @@ from playground.rag import acl
 from playground.workflows import agent_tools
 from playground.workflows.agent import GROUNDED, search_docs
 from playground.workflows.agent_tools import AgentTool
+from playground.workflows.summarize import summarize_docs
 
 SYSTEM = f"""너는 사내 문서, 헬프데스크 티켓 시스템, 쇼핑몰 판매 DB를 다루는 도우미다.
 - 규정·정책은 search_docs로 문서를 찾아 답하고, 참고한 문서를 답 끝에 "출처: 경로"로 적는다.
   경로는 발췌 앞의 [source: 경로]에 있다.
+- 문서를 요약하거나 "모두 모아줘"처럼 빠뜨리면 안 되는 요청은 summarize_docs로 문서 전체를 읽는다.
+  search_docs는 일부만 보여 준다. 읽을 문서를 모르면 search_docs로 먼저 찾는다.
 - 티켓은 티켓 도구로 찾는다. 만들거나 상태를 바꾸는 것은 사용자가 요청했을 때만 한다.
 - 판매·주문·상품·고객 수치는 판매 DB로 답한다. list_tables 한 번이면 모든 표의 열과 외래 키가
   나오니 대부분 그것만 보고 바로 run_sql로 SELECT를 실행한다. describe_table은 값의 예시가
@@ -474,6 +477,7 @@ async def run(
     on_tool_call: llm.ToolCallback | None = None,
     on_token: llm.TextCallback | None = None,
     thread_id: str | None = None,
+    files: list[str] | None = None,
 ) -> str:
     """질문 하나를 끝까지 돌려 최종 답을 돌려준다.
 
@@ -482,10 +486,11 @@ async def run(
     on_tool_call: 모델이 도구를 부를 때마다 (이름, 인자).
     on_token: 모델이 쓰는 글 조각마다 (build(stream_tokens=True)일 때만 온다).
     thread_id: 이어 물을 대화. 없으면 새 대화
+    files: 문서를 이 파일들(출처 이름)에서만 찾는다
     """
     # 대화 하나 = 스레드 하나. 같은 thread_id로 다시 부르면 앞의 대화에 이어 묻는다
     config = {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
-    inputs: Any = initial_state(question)
+    inputs: Any = initial_state(question, files)
     answer = ""
     while True:
         asked: list[dict[str, Any]] | None = None
@@ -549,7 +554,7 @@ async def default_tools(
 
     MCP 연결은 stack에 올린다. stack을 닫을 때 서버 프로세스도 내려간다.
     """
-    tools = [agent_tools.local_tool(search_docs)]
+    tools = [agent_tools.local_tool(search_docs), agent_tools.local_tool(summarize_docs)]
     if tickets:
         tools += await _stdio_tools(stack, TICKET_SERVER, "TICKETS_DB", TICKET_TOOLS)
     if shop:

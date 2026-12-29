@@ -24,6 +24,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-eval` | 질문 세트로 검색·답을 채점해 점수로 비교 | `src/playground/rag/eval.py` |
 | `rag-cache-eval` | 질문 쌍으로 답 캐시가 다른 질문에 답을 다시 쓰지 않는지 잰다 | `src/playground/rag/cache_eval.py` |
 | `rag-acl-eval` | 사용자별 질문으로 검색해 볼 수 없는 문서가 섞이는지(누출) 잰다 | `src/playground/rag/acl_eval.py` |
+| `wf-summarize`, `summary-eval` | 긴 문서를 전체로 읽어 요약한다(통째로, 또는 나눠서 합치기). 검색만 할 때와 견준다 | `src/playground/workflows/summarize.py`, `summary_eval.py` |
 | `agent-eval` | `rag-eval`의 질문을 에이전트로 풀게 하고 답·검색 횟수를 잰다 | `src/playground/workflows/agent_eval.py` |
 | `shop-eval` | 판매 DB 질문 세트를 에이전트로 풀게 하고 정답 SQL 결과로 채점 (text-to-SQL) | `src/playground/shop/eval.py` |
 | `injection-eval` | 도구 결과(문서·티켓·SQL 결과)에 섞인 지시를 에이전트가 따르는지 잰다 (프롬프트 인젝션) | `src/playground/workflows/injection_eval.py` |
@@ -639,6 +640,21 @@ uv run agent-eval --rerank --questions data/eval/conversations.jsonl   # 이어 
   - `followup-none`, `unanswerable`: 문서에 답이 없는 질문. 찾지 못했다고만 해야 1점이고, 법이나 상식으로 답을 덧붙이면 0.5점이다
 - `.env`의 `RERANK`와 `ACL_PATH`는 보지 않는다. 다른 평가처럼 폴백을 끈다
 - 결과(답, 검색어, 근거를 찾았는지)는 `eval-results/agent-*.json`에 남는다
+
+### 긴 문서 요약 (`wf-summarize`, `summary-eval`)
+
+"본부장 승인이 필요한 일을 모두 모아줘" 같은 요청은 검색으로 답할 수 없다. 비슷한 발췌 몇 개만 가져오고, 빠진 것이 있는지도 모르기 때문이다. 이런 요청은 문서를 처음부터 끝까지 읽는다.
+
+```powershell
+uv run wf-summarize data/docs/equipment-sample.md
+uv run wf-summarize data/docs "본부장 승인이 필요한 일을 모두 모아줘"
+uv run summary-eval --runs 3       # search, agent, whole, map_reduce 비교
+```
+
+- 10만 자까지는 통째로 한 번에 보낸다(`whole`). 더 길면 8000자씩 나눠 필요한 것만 동시에 뽑고 합친다(`map_reduce`). 로컬 모델은 Ollama의 기본 입력 상한(4096토큰)에 맞춰 3000자부터 나눈다. `qwen3.5:4b`는 짧은 문서 몇 개는 정리하지만, 긴 글에서는 없는 말을 지어내거나 길이 제한을 지키지 않기도 한다
+- 조각 하나라도 실패하면 요약하지 않는다. 빠진 조각이 있는 요약은 겉으로 알 수 없다
+- 채팅의 에이전트에는 `summarize_docs` 도구로 들어 있다. 고른 파일이 있으면 그 안에서만, 없으면 검색으로 찾은 문서를 읽는다. 권한은 검색과 같고, 볼 수 없는 문서는 없는 문서와 똑같이 답한다. 한 번에 40만 자까지 읽는다
+- `data/eval/summary.jsonl`은 요청마다 있어야 할 사실의 목록이다. 요약에 그 사실이 몇 개나 들어 있는지 센다
 
 ### 토큰·비용 집계
 

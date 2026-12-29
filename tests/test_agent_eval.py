@@ -130,7 +130,7 @@ def test_모델이_보는_도구는_search_docs와_같다(searched, monkeypatch)
 def test_리랭킹은_환경_변수가_아니라_옵션을_따른다(searched, monkeypatch, rerank):
     monkeypatch.setenv("RERANK", "0" if rerank else "1")
     agent_eval.evaluate([LEAVE], rerank=rerank, chat=FakeModel(find("연차", k=99), final("15일")))
-    assert searched == [("연차", 10, {"rerank": rerank})]
+    assert searched == [("연차", 10, {"rerank": rerank, "files": None})]
 
 
 def test_반복_상한에_걸리면_0점으로_세고_다음_질문을_계속한다(searched):

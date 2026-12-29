@@ -99,6 +99,10 @@ class LLMError(RuntimeError):
     """모델이 쓸 수 있는 답을 주지 못했을 때."""
 
 
+class BillingError(LLMError):
+    """결제가 안 됐거나 지출 한도에 닿음. 기다려도 풀리지 않고, 다른 모델로도 넘기지 않는다."""
+
+
 class ModelUnavailableError(LLMError):
     """SDK가 다시 시도해도 모델을 쓸 수 없을 때(호출 한도, 서버 오류·혼잡).
 
@@ -190,6 +194,7 @@ def ask(
     schema: dict[str, Any] | None = None,
     model: str | None = None,
     provider: str | None = None,
+    local_fallback: bool = True,
 ) -> str:
     """프롬프트 하나를 보내고 답 텍스트를 돌려준다.
 
@@ -198,6 +203,8 @@ def ask(
     model: 이 호출만 다른 모델로 (예: 채점용). 없으면 MODEL, 다른 회사면 그 회사의 default_model.
     provider: 이 호출만 다른 회사로 (예: 답은 로컬, 채점은 Gemini). 없으면 PROVIDER.
               다른 회사로 보낸 호출은 FALLBACK_MODELS(PROVIDER의 모델)로 넘기지 않는다.
+    local_fallback: False면 막혀도 로컬 모델로 넘기지 않고 오류를 낸다. 로컬 서버는 입력 상한을
+              넘은 글의 앞을 알리지 않고 자르므로, 긴 글을 보낼 때 끈다.
     """
     provider = provider or PROVIDER
     if provider not in PROVIDERS:
@@ -229,7 +236,7 @@ def ask(
         def local(m: str) -> str:
             return _openai_ask(messages, effort, max_tokens, schema, m, gen, provider="local")
 
-        return _with_fallback(model, gen, once, local=local)[0]
+        return _with_fallback(model, gen, once, local=local if local_fallback else None)[0]
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -1063,7 +1070,7 @@ def _openai_errors(model: str, provider: str | None = None) -> Iterator[None]:
     except openai.RateLimitError as e:
         # 결제가 안 됐거나 크레딧이 없어도 429로 온다. 기다려도 풀리지 않으니 따로 알린다
         if e.code in _OPENAI_BILLING_CODES or e.type in _OPENAI_BILLING_CODES:
-            raise LLMError(
+            raise BillingError(
                 f"OpenAI 결제가 활성화되지 않았거나 크레딧이 없습니다 ({e.code}). "
                 "https://platform.openai.com/settings/organization/billing 에서 확인하세요"
             ) from e

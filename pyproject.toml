@@ -49,6 +49,7 @@ rag-index-reconcile = "playground.rag.index_worker:reconcile_main"
 wf-chain = "playground.workflows.chain:main"
 wf-agent = "playground.workflows.agent:main"
 wf-graph = "playground.workflows.graph_agent:main"
+wf-summarize = "playground.workflows.summarize:main"
 agent-api = "playground.workflows.api:main"
 jobs-api = "playground.jobs.api:main"
 jobs-worker = "playground.jobs.worker:main"
@@ -60,6 +61,7 @@ shop-mcp = "playground.shop.server:main"
 shop-eval = "playground.shop.eval:main"
 injection-eval = "playground.workflows.injection_eval:main"
 agent-eval = "playground.workflows.agent_eval:main"
+summary-eval = "playground.workflows.summary_eval:main"
 
 [dependency-groups]
 dev = [
