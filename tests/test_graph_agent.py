@@ -301,6 +301,92 @@ def test_모델이_옮겨_적은_자료_태그는_답과_스트림에서_지운�
     assert answer == "".join(tokens) == "연차는 15일\n출처: a.md <"
 
 
+# ---------------------------------------------------------------- 찾지 않고 한 답 (로컬 모델)
+
+
+def search_docs(query: str) -> str:
+    """문서를 찾는다.
+
+    Args:
+        query: 검색어.
+    """
+    return f"{query}에 대한 발췌"
+
+
+SEARCH = calls(("search_docs", {"query": "연차"}))
+
+
+@pytest.fixture
+def local(monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "local")
+
+
+def test_로컬_모델이_찾지_않고_답하면_버리고_코드가_찾는다(local):
+    model = FakeModel(final("연차는 10일"), final("연차는 15일"))
+    seen = []
+    graph = graph_agent.build([local_tool(search_docs)], chat=model)
+    answer = run(graph, "연차는?", on_tool_call=lambda name, args: seen.append((name, args)))
+    assert answer == "연차는 15일"
+    assert seen == [("search_docs", {"query": "연차는?"})]
+    asked, called, result = model.seen[1]
+    assert "10일" not in str(model.seen)  # 지어낸 답은 기록에 남지 않는다
+    (call,) = called["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {"query": "연차는?"}
+    (record,) = result["messages"]
+    assert record["tool_call_id"] == call["id"]
+    assert unfence(record["content"], "search_docs") == "연차는?에 대한 발췌"
+
+
+@pytest.mark.parametrize(
+    ("provider", "tool", "max_turns"),
+    [("claude", search_docs, 6), ("local", find, 6), ("local", search_docs, 1)],
+)
+def test_큰_모델이나_문서를_못_찾는_에이전트의_답은_그대로_쓴다(
+    monkeypatch, provider, tool, max_turns
+):
+    monkeypatch.setattr(llm, "PROVIDER", provider)
+    model = FakeModel(final("답"))
+    assert run(graph_agent.build([local_tool(tool)], chat=model, max_turns=max_turns)) == "답"
+    assert len(model.seen) == 1
+
+
+def test_앞에서_읽은_것이_있으면_이어_묻기의_답은_그대로_쓴다(local):
+    model = FakeModel(final("안녕"), final("안녕하세요"), final("짧은 답"))
+    graph = graph_agent.build([local_tool(search_docs)], chat=model)
+    assert run(graph, thread_id="t") == "안녕하세요"
+    assert run(graph, thread_id="t") == "짧은 답"
+    assert len(model.seen) == 3
+
+
+def test_도구를_부른_뒤의_답은_그대로_쓴다(local):
+    model = FakeModel(calls(("write_note", {"text": "메모"})), final("거절됐습니다"))
+    tools = [local_tool(search_docs), local_tool(write_note, read_only=False)]
+    assert run(graph_agent.build(tools, chat=model)) == "거절됐습니다"
+    assert len(model.seen) == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "expected"),
+    [
+        (final("지어낸 답"), "맞는 답"),
+        (llm.Turn("찾아볼게요. ", SEARCH.tool_calls, SEARCH.message), "찾아볼게요. 맞는 답"),
+    ],
+)
+def test_버린_답은_화면에_내보내지_않는다(local, first, expected):
+    model = FakeModel(first, final("맞는 답"))
+
+    def chat(messages, *, system, tools, on_text=None):
+        turn = model(messages, system=system, tools=tools)
+        if on_text:
+            on_text(turn.text)
+        return turn
+
+    tokens = []
+    graph = graph_agent.build([local_tool(search_docs)], chat=chat, stream_tokens=True)
+    run(graph, on_token=tokens.append)
+    assert "".join(tokens) == expected
+
+
 def test_거절_메시지는_우리가_쓴_것이라_감싸지_않는다():
     model = FakeModel(calls(("write_note", {"text": "메모"})), final("끝"))
     run(graph_agent.build([local_tool(write_note, read_only=False)], chat=model))

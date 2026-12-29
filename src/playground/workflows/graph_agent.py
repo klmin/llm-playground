@@ -226,6 +226,15 @@ def build(
             "gen_ai.request.model": llm.MODEL,
             "agent.turn": state["turns"] + 1,
         }
+        # 작은 로컬 모델은 가끔 아무것도 찾지 않고 답을 지어낸다. 그런 답은 버리고 코드가 대신
+        # 문서를 찾는다. 버릴 수도 있는 글이라 도구를 부른 것을 본 뒤에 내보낸다. 이미 읽은 것이
+        # 있으면 끼어들지 않는다. "방금 답을 짧게 써줘"에도 찾게 하면 답을 망친다
+        must_search = (
+            llm.PROVIDER == "local"
+            and state["turns"] + 1 < max_turns
+            and not llm.used_tools(window(state))
+            and search_docs.__name__ in by_name
+        )
         extra: dict[str, Any] = {}
         if stream_tokens:
             # chat은 다른 스레드에서 도니 조각은 이벤트 루프로 넘겨 그래프 스트림에 쓴다.
@@ -245,7 +254,13 @@ def build(
             prompt = system
             if summary := state.get("summary"):
                 prompt += SUMMARY_HEADER + summary
-            turn = await asyncio.to_thread(chat, window(state), system=prompt, tools=specs, **extra)
+            turn = await asyncio.to_thread(
+                chat, window(state), system=prompt, tools=specs, **({} if must_search else extra)
+            )
+            if must_search and not turn.tool_calls:
+                turn = llm.local_call(search_docs.__name__, {"query": state["question"]})
+            elif must_search and stream_tokens:
+                send(unfencer.feed(turn.text))
             if stream_tokens:
                 if rest := unfencer.close():
                     write({"type": "token", "text": rest})
