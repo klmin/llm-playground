@@ -1,6 +1,7 @@
 """파일 올리기: 저장·색인·되돌리기, 올린 사람만 찾기, HTTP (임시 폴더, 두 저장소에서 똑같이)."""
 
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -219,3 +220,85 @@ def test_HTTP_오류는_이유를_알리고_아무것도_남기지_않는다(mon
         broken = client.put("/uploads/files/a.pdf", content=b"not a pdf")
         assert broken.status_code == 422 and "읽을 수 없는" in broken.json()["detail"]
     assert [p for p in folder.rglob("*") if p.is_file()] == []
+
+
+def test_올린_파일을_잠깐_쓸_주소로_연다(private):
+    def as_(user):
+        return {"Authorization": f"Bearer {auth.issue(user, KEY)}"}
+
+    put("kim", "출장.md")
+    path = uploads.files("kim")[0]["path"]
+    with files_client(KEY) as client:
+        link = f"/files/link?path={path}"
+        assert client.get(link).status_code == 401
+        assert client.get(link, headers=as_("lee")).status_code == 404
+        got = client.get(link, headers=as_("kim")).json()
+        assert got["view"]
+        opened = client.get(got["url"])  # 새 탭이라 헤더가 없다
+        assert opened.text == "출장비는 5만원"
+        assert opened.headers["content-type"] == "text/plain; charset=utf-8"
+        assert opened.headers["x-content-type-options"] == "nosniff"
+        assert opened.headers["content-disposition"].startswith("inline")
+
+        ticket = got["url"].rpartition("ticket=")[2]
+        login = auth.issue("kim", KEY)
+        stale = auth.issue_link("kim", path, KEY, timedelta(seconds=-1))
+        for bad in ("", "x", login, stale, auth.issue_link("kim", "다른.md", KEY)):
+            assert client.get(f"/files/open?path={path}&ticket={bad}").status_code == 401
+        # 주소에 남은 표로 로그인하지 못한다
+        headers = {"Authorization": f"Bearer {ticket}"}
+        assert client.get("/uploads/files", headers=headers).status_code == 401
+
+        uploads.remove("kim", "출장.md")
+        assert client.get(got["url"]).status_code == 404
+
+
+def test_색인하지_못한_내_파일도_열고_볼_수_없는_형식은_내려받는다(folder):
+    home = folder / homes.home(None)
+    home.mkdir(parents=True)
+    (home / "깨짐.docx").write_bytes(b"broken")
+    (folder / "비밀.md").write_text("다른 폴더", encoding="utf-8")
+    [file] = uploads.files(None)
+    with files_client() as client:
+        got = client.get("/files/link", params={"path": file["path"]}).json()
+        assert not got["view"]
+        opened = client.get(got["url"])
+        assert opened.content == b"broken"
+        assert opened.headers["content-disposition"].startswith("attachment")
+        base = file["path"].removesuffix("/shared/깨짐.docx")
+        for path in (
+            f"{base}/shared/../비밀.md",
+            f"{base}/비밀.md",
+            f"{base}/shared/..",
+            "깨짐.docx",
+        ):
+            assert client.get("/files/link", params={"path": path}).status_code == 404
+
+
+def test_주소를_받은_뒤_권한을_잃으면_열지_못한다(private, tmp_path):
+    docs = tmp_path / "규정"
+    docs.mkdir()
+    (docs / "승진.md").write_text("승진 심사는 3월", encoding="utf-8")
+    ingest(docs)
+    [hit] = store.search("승진", k=1)
+    headers = {"Authorization": f"Bearer {auth.issue('kim', KEY)}"}
+    with files_client(KEY) as client:
+        url = client.get("/files/link", params={"path": hit.source}, headers=headers).json()["url"]
+        assert client.get(url).text == "승진 심사는 3월"
+        rules = {"default": ["*"], "docs": {"승진.md": ["lee"]}}
+        (tmp_path / "acl.json").write_text(json.dumps(rules), encoding="utf-8")
+        assert client.get(url).status_code == 404
+        (tmp_path / "acl.json").write_text('{"default": []}', encoding="utf-8")
+        assert client.get(url).status_code == 404
+
+
+def test_원본을_찾을_때_볼_수_없는_문서는_저장소에서부터_거른다(private, monkeypatch):
+    put("kim", "출장.md")
+    path = uploads.files("kim")[0]["path"]
+    got = []
+    read = store.collection().get
+    monkeypatch.setattr(
+        type(store.collection()), "get", lambda _, **kw: got.append(read(**kw)) or got[-1]
+    )
+    assert store.original(path, acl.scope_for("kim")) and got.pop()["ids"]
+    assert store.original(path, acl.scope_for("lee")) is None and not got.pop()["ids"]

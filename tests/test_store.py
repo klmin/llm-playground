@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import uuid
 from pathlib import Path
@@ -181,7 +182,8 @@ def test_폴더가_다르면_같은_이름의_문서도_따로_저장된다(tmp_
 
     # 검색 결과의 출처도 폴더까지 달라서 구별된다
     sources = {h.source for h in store.search("규정", k=2)}
-    assert sources == {(a / "policy.md").as_posix(), (b / "policy.md").as_posix()}
+    assert sources == {store.label(folder.as_posix(), "policy.md") for folder in (a, b)}
+    assert len(sources) == 2
 
     # 한쪽을 빈 문서로 재색인해도 다른 폴더의 청크는 남는다
     (a / "policy.md").write_text("", encoding="utf-8")
@@ -266,7 +268,8 @@ def test_같은_제목의_문서가_폴더마다_있으면_참조한_청크의_�
         ingest(folder)
 
     hits = store.search("장비 안내 a", k=2, mode="keyword")
-    assert [h.source.rsplit("/", 2)[-2:] for h in hits] == [["a", "equip.md"], ["a", "sec.md"]]
+    a = (tmp_path / "a").as_posix()
+    assert [h.source for h in hits] == [store.label(a, "equip.md"), store.label(a, "sec.md")]
     assert "보안팀" in hits[1].text
 
 
@@ -401,7 +404,10 @@ def test_청크의_시작_끝_쪽을_저장하고_쪽을_넘을_때만_인용에
     chunks = [Chunk("가", "a.pdf", 0, 2, 2), Chunk("나", "a.pdf", 1, 2, 3), Chunk("다", "a.md", 2)]
     chunks.append(Chunk("라", "a.pdf", 3, 4))  # 끝 쪽을 모르면 시작 쪽
     assert [store._page(c) for c in chunks] == [
-        {"page": 2, "last_page": 2}, {"page": 2, "last_page": 3}, {}, {"page": 4, "last_page": 4}
+        {"page": 2, "last_page": 2},
+        {"page": 2, "last_page": 3},
+        {},
+        {"page": 4, "last_page": 4},
     ]
     hits = [store._hit(c.id, c.text, {"source": c.source, **store._page(c)}) for c in chunks]
     assert [h.cited for h in hits] == ["a.pdf p.2", "a.pdf p.2-3", "a.md", "a.pdf p.4"]
@@ -630,3 +636,25 @@ def test_환경_변수로_켜면_에이전트의_문서_검색도_리랭킹한�
     assert "연차는 15일" in agent.search_docs("연차", k=1)
     monkeypatch.setenv("RERANK", "1")
     assert "출장비 정산" in agent.search_docs("연차", k=1)
+
+
+def test_출처에_서버의_전체_경로가_나오지_않고_이름이_같은_폴더를_구별한다(tmp_path, monkeypatch):
+    for place in ("kim", "lee"):
+        folder = tmp_path / place / "규정" / "인사"
+        folder.mkdir(parents=True)
+        (folder / "a.md").write_text(f"휴가 {place}", encoding="utf-8")
+        ingest(folder.parent)
+    hits = store.search("휴가", k=2)
+    assert len({h.source for h in hits}) == 2
+    for h in hits:
+        assert re.fullmatch(r"규정~[0-9a-f]{8}/인사/a\.md", h.source)
+        assert store.original(h.source).read_text(encoding="utf-8") == h.text
+    monkeypatch.chdir(tmp_path)  # 지금 폴더 아래면 상대 경로다
+    assert {h.source for h in store.search("휴가", k=2)} == {
+        "kim/규정/인사/a.md",
+        "lee/규정/인사/a.md",
+    }
+    assert store.original("lee/규정/인사/a.md").read_text(encoding="utf-8") == "휴가 lee"
+    (tmp_path / "lee/규정/인사/a.md").unlink()
+    for missing in ("lee/규정/인사/a.md", "인사/a.md", "a.md", "/", "../a.md"):
+        assert store.original(missing) is None

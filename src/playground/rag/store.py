@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -335,6 +336,22 @@ def find_files(
     }
 
 
+def original(label: str, scope: Scope | None = None) -> Path | None:
+    """출처(Hit.source)가 label인 문서의 원본 파일. 색인에 없거나, 볼 수 없거나, 지워졌으면 None"""
+    if scope is not None and scope.empty:
+        return None
+    # 어디까지가 색인 폴더인지 모르므로 뒤쪽 경로를 모두 후보로 찾고, 출처가 똑같은 것만 고른다
+    parts = label.split("/")
+    ends = ["/".join(parts[i:]) for i in range(len(parts))]
+    allowed = [scope.where()] if scope else []
+    where = {"$and": [{"index": 0}, {"source": {"$in": ends}}, *allowed]}
+    for meta in collection().get(where=where, include=["metadatas"])["metadatas"] or []:
+        path = Path(str(meta.get("folder") or ""), str(meta["source"]))
+        if _display_path(meta) == label and path.is_file():
+            return path
+    return None
+
+
 def _search_or_rerank(
     query: str, k: int, mode: str, rerank: bool, where: dict | None = None
 ) -> list[Hit]:
@@ -529,16 +546,21 @@ def _hit(
 
 
 def _display_path(meta: dict) -> str:
+    return label(str(meta.get("folder") or ""), str(meta["source"]))
+
+
+def label(folder: str, source: str) -> str:
     """색인 폴더까지 붙인 출처. 폴더가 달라도 같은 이름인 문서를 구별하게 한다.
 
-    지금 폴더 아래면 상대 경로(data/docs/a.md), 아니면 전체 경로로 보여 준다.
+    지금 폴더 아래면 상대 경로(data/docs/a.md). 밖이면 폴더 이름에 경로의 해시를 붙인다
+    (규정~1f0c9a2b/a.md). 화면과 모델에 서버의 전체 경로를 알리지 않으면서 이름이 같은 폴더를
+    구별한다
     """
-    source = str(meta["source"])
-    folder = str(meta.get("folder") or "")
     if not folder:
         return source
     path = PurePosixPath(folder) / source
     try:
         return path.relative_to(Path.cwd().resolve().as_posix()).as_posix()
     except ValueError:
-        return path.as_posix()
+        short = hashlib.sha256(folder.encode()).hexdigest()[:8]
+        return f"{PurePosixPath(folder).name}~{short}/{source}"

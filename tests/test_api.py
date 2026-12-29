@@ -76,6 +76,28 @@ def test_도구_호출과_답을_이벤트로_흘려보낸다():
     assert got[2][1] == {"text": "15일"}
 
 
+def cited(query: str) -> str:
+    """문서를 찾는다.
+
+    Args:
+        query: 검색어.
+    """
+    return f"[source: docs/{query}.pdf p.3]\n발췌\n\n[source: docs/{query}.pdf p.3]\n또 발췌"
+
+
+def test_도구가_읽은_문서를_답보다_먼저_알린다():
+    async def make_graph(stack):
+        return graph_agent.build([local_tool(cited)], chat=model)
+
+    model = FakeModel(calls(("cited", {"query": "휴가"})), final("15일"))
+    with TestClient(api.create_app(make_graph)) as client:
+        got = start(client)
+    assert got[2:] == [
+        ("sources", {"sources": ["docs/휴가.pdf p.3"]}),
+        ("answer", {"text": "15일"}),
+    ]
+
+
 def test_쓰기_도구는_멈췄다가_승인하면_실행한다():
     notes.clear()
     model = FakeModel(calls(("write_note", {"text": "메모"})), final("남겼습니다"))

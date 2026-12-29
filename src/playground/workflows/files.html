@@ -35,6 +35,10 @@
   }
   button:hover:enabled { border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
+  button.open {
+    padding: 0; border: 0; border-radius: 2px; background: none; color: var(--accent);
+    text-align: left; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere;
+  }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   form { position: sticky; top: 0; padding-block: 8px 12px; background: var(--bg); }
@@ -145,10 +149,40 @@ async function find(search) {
   }
 }
 
+// 원본을 연다. PDF와 글은 새 탭에서 보고 나머지는 내려받는다. 새 탭에는 토큰을 실어 보낼 수 없어
+// 잠깐 쓸 주소를 먼저 받는다. 열지 못하면 이유를 담은 Error를 던진다
+async function openFile(path, page) {
+  const token = $("token").value.trim();
+  let response;
+  try {
+    response = await fetch(`/files/link?${new URLSearchParams({ path })}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch {
+    throw new Error("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요.");
+  }
+  if (response.status === 401) {
+    $("auth").hidden = false;
+    throw new Error("토큰이 없거나 만료됐습니다. 토큰을 넣고 다시 누르세요.");
+  }
+  const { url, view, detail } = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof detail === "string" ? detail : `열지 못했습니다 (${response.status})`);
+  if (!view) location.assign(url);
+  else if (!window.open(page ? `${url}#page=${page}` : url))
+    throw new Error("브라우저가 새 탭을 막았습니다. 팝업을 허용하고 다시 누르세요.");
+}
+
 // 쪽이 있는 형식(PDF)만 쪽을 붙인다. 찾은 글이 쪽을 넘으면 3-4쪽
 function place({ path, page, last_page }) {
   if (!page) return path;
   return `${path} · ${last_page > page ? `${page}-${last_page}` : page}쪽`;
+}
+
+function opener(file) {
+  const button = el("button", "open", file.name);
+  button.type = "button";
+  button.onclick = () => openFile(file.path, file.page).catch((e) => status(e.message, true));
+  return button;
 }
 
 function draw({ total, limit, types, pages, files }) {
@@ -164,7 +198,7 @@ function draw({ total, limit, types, pages, files }) {
       return button;
     }));
   $("files").replaceChildren(...files.map((file) => el("li", "",
-    el("h2", "", file.name),
+    el("h2", "", opener(file)),
     el("p", "path", place(file)),
     ...file.snippets.map((parts) => el("p", "",
       ...parts.map(({ text, hit }) => hit ? el("mark", "", text) : text))),

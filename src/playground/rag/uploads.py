@@ -123,6 +123,12 @@ def retry(user: str | None, name: str) -> bool:
     return True
 
 
+def original(user: str | None, label: str) -> Path | None:
+    """출처가 label인, user가 올린 파일. 아직 색인하지 않았거나 색인하지 못한 파일도 찾는다"""
+    path = root() / home(user) / label.rpartition("/")[2]
+    return path if _label(path) == label and path.is_file() else None
+
+
 def _change(path: Path, new: Path | None) -> upload_state.State:
     """path를 new로 바꾸고(None이면 지우고) 색인하거나 색인을 맡긴다"""
     if not queued():
@@ -196,6 +202,7 @@ def files(user: str | None) -> list[dict]:
     return [
         {
             "name": p.name,
+            "path": _label(p),
             "size": stat.st_size,
             "uploaded_at": datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
             **_progress(states.get(p.name)),
@@ -218,6 +225,10 @@ def _same_name(folder: Path, name: str) -> str | None:
 
 def _source(path: Path) -> str:
     return path.relative_to(root()).as_posix()
+
+
+def _label(path: Path) -> str:
+    return store.label(root().as_posix(), _source(path))
 
 
 def _index(path: Path, force: bool = False) -> index_events.Outcome:
