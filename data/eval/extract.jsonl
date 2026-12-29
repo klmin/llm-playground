@@ -1,0 +1,30 @@
+{"source": "benefits-sample.md", "approvals": []}
+{"source": "business-trip-sample.md", "approvals": [{"quote": "출장은 출발 3일 전까지 출장 시스템에 신청하고 팀장 승인을 받는다.", "approvers": ["팀장"], "deadline": 3}, {"quote": "해외 출장은 출발 2주 전까지 신청하고 본부장 승인도 받아야 한다.", "approvers": ["본부장"], "deadline": 14, "also": ["팀장"]}]}
+{"source": "cafeteria-sample.md", "approvals": []}
+{"source": "club-sample.md", "approvals": [{"quote": "근무 시간 중 활동은 인사팀이 미리 허락한 연 1회 체육 행사만 된다.", "approvers": [], "optional": true}]}
+{"source": "code-review-sample.md", "approvals": [{"quote": "승인이 2개 모여야 합칠 수 있다.", "approvers": [], "optional": true}, {"quote": "운영 장애를 막기 위한 hotfix는 승인 1개로 합칠 수 있다.", "approvers": [], "optional": true}]}
+{"source": "commute-parking-sample.md", "approvals": []}
+{"source": "company-policy-sample.md", "approvals": [{"quote": "팀장 승인을 받으면 주 2회까지 재택근무를 할 수 있다.", "approvers": ["팀장"]}]}
+{"source": "corporate-card-sample.md", "approvals": [{"quote": "한도를 잠시 올려야 하면 사용 3일 전까지 본부장 승인을 받아 재무팀에 요청한다.", "approvers": ["본부장"], "deadline": 3}, {"quote": "고객 접대는 한 번에 참석자 1인당 10만 원까지 쓴다. 넘으면 본부장 사전 승인을 받는다.", "approvers": ["본부장"], "amount_from": 100000}]}
+{"source": "customer-support-sample.md", "approvals": [{"quote": "7일이 지났거나 사용 기록이 있으면 팀장 승인을 받는다.", "approvers": ["팀장"]}]}
+{"source": "deployment-sample.md", "approvals": [{"quote": "일반 변경은 사용자에게 보이지 않거나 되돌리기 쉬운 변경이다. 팀장 승인만 받는다.", "approvers": ["팀장"]}, {"quote": "중요 변경은 결제, 로그인, 데이터베이스 구조를 바꾸는 변경이다. 변경 심의 회의 승인을 받는다.", "approvers": ["변경 심의 회의"]}, {"quote": "긴급 변경은 운영 장애를 막기 위한 변경이다. 당직 책임자 승인을 받고 먼저 배포한다.", "approvers": ["당직 책임자"]}]}
+{"source": "document-approval-sample.md", "approvals": [{"quote": "결재선은 기안자, 팀장, 본부장 순서가 기본이다.", "approvers": [], "optional": true}, {"quote": "결재자가 휴가 중이면 미리 지정한 대리 결재자가 결재한다.", "approvers": [], "optional": true}, {"quote": "극비 문서는 인쇄와 다운로드를 막는다. 꼭 인쇄해야 하면 보안팀 승인을 받는다.", "approvers": ["보안팀"]}]}
+{"source": "equipment-sample.md", "approvals": [{"quote": "목록에 없는 유료 소프트웨어는 팀장 승인을 받은 뒤 구매·계약 절차로 산다.", "approvers": ["팀장"]}]}
+{"source": "expense-system-sample.md", "approvals": [{"quote": "청구서는 팀장 결재 뒤 재무팀 검토를 거친다.", "approvers": ["팀장"], "also": ["재무팀"]}, {"quote": "청구 금액이 30만 원을 넘으면 본부장 결재가 한 단계 더 붙는다.", "approvers": ["본부장"], "amount_from": 300000}, {"quote": "이때는 팀장이 지정한 대리 결재자에게 넘어간다.", "approvers": [], "optional": true}]}
+{"source": "incident-oncall-sample.md", "approvals": []}
+{"source": "leave-of-absence-sample.md", "approvals": [{"quote": "신청서는 팀장, 본부장, 인사팀 순서로 승인한다.", "approvers": ["팀장", "본부장", "인사팀"], "skip": ["deadline"]}]}
+{"source": "meeting-room-sample.md", "approvals": [{"quote": "대회의실은 총무팀 승인을 받아야 예약이 확정된다.", "approvers": ["총무팀"]}]}
+{"source": "messenger-mail-sample.md", "approvals": [{"quote": "외부 사람을 메신저 채널에 초대하려면 팀장 승인을 받고, 외부 공유 채널로만 초대한다.", "approvers": ["팀장"]}]}
+{"source": "offboarding-sample.md", "approvals": [{"quote": "사직서는 팀장과 본부장 결재를 거쳐 인사팀이 받는다.", "approvers": ["팀장", "본부장"]}, {"quote": "퇴사일을 남은 연차로 미루는 방식은 팀장과 인사팀이 함께 승인해야 한다.", "approvers": ["팀장", "인사팀"]}]}
+{"source": "office-access-sample.md", "approvals": [{"quote": "업무 공간에 들어가야 하면 담당 팀장 승인을 받는다.", "approvers": ["팀장"]}]}
+{"source": "onboarding-sample.md", "approvals": []}
+{"source": "performance-review-sample.md", "approvals": [{"quote": "팀장은 목표를 보고 1주 안에 승인하거나 고쳐 달라고 돌려보낸다.", "approvers": ["팀장"]}]}
+{"source": "privacy-sample.md", "approvals": [{"quote": "개인정보는 업무에 필요한 사람만 볼 수 있다. 권한은 팀장이 요청하고 개인정보 보호 담당자가 승인한다.", "approvers": ["개인정보 보호 담당자"]}, {"quote": "운영 데이터를 꼭 써야 하면 이름, 연락처, 주소를 가린 뒤 개인정보 보호 담당자 승인을 받는다.", "approvers": ["개인정보 보호 담당자"]}]}
+{"source": "promotion-sample.md", "approvals": []}
+{"source": "purchasing-sample.md", "approvals": [{"quote": "100만 원 미만 구매는 팀장 승인만 받는다.", "approvers": ["팀장"], "amount_to": 1000000}, {"quote": "100만 원 이상 1,000만 원 미만은 본부장 승인을 받는다.", "approvers": ["본부장"], "amount_from": 1000000, "amount_to": 10000000}, {"quote": "1,000만 원 이상은 본부장과 재무 담당 임원 승인을 모두 받는다.", "approvers": ["본부장", "재무 담당 임원"], "amount_from": 10000000}, {"quote": "계약서 서명은 금액별 승인권자가 아닌 대표이사 직인으로 한다.", "approvers": [], "optional": true}]}
+{"source": "referral-sample.md", "approvals": [{"quote": "본부장 승인과 인사팀 검토를 거치면 채용 공고가 열린다.", "approvers": ["본부장"], "also": ["인사팀"]}, {"quote": "결원을 채우는 채용은 본부장 승인만으로 진행한다.", "approvers": ["본부장"]}, {"quote": "입사일은 합격 통보일부터 60일 안으로 정한다. 더 늦어지면 본부장 승인을 받는다.", "approvers": ["본부장"]}]}
+{"source": "remote-work-sample.md", "approvals": []}
+{"source": "security-policy-sample.md", "approvals": []}
+{"source": "side-job-sample.md", "approvals": [{"quote": "회사 이름이나 직함을 내걸고 하는 활동은 회사를 대표하는 것으로 보고 사전 승인을 받는다.", "approvers": [], "optional": true}, {"quote": "외부 강연은 강연일 2주 전까지 인사 시스템에 외부 활동 신청서를 올리고 팀장 승인을 받는다.", "approvers": ["팀장"], "deadline": 14}, {"quote": "작은 개인 사업이나 프리랜서 일은 본부장 승인을 받으면 할 수 있다.", "approvers": ["본부장"]}]}
+{"source": "supplies-sample.md", "approvals": [{"quote": "팀 전체가 쓸 소모품은 팀 단위로 신청하고 팀장이 승인한다.", "approvers": ["팀장"]}, {"quote": "새 비품은 사내 포털 비품 메뉴에서 신청하고 팀장 승인을 받는다.", "approvers": ["팀장"]}, {"quote": "행사 용품 비용은 팀 운영비에서 나가며, 한 행사에 30만 원을 넘으면 본부장 승인을 받는다.", "approvers": ["본부장"], "amount_from": 300000}]}
+{"source": "training-sample.md", "approvals": [{"quote": "교육 시작 3주 전까지 교육 시스템에 신청하고 팀장 승인을 받는다.", "approvers": ["팀장"], "deadline": 21}]}

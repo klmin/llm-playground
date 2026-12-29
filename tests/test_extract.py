@@ -1,0 +1,349 @@
+"""승인 규정 추출과 그 평가: 가짜 모델로 (API 호출 없음)."""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from playground import llm, usage
+from playground.workflows import extract, extract_eval
+
+TEXT = """구매 규정
+
+100만 원 미만 구매는 팀장 승인만 받는다.
+100만 원 이상 1,000만 원 미만은 본부장 승인을 받는다.
+출장은 출발 2주 전까지 신청하고 팀장
+승인을 받는다.
+계약서 초안은 법무팀이 검토한다."""
+
+
+def item(quote, *approvers, amount_from=None, amount_to=None, deadline=None):
+    return {
+        "quote": quote,
+        "task": "일",
+        "approvers": list(approvers),
+        "amount_from": amount_from,
+        "amount_to": amount_to,
+        "deadline": deadline,
+    }
+
+
+SMALL = item("100만 원 미만 구매는 팀장 승인만 받는다.", "팀장", amount_to="100만 원")
+MIDDLE = item(
+    "100만 원 이상 1,000만 원 미만은 본부장 승인을 받는다.",
+    "본부장",
+    amount_from="100만 원",
+    amount_to="1,000만 원",
+)
+TRIP = item("출장은 출발 2주 전까지 신청하고 팀장 승인을 받는다.", "팀장", deadline="출발 2주 전")
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """답(항목 목록이나 예외)을 차례로 주고, 받은 프롬프트와 옵션을 남긴다."""
+
+    class Model:
+        answers: list = []
+        asked: list = []
+
+        def ask(self, prompt, schema, **options):
+            self.asked.append((prompt, options))
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return {"approvals": answer}
+
+    m = Model()
+    m.answers, m.asked = [], []
+    monkeypatch.setattr(llm, "ask_json", m.ask)
+    monkeypatch.setattr(llm, "PROVIDER", "claude")
+    return m
+
+
+def reasons(*items):
+    return [r.reason for r in extract.check(items, TEXT)[1]]
+
+
+def test_원문과_맞는_항목은_그대로_받는다():
+    # 원문에서는 문장 가운데 줄이 바뀌고, 작은 모델은 숫자 뒤에 빈칸을 넣는다
+    spaced = {**SMALL, "quote": SMALL["quote"].replace("100만", "100 만"), "amount_to": "100 만 원"}
+    approvals, rejected = extract.check([SMALL, MIDDLE, TRIP, spaced], TEXT)
+    assert (len(approvals), rejected) == (4, [])
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"quote": "모든 구매는 팀장 승인을 받는다."}, "원문에 없다"),
+        ({"quote": " "}, "원문에 없다"),
+        ({"quote": "계약서 초안은 법무팀이 검토한다.", "approvers": ["법무팀"]}, "승인이나 결재"),
+        ({"approvers": []}, "approvers가 비었다"),
+        ({"approvers": ["팀장", "대표이사"]}, "대표이사"),
+        ({"approvers": [""]}, "승인자"),
+        ({"approvers": ["승인"]}, "승인자가 아니다"),
+        ({"amount_to": "200만 원"}, "amount_to"),
+        ({"amount_to": "0만 원"}, "amount_to"),  # "100만 원"의 일부지만 다른 금액이다
+        ({"amount_from": "100"}, "amount_from"),
+        ({"deadline": "3일 전"}, "deadline"),
+        ({"amount_from": 1000000}, "amount_from"),  # 스키마를 지키지 않는 서버
+        ({"note": "덤"}, "note"),
+    ],
+)
+def test_원문과_맞지_않는_항목은_이유와_함께_거른다(change, reason):
+    (found,) = reasons({**SMALL, **change})
+    assert reason in found
+
+
+def test_금액이_둘인_글은_어느_것인지_몰라_거른다():
+    (found,) = reasons({**MIDDLE, "amount_from": "100만 원 이상 1,000만 원"})
+    assert "amount_from" in found
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("1,000만 원", 10**7), ("30만원 이상", 300000), ("1.5억 원", 150000000), ("5천원", 5000)]
+    + [("500 원", 500), ("3천만 원", 3 * 10**7), ("2백만 원", 2 * 10**6), ("100", None)],
+)
+def test_적힌_금액을_원으로_바꾼다(text, expected):
+    assert extract.won(text) == expected
+
+
+def test_적힌_기한을_날수로_바꾼다():
+    assert [extract.days(t) for t in ("2주 전", "출발 3 일 전까지", "5영업일 전", "결제 전")] == [
+        14,
+        3,
+        5,
+        None,
+    ]
+
+
+def test_모두_맞으면_다시_묻지_않는다(model):
+    model.answers = [[SMALL, MIDDLE, TRIP]]
+    found = extract.extract(TEXT)
+    assert len(found.approvals) == 3 and found.rejected == []
+    assert len(model.asked) == 1
+
+
+def test_승인이라는_말이_있는데_뽑지_않은_문장을_보여_주며_다시_묻는다(model):
+    text = f"# 승인\n{TEXT}"
+    model.answers = [[SMALL], [TRIP, MIDDLE]]
+    assert extract.extract(text).approvals == extract.check([SMALL, TRIP, MIDDLE], TEXT)[0]
+    again = model.asked[1][0].split("요청")[-1].split(extract.FILL)[1]
+    assert MIDDLE["quote"] in again and TRIP["quote"] in again  # 줄이 바뀐 문장도 한 문장이다
+    assert SMALL["quote"] not in again and "검토한다" not in again and "# 승인" not in again
+
+
+def test_다시_물은_답에_같은_규정이_또_나오면_하나로_친다(model):
+    again = {**TRIP, "quote": "출발 2주 전까지 신청하고 팀장 승인을 받는다.", "deadline": "2 주 전"}
+    other = {**SMALL, "amount_to": None}  # 값이 다르면 합치지 않는다
+    model.answers = [[SMALL, TRIP], [again, other, MIDDLE]]
+    found = extract.extract(TEXT).approvals
+    assert [(a.quote, a.amount_to) for a in found] == [
+        (x["quote"], x["amount_to"]) for x in (SMALL, TRIP, other, MIDDLE)
+    ]
+
+
+def test_승인자가_같아도_다른_문장이면_다른_규정이다(model):
+    rules = [item(f"{name}은 팀장 승인을 받는다.", "팀장") for name in ("재택", "교육")]
+    model.answers = [rules]
+    assert (
+        len(extract.extract("재택은 팀장 승인을 받는다.\n교육은 팀장 승인을 받는다.").approvals)
+        == 2
+    )
+
+
+def test_다시_물어도_뽑지_않은_문장은_규정이_아닌_것으로_본다(model):
+    model.answers = [[SMALL], []]
+    found = extract.extract(TEXT)
+    assert len(found.approvals) == 1 and found.rejected == []
+
+
+def test_틀린_항목만_이유를_붙여_한_번_다시_묻는다(model):
+    wrong = {**MIDDLE, "approvers": ["대표이사"]}
+    model.answers = [[SMALL, wrong], [MIDDLE]]
+    found = extract.extract(TEXT)
+    assert [a.approvers for a in found.approvals] == [["팀장"], ["본부장"]]
+    assert found.rejected == [] and found.raw == [SMALL, wrong]
+    again = model.asked[1][0]
+    assert "대표이사" in again and "quote에 없다" in again
+    assert json.dumps(SMALL, ensure_ascii=False) not in again
+
+
+def test_다시_물어도_틀리면_버리지_않고_알린다(model):
+    wrong = {**MIDDLE, "approvers": ["대표이사"]}
+    model.answers = [[wrong], [wrong]]
+    found = extract.extract(TEXT)
+    assert found.approvals == [] and [r.item for r in found.rejected] == [wrong]
+    assert len(model.asked) == 2
+
+
+def test_승인_문장이_맞는_항목은_모델이_빼도_알린다(model):
+    made_up = {**SMALL, "quote": "모든 구매는 팀장 승인을 받는다."}
+    review = item("계약서 초안은 법무팀이 검토한다.", "법무팀")
+    wrong = {**MIDDLE, "deadline": "결제 전"}
+    model.answers = [[made_up, review, wrong], []]
+    # 지어낸 문장과 승인이 아닌 문장은 빼는 것이 맞다
+    assert [r.item for r in extract.extract(TEXT).rejected] == [wrong]
+
+
+def test_긴_글은_나눠_읽고_겹친_곳의_같은_규정은_하나로_합친다(model, monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "local")
+    text = "\n".join(f"{n}번 일은 팀장{n} 승인을 받는다." for n in range(300))
+
+    def ask(prompt, schema, **options):
+        model.asked.append((prompt, options))
+        found = re.findall(r"\d+번 일은 (팀장\d+) 승인을 받는다\.", prompt)
+        return {
+            "approvals": [item(f"{n[2:]}번 일은 {n} 승인을 받는다.", n) for n in found if n[2:]]
+        }
+
+    monkeypatch.setattr(llm, "ask_json", ask)
+    found = extract.extract(text)
+    assert [a.approvers[0] for a in found.approvals] == [f"팀장{n}" for n in range(300)]
+    assert len(model.asked) > 2
+    assert max(len(p) for p, _ in model.asked) < extract.LOCAL_SIZE + 200
+
+
+def test_한_조각이라도_실패하면_표를_만들지_않는다(model):
+    model.answers = [[SMALL], llm.LLMError("거절")]
+    with pytest.raises(llm.LLMError):
+        extract.extract(TEXT + "\n" + "가나다라 " * 2000)
+
+
+@pytest.mark.parametrize("answer", [{}, [], {"approvals": None}, {"approvals": [1]}])
+def test_형식이_아닌_답은_LLMError다(monkeypatch, answer):
+    monkeypatch.setattr(llm, "ask_json", lambda *a, **k: answer)
+    with pytest.raises(llm.LLMError):
+        extract.extract(TEXT)
+
+
+def test_긴_조각은_로컬_모델로_넘기지_않는다(model):
+    model.answers = [[SMALL, MIDDLE, TRIP], []]
+    extract.extract(TEXT)
+    extract.extract("가나다라 " * 1000)
+    assert [options["local_fallback"] for _, options in model.asked] == [True, False]
+
+
+def test_빈_글은_모델에_보내지_않는다(model):
+    assert extract.extract(" \n").approvals == []
+    assert model.asked == []
+
+
+def test_스키마는_엄격한_형식으로_보낼_수_있다():
+    assert llm._can_be_strict(extract.SCHEMA)
+
+
+def test_명령은_표를_찍고_읽지_못한_것을_알린다(model, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(extract, "WORKERS", 1)
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.md").write_text(TEXT, encoding="utf-8")
+    model.answers = [[SMALL, {**MIDDLE, "task": "구매 | 계약\n등"}, TRIP], llm.LLMError("거절")]
+    monkeypatch.setattr("sys.argv", ["wf-extract", str(tmp_path)])
+    with pytest.raises(SystemExit) as e:
+        extract.main()
+    out = capsys.readouterr().out
+    assert "| a.md | 구매 계약 등 | 본부장 | 1,000,000원~10,000,000원 | - |" in out
+    assert "| a.md | 일 | 팀장 | - | 14일 전 |" in out
+    assert "b.md: 읽지 못함. 거절" in str(e.value)
+
+
+# ---------------------------------------------------------------- 평가
+
+RULES = [
+    extract_eval.Rule(SMALL["quote"], ["팀장"], amount_to=10**6),
+    extract_eval.Rule(MIDDLE["quote"], ["본부장"], amount_from=10**6, amount_to=10**7),
+    extract_eval.Rule("계약서 초안은 법무팀이 검토한다.", [], optional=True),
+]
+
+
+def test_다_맞으면_만점이고_애매한_문장은_세지_않는다():
+    review = item("계약서 초안은 법무팀이 검토한다.", "법무팀")
+    for found in ([SMALL, MIDDLE], [review, MIDDLE, SMALL, review]):
+        s = extract_eval.score(RULES, found)
+        assert (s.total, s.missed, s.extra, s.wrong) == (2, [], [], [])
+
+
+def test_빠뜨린_것과_없는_것과_값이_틀린_것을_나눠_센다():
+    wrong = {**SMALL, "approvers": ["팀장", "본부장"], "amount_to": "100"}
+    other = item("없는 규정이다.", "팀장")
+    s = extract_eval.score(RULES, [wrong, other, item("", "팀장")])
+    assert s.missed == [MIDDLE["quote"]]
+    assert s.extra == [other, item("", "팀장")]
+    assert [w["fields"] for w in s.wrong] == [["approvers", "amount"]]
+
+
+def test_같은_규정을_두_번_뽑으면_하나는_틀린_항목이다():
+    assert extract_eval.score(RULES, [SMALL, SMALL, MIDDLE]).extra == [SMALL]
+
+
+def test_정답에_없는_값은_숫자가_아니어도_틀린_것이다():
+    s = extract_eval.score(RULES, [{**SMALL, "deadline": "결제 전"}])
+    assert [w["fields"] for w in s.wrong] == [["deadline"]]
+
+
+def test_여러_정답과_겹치는_항목은_값이_맞는_정답과_짝짓는다():
+    both = {**MIDDLE, "quote": SMALL["quote"] + MIDDLE["quote"]}
+    s = extract_eval.score(RULES, [both, SMALL])
+    assert (s.missed, s.extra, s.wrong) == ([], [], [])
+
+
+def test_정답에_적어_둔_승인자와_값은_틀렸다고_하지_않는다():
+    rule = extract_eval.Rule(
+        TRIP["quote"], ["팀장"], also=["인사팀"], skip=["deadline"], deadline=None
+    )
+    s = extract_eval.score([rule], [{**TRIP, "approvers": ["담당 팀장", "인사팀"]}])
+    assert s.wrong == [] and s.missed == []
+
+
+def test_처음_답과_확인한_답을_따로_채점한다(model, monkeypatch, tmp_path):
+    (tmp_path / "a.md").write_text(TEXT, encoding="utf-8")
+    monkeypatch.setattr(extract_eval, "DOCS", tmp_path)
+    model.answers = [[SMALL, {**MIDDLE, "amount_from": "100"}], [MIDDLE]]
+    r = extract_eval.evaluate(extract_eval.Item("a.md", RULES))
+    summary = extract_eval.summarize_results([r])
+    assert (summary["raw"]["found"], summary["raw"]["correct"]) == (2, 1)
+    assert summary["raw"]["wrong_fields"]["amount"] == 1
+    assert summary["checked"]["correct"] == 2
+
+
+def test_실패한_문서는_모두_못_찾은_것이고_모델을_쓸_수_없으면_멈춘다(model, monkeypatch, tmp_path):
+    (tmp_path / "a.md").write_text(TEXT, encoding="utf-8")
+    monkeypatch.setattr(extract_eval, "DOCS", tmp_path)
+    model.answers = [llm.LLMError("거절"), llm.BillingError("한도")]
+    r = extract_eval.evaluate(extract_eval.Item("a.md", RULES))
+    assert r.error == "거절" and len(r.checked.missed) == 2
+    with pytest.raises(llm.BillingError):
+        extract_eval.evaluate(extract_eval.Item("a.md", RULES))
+
+
+def test_모델을_쓸_수_없으면_그때까지의_결과만_저장한다(monkeypatch, tmp_path, capsys):
+    def evaluate(item):
+        if item.source != "benefits-sample.md":
+            raise llm.RateLimitError("한도")
+        s = extract_eval.score([], [])
+        return extract_eval.Result(item.source, s, s, usage=usage.Meter().summary())
+
+    monkeypatch.setattr(extract_eval, "evaluate", evaluate)
+    monkeypatch.setattr(extract_eval.rag_eval, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(llm, "disable_fallbacks", lambda: None)
+    monkeypatch.setattr("sys.argv", ["extract-eval"])
+    extract_eval.main()
+    assert "1개까지만 평가합니다" in capsys.readouterr().out
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_정답은_실제_문서와_맞는다():
+    items = extract_eval.load_items(extract_eval.DEFAULT_ANSWERS)
+    assert {i.source for i in items} == {p.name for p in Path("data/docs").glob("*.md")}
+    for i in items:
+        text = (extract_eval.DOCS / i.source).read_text(encoding="utf-8")
+        for r in i.approvals:
+            assert extract.in_text(r.quote, text), r.quote
+            assert set(r.skip) <= set(extract_eval.FIELDS)
+            if r.optional:
+                continue
+            assert all(extract.in_text(name, r.quote) for name in r.approvers), r.quote
+            money = {v for v in (r.amount_from, r.amount_to) if v is not None}
+            assert money <= set(extract.amounts(r.quote)), r.quote
+            assert r.deadline is None or r.deadline in extract.deadlines(r.quote), r.quote
