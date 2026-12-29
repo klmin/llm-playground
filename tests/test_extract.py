@@ -149,6 +149,40 @@ def test_번호가_붙은_문장의_금액도_바르게_본다():
     assert len(approvals) == 1 and [r.item for r in rejected] == [bad]
 
 
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [("1,000만 원", "100만 원"), ("1,000만 원", None), (None, "100만 원")],
+)
+def test_이상과_미만을_바꿔_적으면_거른다(low, high):
+    (found,) = reasons({**MIDDLE, "amount_from": low, "amount_to": high})
+    assert ("amount_from이 아니다" in found) == (low is not None)
+    assert ("amount_to이 아니다" in found) == (high is not None)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("30만 원을 넘으면", {"amount_from"}), ("30만 원 초과", {"amount_from"})]
+    + [("30만 원부터", {"amount_from"}), ("30만원이상", {"amount_from"})]
+    + [("30만 원 이하", {"amount_to"}), ("30만 원까지", {"amount_to"}), ("30만 원짜리", {None})]
+    + [("30만 원을 넘지 않으면", {"amount_to"}), ("30만 원 초과하지 않는", {"amount_to"})]
+    + [("30만 원 미만은 팀장, 이상은 본부장", {"amount_from", "amount_to"})]
+    + [("30만 원까지 쓴다. 넘으면 본부장", {"amount_from", "amount_to"})]
+    + [("30만 원까지는 팀장, 30만 원을 넘으면 본부장", {"amount_from", "amount_to"})],
+)
+def test_금액이_어느_쪽_경계인지_뒤의_말로_안다(text, expected):
+    assert extract.bounds(text) == {300000: expected}
+
+
+def test_어느_쪽인지_적히지_않은_금액은_그대로_둔다():
+    text = "50만 원짜리 장비는 팀장 승인을 받는다."
+    assert len(extract.check([item(text, "팀장", amount_from="50만 원")], text)[0]) == 1
+
+
+def test_넘으면은_바로_앞의_금액만_가리킨다():
+    found = extract.bounds("10만 원까지는 팀장, 50만 원까지는 본부장, 넘으면 대표 승인")
+    assert found == {100000: {"amount_to"}, 500000: {"amount_to", "amount_from"}}
+
+
 def test_금액이_둘인_글은_어느_것인지_몰라_거른다():
     (found,) = reasons({**MIDDLE, "amount_from": "100만 원 이상 1,000만 원"})
     assert "amount_from" in found

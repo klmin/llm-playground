@@ -102,8 +102,14 @@ class Approval(BaseModel):
             ("amount_to", self.amount_to, amounts),
             ("deadline", self.deadline, deadlines),
         ):
-            if value is not None and _only(read_all(value)) not in read_all(found):
+            if value is None:
+                continue
+            if (read := _only(read_all(value))) not in read_all(found):
                 errors.append(f"{name} {value!r}가 quote에 없다. 적힌 그대로 옮기거나 null로 둔다")
+            elif name != "deadline" and not ({name, None} & bounds(found)[read]):
+                errors.append(
+                    f"{value!r}은 {name}이 아니다. 이상·초과는 amount_from, 미만·이하는 amount_to다"
+                )
         if errors:
             raise ValueError("; ".join(errors))
         return self
@@ -304,12 +310,36 @@ _NUMBER = r"\d[\d,]*(?:\.\d+)?"
 _WON = re.compile(
     rf"(?<![\d.,제])(?<!제\s)((?:{_NUMBER}\s?[십백천만억조]+\s?)*{_NUMBER}(?:\s?[십백천만억조]+)?)\s?원"
 )
+# 금액 바로 뒤에서 어느 쪽 경계인지 알려 주는 말
+_BOUND = re.compile(
+    r"[을를은이]?\s?(?:(?P<amount_to>미만|이하|이내|까지|(?:넘|초과하)지\s?(?:않|못))"
+    r"|(?P<amount_from>이상|초과|부터|넘))"
+)
+# "10만 원까지 쓴다. 넘으면 본부장 승인"처럼 금액을 다시 적지 않고 앞의 금액을 가리키는 말
+_SAME_AMOUNT = re.compile(
+    r"[\s,.](?:(?P<amount_to>미만|이하|이내)|(?P<amount_from>이상|초과(?!하지)|넘으면|넘는))"
+)
 _DAYS = re.compile(r"(?<![\d.,])(\d+)\s?(영업일|일|주일?)\s?전")
 
 
 def amounts(text: str) -> list[int]:
     """글에 적힌 금액들(원). "100만 원 이상 1억 5천만 원 미만" → [1000000, 150000000]"""
     return [_number(squeeze(m)) for m in _WON.findall(" ".join(text.split()))]
+
+
+def bounds(text: str) -> dict[int, set[str | None]]:
+    """글에 적힌 금액마다 어느 쪽 경계인지. 뒤에 "이상"이나 "미만" 같은 말이 없으면 None이다."""
+    text = " ".join(text.split())
+    found: dict[int, set[str | None]] = {}
+    matches = list(_WON.finditer(text))
+    ends = [m.start() for m in matches[1:]] + [len(text)]
+    for m, end in zip(matches, ends, strict=True):
+        after = _BOUND.match(text, m.end())
+        sides = found.setdefault(_number(squeeze(m[1])), set())
+        sides.add(after and after.lastgroup)
+        rest = after.end() if after else m.end()
+        sides.update(again.lastgroup for again in _SAME_AMOUNT.finditer(text, rest, end))
+    return found
 
 
 def _number(text: str) -> int:
