@@ -10,7 +10,7 @@ from opensearchpy import OpenSearchException
 from playground import auth, llm
 from playground.rag import acl, store
 from playground.rag.homes import home
-from playground.workflows import api, graph_agent
+from playground.workflows import agent, api, graph_agent
 from playground.workflows.agent_tools import local_tool
 from test_graph_agent import FakeModel, calls, final, find
 
@@ -220,6 +220,38 @@ def test_화면은_받은_글을_HTML로_넣지_않는다(path):
     page = path.read_text(encoding="utf-8")
     for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert unsafe not in page
+
+
+def test_고른_파일은_그_질문에만_쓰고_승인_뒤에도_이어진다(monkeypatch):
+    asked = []
+    monkeypatch.setattr(agent, "search", lambda *args, files, **_: asked.append(files) or [])
+
+    async def make_graph(stack):
+        tools = [local_tool(agent.search_docs), local_tool(write_note, read_only=False)]
+        return graph_agent.build(tools, chat=model)
+
+    look = calls(("search_docs", {"query": "연차"}))
+    model = FakeModel(
+        calls(("write_note", {"text": "A"})), look, final("1"), look, final("2"), look, final("3")
+    )
+    with TestClient(api.create_app(make_graph)) as client:
+        body = {"question": "요약해줘", "files": ["docs/a.md", "b.pdf"]}
+        run_id, approval_id = paused(events(client.post("/runs", json=body)))
+        events(approve(client, run_id, [True], approval_id))
+        for files in ({"files": ["c.md"]}, {}):
+            events(client.post(f"/runs/{run_id}/messages", json={"question": "그럼?", **files}))
+    assert asked == [["docs/a.md", "b.pdf"], ["c.md"], None]
+    # 어느 파일을 말하는지 모델도 안다. 모델이 바꿀 수 있는 도구 인자는 아니다
+    sent = [json.dumps(m, ensure_ascii=False) for m in model.seen[0]]
+    assert "docs/a.md, b.pdf" in sent[0]
+    assert "files" not in json.dumps(llm.Tool.from_function(agent.search_docs).input_schema)
+
+
+@pytest.mark.parametrize("files", [[], [""], ["a.md"] * 21, ["a" * 1001], "a.md"])
+def test_잘못_고른_파일은_422(files):
+    with files_client() as client:
+        body = {"question": "?", "files": files}
+        assert client.post("/runs", json=body).status_code == 422
 
 
 def files_client(auth_key=None) -> TestClient:

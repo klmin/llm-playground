@@ -8,11 +8,14 @@
 한다(없거나 틀리면 401). 실행은 시작한 사용자의 것이라 다른 사용자가 승인·이어 묻기를 하면
 없는 실행처럼 404를 준다. 문서 검색은 그 사용자의 권한(ACL)으로 한다.
 
-    POST /runs                 {"question"}  → SSE: run, token·tool_call…, approval | answer
+    POST /runs                 {"question", "files"?}
+                                             → SSE: run, token·tool_call…, approval | answer
     POST /runs/{id}/approval   {"approval_id", "decisions"}
                                              → SSE: token·tool_call…, approval | answer
-    POST /runs/{id}/messages   {"question"}  → SSE: token·tool_call…, approval | answer
+    POST /runs/{id}/messages   {"question", "files"?}
+                                             → SSE: token·tool_call…, approval | answer
                                끝난 실행에 이어 묻는다(앞의 대화를 기억한다)
+                               files: 이 문서들(출처 이름)에서만 찾는다. 질문마다 새로 보낸다
     GET  /                     채팅 화면(chat.html). 위의 API를 그대로 부른다
     GET  /files                파일 찾기 화면(files.html). OPENSEARCH_URL이 있어야 찾는다
     GET  /files/search?q=&type=&page=
@@ -99,6 +102,7 @@ FILE_HEADERS = {
     "Referrer-Policy": "no-referrer",
 }
 FilePath = Annotated[str, Query(min_length=1, max_length=1000)]
+SourceName = Annotated[str, Field(min_length=1, max_length=1000)]
 
 # 서버가 뜰 때 그래프를 만든다. MCP 연결처럼 서버가 내려갈 때 닫을 것은 stack에 올린다
 GraphFactory = Callable[[AsyncExitStack], Awaitable[Any]]
@@ -106,6 +110,8 @@ GraphFactory = Callable[[AsyncExitStack], Awaitable[Any]]
 
 class RunRequest(BaseModel):
     question: Annotated[str, Field(min_length=1, max_length=2000)]
+    # 빈 목록은 "전체"인지 "없음"인지 알 수 없어 받지 않는다. 전체면 빼고 보낸다
+    files: Annotated[list[SourceName], Field(min_length=1, max_length=20)] | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -380,7 +386,7 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
         return stream(
             run_id,
             user,
-            graph_agent.initial_state(req.question),
+            graph_agent.initial_state(req.question, req.files),
             first=(sse("run", {"run_id": run_id}),),
         )
 
@@ -420,7 +426,8 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
             raise HTTPException(409, "승인을 기다리는 실행입니다. 승인부터 보내세요")
         if snapshot.next:
             raise HTTPException(409, "끝나지 않은 실행입니다(오류로 멈춤). 새 실행을 시작하세요")
-        return stream(run_id, user, graph_agent.initial_state(req.question), follow_up=True)
+        inputs = graph_agent.initial_state(req.question, req.files)
+        return stream(run_id, user, inputs, follow_up=True)
 
     return app
 

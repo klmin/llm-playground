@@ -24,6 +24,7 @@
     font: 16px/1.65 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   }
   header { padding-block: 16px; }
+  a { color: var(--accent); }
   nav { display: flex; gap: 16px; }
   nav a { color: var(--muted); text-decoration: none; }
   nav a[aria-current] { color: var(--text); font-weight: 600; }
@@ -168,7 +169,9 @@ async function refresh() {
     $("files").replaceChildren(...files.map(({ name, path, size: bytes, uploaded_at, ...now }) => el("li", "",
       el("div", "", Object.assign(button(name, () => openFile(path).catch((e) => status(e.message, true))), { className: "open" }),
         el("p", "muted", `${size(bytes)} · ${new Date(uploaded_at).toLocaleString("ko-KR")}`),
-        progress(now)),
+        now.state === "done" && now.chunks !== 0
+          ? Object.assign(el("a", "", "이 파일에 묻기"), { href: `/?${new URLSearchParams({ file: path })}` })
+          : progress(now)),
       ...(now.state === "failed" ? [button("다시", async () => {
         try { await call(`${at(name)}/index`, { method: "PUT" }); } catch (e) { return status(e.message, true); }
         refresh();

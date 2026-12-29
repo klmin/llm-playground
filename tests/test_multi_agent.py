@@ -223,7 +223,7 @@ def approve(read):
     return deny
 
 
-def test_실행_설정의_사용자로_담당도_문서를_찾는다():
+def test_담당도_요청한_사용자로_고른_파일에서만_찾는다():
     from playground.rag import acl
 
     seen = []
@@ -234,7 +234,7 @@ def test_실행_설정의_사용자로_담당도_문서를_찾는다():
         Args:
             query: 검색어.
         """
-        seen.append(acl.current_user())
+        seen.append((acl.current_user(), acl.chosen_files()))
         return "발췌"
 
     boss = FakeModel(calls(("ask_docs", {"task": "연차"})), final("답"))
@@ -243,7 +243,9 @@ def test_실행_설정의_사용자로_담당도_문서를_찾는다():
     config = {"configurable": {"thread_id": "t", "user": "kim"}}
 
     async def drain():
-        return [e async for e in graph_agent.events(graph, graph_agent.initial_state("?"), config)]
+        inputs = graph_agent.initial_state("?", ["a.md"])
+        return [e async for e in graph_agent.events(graph, inputs, config)]
 
     assert asyncio.run(drain())[-1] == {"type": "answer", "text": "답"}
-    assert seen == ["kim"]
+    assert seen == [("kim", ["a.md"])]
+    assert acl.chosen_files() is None

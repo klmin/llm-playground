@@ -30,8 +30,11 @@ def search_docs(query: str, k: int = 4) -> str:
         query: 찾을 내용을 짧은 검색어나 문장으로.
         k: 가져올 발췌 개수 (1~10).
     """
-    # 사용자는 도구 인자가 아니라 요청의 맥락(acl.acting_as)에서 온다. 모델이 바꿀 수 없다
-    hits = search(query, clamp(k), scope=acl.scope_for(acl.current_user()))
+    # 사용자와 고른 파일은 도구 인자가 아니라 요청의 맥락(acl)에서 온다. 모델이 바꿀 수 없다
+    files = acl.chosen_files()
+    hits = search(query, clamp(k), scope=acl.scope_for(acl.current_user()), files=files)
+    if not hits and files is not None:
+        return "검색 결과 없음 (사용자가 고른 파일에서만 찾았다)"
     return render(hits)
 
 

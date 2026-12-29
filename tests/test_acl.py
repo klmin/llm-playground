@@ -96,7 +96,7 @@ def scopes(monkeypatch):
     """search_docs가 받은 범위를 남긴다 (색인 없이)."""
     seen = []
 
-    def fake_search(query, k, *, scope=None):
+    def fake_search(query, k, *, scope=None, files=None):
         seen.append(scope)
         return [Hit("발췌", "data/docs/leave.md", None)]
 
@@ -112,6 +112,17 @@ def test_문서_검색_도구는_모델이_아니라_요청한_사용자의_권�
         agent.search_docs("배포")
     agent.search_docs("배포")
     assert scopes == [POLICY.scope("park"), POLICY.scope(None)]
+
+
+def test_문서_검색_도구는_고른_파일에서만_찾고_못_찾으면_그렇게_알린다(monkeypatch):
+    asked = []
+    monkeypatch.setattr(agent, "search", lambda *args, files, **_: asked.append(files) or [])
+    with acl.choosing(["a.md"]):
+        assert "고른 파일" in agent.search_docs("연차")
+        with acl.choosing(None):  # 고른 것을 모르는 안쪽(담당 에이전트)에서 전체로 넓어지지 않는다
+            agent.search_docs("연차")
+    assert agent.search_docs("연차") == "검색 결과 없음"
+    assert asked == [["a.md"], ["a.md"], None]
 
 
 def calls(*pairs) -> llm.Turn:

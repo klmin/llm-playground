@@ -88,6 +88,16 @@
   .ask button { padding: 10px 18px; border-radius: 10px; }
   #auth { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
   #auth[hidden] { display: none; }
+
+  .mine .step { margin: 4px 0 0; }
+  #scope { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; font-size: .875rem; }
+  #scope button { padding: 3px 10px; max-width: 100%; overflow-wrap: anywhere; }
+  #picker { padding: 12px max(20px, 50% - 360px); border-top: 1px solid var(--line); background: var(--panel); }
+  #picker[hidden] { display: none; }
+  #picker form { display: flex; gap: 8px; padding: 0; }
+  #picker ul { list-style: none; margin: 8px 0 0; padding: 0; max-height: 32vh; overflow-y: auto; }
+  #picker li button { width: 100%; margin: 2px 0; text-align: left; overflow-wrap: anywhere; }
+  #picker li button[aria-pressed=true] { border-color: var(--accent); background: var(--mine); }
 </style>
 </head>
 <body>
@@ -111,10 +121,20 @@
     </div>
   </section>
 </main>
+<section id="picker" aria-label="질문할 파일 고르기" hidden>
+  <form id="find" role="search">
+    <input id="words" type="search" maxlength="200" aria-label="찾을 낱말" placeholder="파일 이름이나 본문에 있는 낱말">
+    <button>찾기</button>
+    <button id="done" type="button">닫기</button>
+  </form>
+  <p id="found" class="step" role="status"></p>
+  <ul id="choices"></ul>
+</section>
 <form id="form">
   <label id="auth" hidden>토큰
     <input id="token" type="password" autocomplete="off" placeholder="uv run auth-token kim 으로 만든 값">
   </label>
+  <div id="scope"></div>
   <div class="ask">
     <textarea id="question" rows="1" maxlength="2000" required autofocus
               aria-label="질문" placeholder="질문을 입력하세요"></textarea>
@@ -147,15 +167,12 @@ function follow() {
   followed = log.scrollTop;
 }
 
-// 원본을 연다. PDF와 글은 새 탭에서 보고 나머지는 내려받는다. 새 탭에는 토큰을 실어 보낼 수 없어
-// 잠깐 쓸 주소를 먼저 받는다. 열지 못하면 이유를 담은 Error를 던진다
-async function openFile(path, page) {
+// 서버에서 읽는다. 실패하면 사람이 읽을 이유를 담은 Error를 던진다
+async function get(path) {
   const token = $("token").value.trim();
   let response;
   try {
-    response = await fetch(`/files/link?${new URLSearchParams({ path })}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    response = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
   } catch {
     throw new Error("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요.");
   }
@@ -163,8 +180,15 @@ async function openFile(path, page) {
     $("auth").hidden = false;
     throw new Error("토큰이 없거나 만료됐습니다. 토큰을 넣고 다시 누르세요.");
   }
-  const { url, view, detail } = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof detail === "string" ? detail : `열지 못했습니다 (${response.status})`);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : `실패했습니다 (${response.status})`);
+  return body;
+}
+
+// 원본을 연다. PDF와 글은 새 탭에서 보고 나머지는 내려받는다. 새 탭에는 토큰을 실어 보낼 수 없어
+// 잠깐 쓸 주소를 먼저 받는다. 열지 못하면 이유를 담은 Error를 던진다
+async function openFile(path, page) {
+  const { url, view } = await get(`/files/link?${new URLSearchParams({ path })}`);
   if (!view) location.assign(url);
   else if (!window.open(page ? `${url}#page=${page}` : url))
     throw new Error("브라우저가 새 탭을 막았습니다. 팝업을 허용하고 다시 누르세요.");
@@ -394,11 +418,89 @@ function approval({ run_id, approval_id, calls, read }, reply) {
   return box;
 }
 
+// ---- 질문할 파일 고르기: 고르면 뺄 때까지 이어지는 질문에도 함께 보낸다 ----
+
+const MAX_FILES = 20;  // 서버가 받는 만큼
+let chosen = [];       // 고른 파일의 출처 이름. 비면 전체 문서에서 찾는다
+
+const fileName = (path) => path.split("/").pop();
+
+function choose(files) {
+  chosen = files;
+  const chips = chosen.map((path) => {
+    const chip = el("button", "", `${fileName(path)} ×`);
+    chip.type = "button";
+    chip.title = path;
+    chip.ariaLabel = `${path} 빼기`;
+    chip.onclick = () => choose(chosen.filter((p) => p !== path));
+    return chip;
+  });
+  const open = el("button", "", "파일 고르기");
+  open.type = "button";
+  open.onclick = () => ($("picker").hidden ? openPicker() : closePicker());
+  $("scope").replaceChildren(open, ...(chips.length ? ["이 파일에서만 찾습니다:", ...chips] : ["전체 문서에서 찾습니다"]));
+  for (const choice of $("choices").querySelectorAll("button"))
+    choice.ariaPressed = String(chosen.includes(choice.title));
+}
+
+let listing = 0;  // 늦게 온 예전 결과가 새 결과를 덮지 않게 한다
+async function list(load, label, empty) {
+  const mine = ++listing;
+  $("choices").replaceChildren();
+  $("found").textContent = "찾는 중…";
+  let paths = [], message;
+  try {
+    paths = await load();
+    message = paths.length ? label : empty;
+  } catch (e) {
+    message = e.message;
+  }
+  if (mine !== listing) return;
+  $("found").textContent = message;
+  $("choices").replaceChildren(...paths.map((path) => {
+    const choice = el("button", "", path);
+    choice.type = "button";
+    choice.title = path;
+    choice.ariaPressed = String(chosen.includes(path));
+    choice.onclick = () => {
+      if (chosen.includes(path)) choose(chosen.filter((p) => p !== path));
+      else if (chosen.length < MAX_FILES) choose([...chosen, path]);
+      else $("found").textContent = `파일은 ${MAX_FILES}개까지 고를 수 있습니다`;
+    };
+    return el("li", "", choice);
+  }));
+}
+
+function openPicker() {
+  $("picker").hidden = false;
+  $("words").value = "";
+  $("words").focus();
+  list(async () => (await get("/uploads/files")).files.filter((f) => f.state === "done").map((f) => f.path),
+    "올린 파일", "올린 파일이 없습니다. 낱말로 찾아보세요");
+}
+
+function closePicker() {
+  $("picker").hidden = true;
+  question.focus();
+}
+
+$("find").onsubmit = (e) => {
+  e.preventDefault();
+  const q = $("words").value.trim();
+  if (q) list(async () => (await get(`/files/search?${new URLSearchParams({ q })}`)).files.map((f) => f.path),
+    "찾은 파일 (많으면 낱말을 더 넣어 좁혀 보세요)", `"${q}"이(가) 있는 파일이 없습니다`);
+};
+$("done").onclick = closePicker;
+$("picker").onkeydown = (e) => { if (e.key === "Escape") closePicker(); };
+
 function ask(text) {
   const reply = el("div", "reply");
-  log.append(el("div", "mine", text), reply);
+  const mine = el("div", "mine", text);
+  if (chosen.length) mine.append(el("p", "step", `파일: ${chosen.map(fileName).join(", ")}`));
+  log.append(mine, reply);
   followed = 0;
-  receive(run ? `/runs/${run}/messages` : "/runs", { question: text }, reply);
+  const body = { question: text, ...(chosen.length && { files: chosen }) };
+  receive(run ? `/runs/${run}/messages` : "/runs", body, reply);
 }
 
 form.onsubmit = (e) => {
@@ -422,9 +524,14 @@ $("reset").onclick = () => {
   request?.abort();
   request = run = null;
   known = new Set();
+  choose([]);
   log.replaceChildren(intro);
   busy(false);
 };
+
+// 파일 찾기·올리기 화면의 "이 파일에 묻기"로 왔으면 그 파일을 골라 둔다
+choose([...new Set(new URLSearchParams(location.search).getAll("file"))].slice(0, MAX_FILES));
+history.replaceState(null, "", "/");
 </script>
 </body>
 </html>
