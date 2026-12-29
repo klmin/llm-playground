@@ -266,3 +266,10 @@ def test_검색_서버가_없거나_실패하면_503이고_내부_내용은_알�
         assert got.status_code == 503 and "내부" not in got.text
         assert "OpenSearchException" in caplog.text
         assert "내부" not in caplog.text and "pw" not in caplog.text
+
+
+def test_서버가_뜰_때_리랭킹_모델을_미리_읽는다(monkeypatch):
+    warmed = []
+    monkeypatch.setattr(api.rerank, "warm_up", lambda: warmed.append(True))
+    with files_client():
+        assert warmed == [True]

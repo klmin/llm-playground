@@ -1,11 +1,11 @@
 """저장된 문서에서 관련 청크를 찾아 그 내용만 근거로 답한다.
 
     uv run rag-ask "연차는 며칠이야?"
-    uv run rag-ask "연차는 며칠이야?" --rerank   # 후보 20개를 cross-encoder로 다시 정렬
+    uv run rag-ask "연차는 며칠이야?" --no-rerank   # cross-encoder로 다시 정렬하지 않기 (빠름)
     uv run rag-ask "승진 조건은?" --user kim     # kim이 볼 수 있는 문서에서만 (ACL_PATH)
 
 ANSWER_CACHE가 있으면 같은 근거로 비슷한 질문에 답한 적이 있을 때 모델을 부르지 않는다
-(rag/cache.py, 끄려면 --no-cache). RERANK=1이면 --rerank 없이도 리랭킹한다(끄려면 --no-rerank).
+(rag/cache.py, 끄려면 --no-cache). 리랭킹은 기본으로 한다(끄려면 --no-rerank나 RERANK=0).
 """
 
 from __future__ import annotations

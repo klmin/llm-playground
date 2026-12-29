@@ -1,8 +1,10 @@
 """리랭킹 순서 (가짜 점수 함수로, 모델·네트워크 없음)."""
 
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -139,3 +141,51 @@ def test_동시에_불러도_모델은_한_번만_읽는다(onnx, monkeypatch):
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda _: rr.cross_encoder_scores("q", ["가"]), range(4)))
     assert len(onnx.files) == 2  # 토크나이저와 모델
+
+
+@pytest.fixture
+def unloaded(monkeypatch):
+    monkeypatch.setattr(rr, "_failed", {})
+    monkeypatch.setattr(rr, "_loaded", set())
+    monkeypatch.setenv("RERANK_MODEL", "m")
+
+
+def test_모델을_읽지_못하면_한동안_다시_해_보지_않는다(unloaded, monkeypatch, caplog):
+    tried, now, errors = [], [1000.0], [OSError("https://비밀@주소"), None]
+
+    def load(name):
+        tried.append(name)
+        if error := errors.pop(0):
+            raise error
+
+    monkeypatch.setattr(rr, "_scorer", load)
+    monkeypatch.setattr(rr.time, "monotonic", lambda: now[0])
+    assert not rr.ready() and not rr.ready() and tried == ["m"]
+    assert "RERANK=0" in caplog.text and "비밀" not in caplog.text
+    now[0] += rr.RETRY_SECONDS
+    assert rr.ready() and rr.ready() and tried == ["m", "m"]
+
+
+def test_다른_스레드가_읽는_동안에는_기다리지_않는다(unloaded, monkeypatch):
+    started, finish = Event(), Event()
+
+    def load(name):
+        started.set()
+        assert finish.wait(5)
+
+    monkeypatch.setattr(rr, "_scorer", load)
+    monkeypatch.setenv("RERANK", "1")
+    rr.warm_up()
+    assert started.wait(5)
+    assert not rr.ready()
+    finish.set()
+    for thread in threading.enumerate():
+        if thread.name == "rerank-warm-up":
+            thread.join(5)
+    assert rr.ready()
+
+
+def test_껐으면_미리_읽지_않는다(unloaded, monkeypatch):
+    monkeypatch.setattr(rr, "ready", lambda: pytest.fail("읽으면 안 된다"))
+    rr.warm_up()
+    assert not [t for t in threading.enumerate() if t.name == "rerank-warm-up"]
