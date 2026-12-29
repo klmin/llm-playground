@@ -99,6 +99,10 @@ class LLMError(RuntimeError):
     """모델이 쓸 수 있는 답을 주지 못했을 때."""
 
 
+class BillingError(LLMError):
+    """결제가 안 됐거나 지출 한도에 닿음. 기다려도 풀리지 않고, 다른 모델로도 넘기지 않는다."""
+
+
 class ModelUnavailableError(LLMError):
     """SDK가 다시 시도해도 모델을 쓸 수 없을 때(호출 한도, 서버 오류·혼잡).
 
@@ -1063,7 +1067,7 @@ def _openai_errors(model: str, provider: str | None = None) -> Iterator[None]:
     except openai.RateLimitError as e:
         # 결제가 안 됐거나 크레딧이 없어도 429로 온다. 기다려도 풀리지 않으니 따로 알린다
         if e.code in _OPENAI_BILLING_CODES or e.type in _OPENAI_BILLING_CODES:
-            raise LLMError(
+            raise BillingError(
                 f"OpenAI 결제가 활성화되지 않았거나 크레딧이 없습니다 ({e.code}). "
                 "https://platform.openai.com/settings/organization/billing 에서 확인하세요"
             ) from e
