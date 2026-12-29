@@ -161,6 +161,7 @@ def _evaluate_one(
         except llm.LLMError as e:
             verdict, reason = ERROR, str(e)
     seconds = time.monotonic() - started
+    hits = seen(read)
     return Result(
         id=item.id,
         type=item.type,
@@ -170,7 +171,8 @@ def _evaluate_one(
         verdict=verdict,
         reason=reason,
         usage=spent.summary(),
-        found=evidence_rank(item.evidence, seen(read)) is not None,
+        found=evidence_rank(item.evidence, hits) is not None,
+        read=rag_eval.shown(hits),
         queries=[s.query for s in searches],
         seconds=round(seconds, 2),
         search_seconds=round(sum(s.seconds for s in searches), 2),

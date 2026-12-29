@@ -218,3 +218,9 @@ def test_채점_수에_답을_못_낸_질문은_넣지_않는다(command, capsys
     assert "채점: 1/1개" in capsys.readouterr().out
     assert [r["verdict"] for r in saved["results"]] == ["correct", "error"]
     assert saved["summary"]["전체"]["answer_score"] == 0.5
+
+
+def test_채점에는_모델이_읽은_발췌를_준다(searched):
+    model = FakeModel(find("연차"), final("15일"))
+    (result,) = agent_eval.evaluate([LEAVE], chat=model)
+    assert result.read == [f"[{h.cited}]\n{h.text}" for h in DOCS["연차"]]
