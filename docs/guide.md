@@ -59,7 +59,7 @@
 
    `openai`의 대화와 에이전트는 Responses API로 보낸다. 새 모델은 Chat Completions에서 추론과 도구를 함께 쓰지 못한다. 대화는 OpenAI에 저장하지 않게 하고(`store=false`), 추론은 암호화된 채로 기록에 두었다가 다음 턴에 돌려준다.
 
-   `local`은 OpenAI의 Chat Completions 형식으로 보내고 주소만 다르다. Ollama의 thinking 모델(`qwen3.5`, `gemma4` 등)은 그냥 두면 생각부터 해서 CPU에서는 몇 배 느리므로 `reasoning_effort=none`으로 생각을 끄고 보낸다(`LOCAL_THINKING=true`면 켠다). 작은 모델은 도구를 부르지 않고 아는 대로 답하거나 도구 호출을 글로 써 버리기도 하니, 에이전트(`wf-agent`, `wf-graph`)에는 도구 호출을 지원하는 최근 모델을 쓴다.
+   `local`은 OpenAI의 Chat Completions 형식으로 보내고 주소만 다르다. Ollama의 thinking 모델(`qwen3.5`, `gemma4` 등)은 그냥 두면 생각부터 해서 CPU에서는 몇 배 느리므로 `reasoning_effort=none`으로 생각을 끄고 보낸다(`LOCAL_THINKING=true`면 켠다). 작은 모델은 도구를 부르지 않고 아는 대로 답하거나 도구 호출을 글로 써 버리기도 하니, 에이전트(`wf-agent`, `wf-graph`)에는 도구 호출을 지원하는 최근 모델을 쓴다. `wf-graph`와 `agent-api`는 로컬 모델이 아무것도 찾지 않고 답하면 그 답을 버리고 코드가 문서를 찾아 준다.
 
 4. (한국어 문서라면 권장) 다국어 임베딩 모델 사용
 

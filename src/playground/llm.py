@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -374,6 +375,11 @@ _FROM = "_from"  # 로컬로 넘겨 받은 모델 메시지 표시. 보낼 때�
 _ITEMS = "_items"  # OpenAI Responses가 준 출력 그대로(추론 포함). OpenAI에 돌려보낼 때만 쓴다
 
 
+def used_tools(messages: list[dict[str, Any]]) -> bool:
+    """기록에 도구 결과가 있는지 (OpenAI와 로컬의 형식)."""
+    return any(m.get("role") == _TOOL_RESULTS for m in messages)
+
+
 def _as_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Claude·Gemini 형식이 섞인 대화 기록을 OpenAI Chat Completions 형식으로 바꾼다.
 
@@ -461,6 +467,13 @@ def _gemini_as_openai(
 def _openai_call(id_: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
     arguments = json.dumps(args, ensure_ascii=False)
     return {"id": id_, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def local_call(name: str, args: dict[str, Any]) -> Turn:
+    """로컬 모델이 도구를 부른 것처럼 만든 한 턴. 모델이 부르지 않은 도구를 코드가 부를 때 쓴다."""
+    id_ = f"call_{uuid.uuid4().hex[:8]}"
+    message = {"role": "assistant", "content": None, "tool_calls": [_openai_call(id_, name, args)]}
+    return Turn("", [ToolCall(id_, name, args)], message)
 
 
 def _openai_result(id_: str, text: str, failed: bool) -> dict[str, Any]:
