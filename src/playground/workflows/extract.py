@@ -82,17 +82,18 @@ class Approval(BaseModel):
         text = (info.context or {}).get("text")
         if text is None:
             return self
-        quote = squeeze(self.quote)
-        # 문장이 틀리면 나머지는 견줄 것이 없다
-        if not in_text(quote, text):
+        found = find(self.quote, text)
+        if found is None:
+            # 문장이 틀리면 나머지는 견줄 것이 없다
             raise ValueError("quote가 원문에 없다. 원문의 문장을 그대로 옮긴다")
-        if not _APPROVAL.search(quote):
+        self.quote = found  # 모델이 띄어쓰기를 바꿨어도 원문대로 견주고 보여 준다
+        if not _APPROVAL.search(squeeze(found)):
             raise ValueError("quote에 승인이나 결재라는 말이 없다. 승인 규정이 아니면 뺀다")
         errors = []
         if not self.approvers:
             errors.append("approvers가 비었다. 승인자가 적힌 문장까지 quote에 넣는다")
         for name in self.approvers:
-            if not squeeze(name) or squeeze(name) not in quote:
+            if not has_name(name, found):
                 errors.append(f"승인자 {name!r}가 quote에 없다")
             elif _APPROVAL.fullmatch(squeeze(name)):
                 errors.append(f"{name!r}은 승인자가 아니다. 사람이나 부서의 이름을 넣는다")
@@ -101,7 +102,7 @@ class Approval(BaseModel):
             ("amount_to", self.amount_to, amounts),
             ("deadline", self.deadline, deadlines),
         ):
-            if value is not None and _only(read_all(value)) not in read_all(self.quote):
+            if value is not None and _only(read_all(value)) not in read_all(found):
                 errors.append(f"{name} {value!r}가 quote에 없다. 적힌 그대로 옮기거나 null로 둔다")
         if errors:
             raise ValueError("; ".join(errors))
@@ -172,15 +173,17 @@ def _again(
 ) -> tuple[list[Approval], list[Rejected]]:
     """틀린 항목과 다루지 않은 문장만 다시 묻는다.
 
-    맞은 것까지 다시 쓰게 하면 있던 것을 빠뜨리기도 한다.
+    맞은 것까지 다시 쓰게 하면 있던 것을 빠뜨리기도 한다. 다시 보여 주는 것도 문서에서 온 글이라
+    자료로 감싼다.
     """
     again = []
     for batch in _batches([*wrong, *skipped]):
         request = [AGAIN]
         if items := [{"item": x.item, "reason": x.reason} for x in batch if not isinstance(x, str)]:
-            request.append(f"{FIX}\n{json.dumps(items, ensure_ascii=False)}")
+            listed = json.dumps(items, ensure_ascii=False)
+            request.append(f"{FIX}\n{guardrails.fence(listed, '고칠 항목')}")
         if sentences := [f"- {x}" for x in batch if isinstance(x, str)]:
-            request.append("\n".join([FILL, *sentences]))
+            request.append(f"{FILL}\n{guardrails.fence('\n'.join(sentences), '남은 문장')}")
         again += _ask(text, "\n\n".join(request))
     fixed, rejected = check(again, text)
     # 근거 문장이 맞으면 모델이 고치는 대신 뺐어도 규정일 수 있다. 사라지지 않게 남긴다
@@ -289,6 +292,11 @@ def squeeze(text: str) -> str:
 _APPROVAL = re.compile("승인|결재|허가|허락")
 _HEADING = re.compile(r"^#+ .*$", re.MULTILINE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
+# 이름 뒤에 붙여 쓰는 말
+_AFTER_NAME = (
+    "께서|에게|에서|으로|까지|부터|이나|이며|이고|이|가|은|는|을|를|과|와|도|의|만|에|께|로|나"
+    "|승인|결재|허가|허락"
+)
 _UNITS = {"십": 10, "백": 100, "천": 1000, "만": 10**4, "억": 10**8, "조": 10**12}
 # "1억 5천만 원"은 하나의 금액이다. "1. 100만 원"의 1과 "제3조 500만 원"의 3조는 금액이 아니다
 _NUMBER = r"\d[\d,]*(?:\.\d+)?"
@@ -341,6 +349,26 @@ def _only[T](values: list[T]) -> T | None:
 
 def in_text(quote: str, text: str) -> bool:
     return bool(squeeze(quote)) and squeeze(quote) in squeeze(text)
+
+
+def find(quote: str, text: str) -> str | None:
+    """text에서 quote가 있는 곳의 글. 빈칸은 달라도 되고, 낱말 가운데서 잘렸으면 넓힌다."""
+    if not in_text(quote, text):
+        return None
+    places = [i for i, c in enumerate(text) if not c.isspace()]
+    first = squeeze(text).index(squeeze(quote))
+    start, end = places[first], places[first + len(squeeze(quote)) - 1] + 1
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    while end < len(text) and not text[end].isspace():
+        end += 1
+    return " ".join(text[start:end].split())
+
+
+def has_name(name: str, text: str) -> bool:
+    """text에 그 이름이 온전히 있는가. "부팀장"의 "팀장", "인사팀장"의 "인사팀"은 아니다."""
+    letters = r"\s?".join(map(re.escape, squeeze(name)))
+    return bool(letters) and bool(re.search(rf"(?<!\w){letters}(?:{_AFTER_NAME})*(?!\w)", text))
 
 
 def is_rule(item: dict[str, Any], text: str) -> bool:
