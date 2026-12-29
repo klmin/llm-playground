@@ -16,6 +16,12 @@
                                              → SSE: token·tool_call…, approval | answer
                                끝난 실행에 이어 묻는다(앞의 대화를 기억한다)
                                files: 이 문서들(출처 이름)에서만 찾는다. 질문마다 새로 보낸다
+    GET  /runs                 → {"runs": [{"id", "title", "updated_at"}]} 내 대화, 최근 것부터 50개
+    GET  /runs/{id}            → {"id", "title", "state", "turns", "approval"} 지난 대화를 다시 연다
+                               state: done(이어 물을 수 있다) | approval(승인을 기다린다) |
+                               running | stopped(도중에 멈춰 이을 수 없다)
+                               turns: [{"question", "answer", "files", "sources"}]
+    DELETE /runs/{id}          대화를 지운다
     GET  /                     채팅 화면(chat.html). 위의 API를 그대로 부른다
     GET  /files                파일 찾기 화면(files.html). OPENSEARCH_URL이 있어야 찾는다
     GET  /files/search?q=&type=&page=
@@ -49,7 +55,8 @@ SSE 이벤트 (event: 이름, data: JSON)
     curl -N -X POST localhost:8000/runs/<run_id>/approval -H "Content-Type: application/json" \\
          -d '{"approval_id": "<approval_id>", "decisions": [true]}'
 
-메모리 체크포인터를 쓰므로 서버를 다시 띄우면 멈춰 있던 실행은 사라진다.
+대화는 CHATS_DB(SQLite)에 남아 서버를 다시 띄워도 이어 묻고 승인할 수 있다. 지금 도는 실행은
+프로세스 안에서만 알므로 같은 CHATS_DB로 서버를 둘 띄우지 않는다.
 """
 
 from __future__ import annotations
@@ -75,7 +82,7 @@ from pydantic import BaseModel, Field, StrictBool
 from playground import auth, guardrails, llm, telemetry, tracing
 from playground.rag import acl, rerank, store, upload_worker, uploads
 from playground.rag.readers import Limits, OcrUnavailable, Unreadable
-from playground.workflows import graph_agent
+from playground.workflows import chats, graph_agent
 
 log = logging.getLogger(__name__)
 
@@ -159,8 +166,6 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     """
     make_graph = make_graph or default_graph
     running: set[str] = set()  # 지금 스트림을 돌고 있는 run_id
-    # 실행을 시작한 사용자. 체크포인터처럼 메모리에 두므로 서버를 다시 띄우면 함께 사라진다
-    owners: dict[str, auth.User] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -201,6 +206,10 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
             running.add(run_id)
             config = {"configurable": {"thread_id": run_id, "user": user}}
             try:
+                if not await asyncio.to_thread(chats.touch, run_id):
+                    # 확인한 뒤에 지운 대화. 그대로 돌면 주인 없는 기록이 남는다
+                    yield sse("error", {"message": "지운 대화입니다"})
+                    return
                 if interrupt_id is not None and await _waiting_on(config) != interrupt_id:
                     # 같은 승인을 두 번 보낸 경우. 두 번째가 다음 승인 요청에 잘못 붙지 않게 한다
                     yield sse("error", {"message": "이미 처리된 승인입니다"})
@@ -215,13 +224,9 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
                     async for event in graph_agent.events(app.state.graph, inputs, config):
                         kind = event.pop("type")
                         if kind == "approval":
-                            event = {
-                                "run_id": run_id,
-                                "approval_id": event["id"],
-                                "calls": event["calls"],
-                                "read": event["read"],
-                            }
+                            event = _approval(run_id, event)
                         yield sse(kind, event)
+                await _prune(run_id)
             except llm.LLMError as e:
                 # 우리가 만든 메시지(상한, 거절, 한도)라 그대로 보여 줘도 된다
                 yield sse("error", {"message": str(e)})
@@ -241,6 +246,23 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
             # 프록시가 모아 두지 않고 바로 흘려보내게
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    async def _prune(run_id: str) -> None:
+        # 답은 이미 나갔다. 정리하지 못해도 다음에 답할 때 다시 하므로 오류로 알리지 않는다
+        try:
+            await app.state.graph.checkpointer.aprune([run_id])
+        except NotImplementedError:  # 메모리 체크포인터
+            pass
+        except Exception as e:
+            log.warning("run %s의 예전 기록을 정리하지 못했습니다: %s", run_id, type(e).__name__)
+
+    def _approval(run_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "approval_id": event["id"],
+            "calls": event["calls"],
+            "read": event["read"],
+        }
 
     async def _unfinished(config: dict[str, Any]) -> bool:
         # next가 있으면 승인을 기다리거나 오류로 멈춘 실행이다. 여기에 질문을 넣으면 답하지 않은
@@ -374,15 +396,64 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    def owned(run_id: str, user: auth.User) -> None:
+    def owned(run_id: str, user: auth.User) -> dict[str, Any]:
         # 남의 실행은 있는지도 알리지 않는다(403이 아니라 404). 다른 검사보다 먼저 한다
-        if run_id not in owners or owners[run_id] != user:
+        chat = chats.get(run_id, user)
+        if chat is None:
             raise HTTPException(404, "없는 실행입니다")
+        return chat
+
+    def resumable(run_id: str, user: auth.User) -> None:
+        """이어 갈 수 있는 실행인지. 아니면 HTTPException"""
+        chat = owned(run_id, user)
+        if run_id in running:
+            raise HTTPException(409, "이 실행은 아직 진행 중입니다")
+        if chat["provider"] != llm.PROVIDER:
+            raise HTTPException(409, "다른 LLM으로 한 대화라 이을 수 없습니다(LLM_PROVIDER)")
+
+    @app.get("/runs")
+    def my_runs(user: auth.CurrentUser) -> dict[str, Any]:
+        return {"runs": chats.recent(user)}
+
+    @app.get("/runs/{run_id}")
+    async def open_run(run_id: str, user: auth.CurrentUser) -> dict[str, Any]:
+        chat = owned(run_id, user)
+        snapshot = await app.state.graph.aget_state({"configurable": {"thread_id": run_id}})
+        approval = None
+        if run_id in running:
+            state = "running"
+        elif snapshot.interrupts:
+            state = "approval"
+            approval = _approval(run_id, graph_agent.approval_event(snapshot.interrupts[0]))
+        elif snapshot.values and not snapshot.next:
+            state = "done"
+        else:  # 오류나 끊김으로 멈췄거나, 첫 기록을 남기기 전에 서버가 꺼졌다
+            state = "stopped"
+        return {
+            "id": run_id,
+            "title": chat["title"],
+            "state": state,
+            "turns": graph_agent.history(snapshot.values) if snapshot.values else [],
+            "approval": approval,
+        }
+
+    @app.delete("/runs/{run_id}", status_code=204)
+    async def remove_run(run_id: str, user: auth.CurrentUser) -> None:
+        owned(run_id, user)
+        if run_id in running:
+            raise HTTPException(409, "이 실행은 아직 진행 중입니다")
+        running.add(run_id)  # 지우는 사이에 이어 묻지 못하게
+        try:
+            # 기록부터 지운다. 목록을 먼저 지우고 실패하면 다시 지울 길 없는 기록이 남는다
+            await app.state.graph.checkpointer.adelete_thread(run_id)
+            await asyncio.to_thread(chats.remove, run_id)
+        finally:
+            running.discard(run_id)
 
     @app.post("/runs")
     async def start(req: RunRequest, user: auth.CurrentUser) -> StreamingResponse:
         run_id = str(uuid.uuid4())
-        owners[run_id] = user
+        await asyncio.to_thread(chats.create, run_id, user, req.question, llm.PROVIDER)
         return stream(
             run_id,
             user,
@@ -394,11 +465,9 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
     async def approve(
         run_id: str, req: ApprovalRequest, user: auth.CurrentUser
     ) -> StreamingResponse:
-        owned(run_id, user)
         # 같은 승인을 두 번 보내면 쓰기가 두 번 실행될 수 있다. 돌고 있는 실행은 받지 않는다
         # (여기서 거르고, 동시에 들어온 경우는 스트림 안에서 한 번 더 거른다)
-        if run_id in running:
-            raise HTTPException(409, "이 실행은 아직 진행 중입니다")
+        resumable(run_id, user)
         config = {"configurable": {"thread_id": run_id}}
         snapshot = await app.state.graph.aget_state(config)
         if not snapshot.values:
@@ -415,9 +484,7 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
 
     @app.post("/runs/{run_id}/messages")
     async def follow_up(run_id: str, req: RunRequest, user: auth.CurrentUser) -> StreamingResponse:
-        owned(run_id, user)
-        if run_id in running:
-            raise HTTPException(409, "이 실행은 아직 진행 중입니다")
+        resumable(run_id, user)
         config = {"configurable": {"thread_id": run_id}}
         snapshot = await app.state.graph.aget_state(config)
         if not snapshot.values:
@@ -433,8 +500,10 @@ def create_app(make_graph: GraphFactory | None = None, auth_key: Any = auth.DEFA
 
 
 async def default_graph(stack: AsyncExitStack) -> Any:
-    """문서 검색 + 티켓 MCP 서버(stdio). wf-graph와 같은 구성"""
-    return graph_agent.build(await graph_agent.default_tools(stack), stream_tokens=True)
+    """문서 검색 + 티켓 MCP 서버(stdio). wf-graph와 같은 구성. 기록은 CHATS_DB에 남긴다"""
+    checkpointer = await stack.enter_async_context(chats.Saver.from_conn_string(chats.path()))
+    tools = await graph_agent.default_tools(stack)
+    return graph_agent.build(tools, stream_tokens=True, checkpointer=checkpointer)
 
 
 def main() -> None:

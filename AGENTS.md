@@ -16,7 +16,7 @@ RAG와 AI 워크플로를 연습하는 개인 실험 저장소. 프레임워크(
 ```
 src/playground/llm.py          LLM 호출 래퍼: Claude·Gemini·OpenAI (모델·fallback·거절 처리를 한 곳에)
 src/playground/rag/            청킹 → 저장(Chroma 또는 OpenSearch) → 검색 → 답변, 문서 권한(acl.py: 사용자별 검색 범위), 파일 이벤트 증분 색인(index_events.py, index_worker.py), 파일 형식별 읽기(readers.py, 한글 문서는 hwp.py, PDF 글자 자리는 pdf.py, 시간 상한을 둔 별도 프로세스는 isolated.py), 색인 전 문서 점검(check.py), 화면에서 올린 파일(uploads.py, 주인은 homes.py, 큐로 색인은 upload_worker.py와 upload_state.py)
-src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 조율자·담당으로 나눈 멀티 에이전트, 에이전트 HTTP API(SSE)
+src/playground/workflows/      코드가 흐름을 정하는 체인(라우팅), 모델이 도구를 고르는 에이전트(SDK 루프, LangGraph), 조율자·담당으로 나눈 멀티 에이전트, 에이전트 HTTP API(SSE)와 대화 목록(chats.py)
 src/playground/telemetry.py    OpenTelemetry 분산 트레이싱 (OTLP 주소가 있을 때만 켜짐)
 src/playground/tracing.py      Langfuse 트레이싱 (키가 있을 때만 켜짐)
 src/playground/tickets/        연습용 티켓 시스템(SQLite)과 그 MCP 서버
@@ -76,6 +76,7 @@ uv run pytest
   - 고른 파일(`store.search(files=...)`, `acl.choosing`): 고르지 않은 파일이 검색 결과나 참조 따라가기로 나오는 경로, 없거나 볼 수 없는 파일을 골랐을 때 전체로 넓어지는 경로, 승인 뒤나 담당 에이전트에서 고른 파일이 풀리는 경로, 모델이 도구 인자로 바꿀 수 있는 경로
   - OpenSearch(`rag/opensearch.py`): 권한 조건(`where`)을 빼먹거나 찾은 뒤에 거르는 경로, 매핑을 바꿨는데 `VERSION`을 올리지 않은 것, 오류·로그에 접속 주소의 비밀번호나 본문이 나오는 경로, Chroma와 동작이 달라지는 것(`tests/test_store.py`는 둘 다에서 돈다)
   - 인증(`auth.py`, `agent-api`, `jobs-api`): 토큰 검사를 건너뛰는 경로(alg 혼동, exp·sub 누락), 사용자를 요청 본문·Kafka 메시지·도구 인자에서 받는 경로, 남의 실행·작업을 보거나 승인·이어 묻는 경로, 남의 것인지에 따라 응답이 달라 있는지 알 수 있는 경로, 인증 없이 이 PC 밖에 여는 경로
+  - 대화 기록(`workflows/chats.py`, `api.py`의 `/runs`): 남의 대화가 목록·열기·지우기에 나오는 경로, 지운 대화의 체크포인트가 남거나 되살아나는 경로, 지난 대화의 답을 HTML로 그리는 경로, 이벤트 루프에서 `CHATS_DB`에 바로 써서 체크포인터와 서로 막는 경로, 다른 LLM 회사의 형식으로 남은 기록을 이어 보내는 경로
   - 답 캐시(`rag/cache.py`, `ask._cached_answer`): 근거(발췌 내용·출처·권한 범위의 결과)가 다른데 답을 다시 쓰는 경로, 저장한 답과 돌려주는 발췌 순서가 어긋나 인용 번호가 틀리는 경로, 모델·시스템 프롬프트가 바뀌었는데 예전 답을 쓰는 경로, 실패·찾지 못함을 캐시하는 경로
   - 파일 읽기(`rag/readers.py`, `rag/hwp.py`, `rag/pdf.py`): 깨진·암호 걸린 파일 하나가 색인 전체를 멈추는 경로, 읽지 못하게 바뀐 파일의 옛 내용이 색인에 남는 경로, 쪽 번호가 실제 쪽과 어긋나는 경로(쪽을 넘는 청크의 시작·끝 쪽, `PAGED_CHUNKING`을 올리지 않아 옛 방식 청크가 남는 경로), 형식을 확장자 대소문자·링크 대상 이름으로 잘못 고르는 경로, 상한(크기·쪽 수·풀었을 때 크기·글자 수)을 보기 전에 파일 전체를 읽거나 푸는 경로, HWP 레코드의 크기·깊이를 믿고 범위 밖을 읽거나 표 칸·캡션·머리말을 본문과 섞는 경로, PDF 머리글·바닥글 제거가 가장자리가 아닌 본문 줄이나 한 번만 나온 줄을 지우는 경로, 제목 알아보기(`find_title`·`mark_title`)가 제목이 아닌 본문 줄을 지우거나 머리글·개체 안의 글·뒤쪽 큰 글자를 제목으로 다는 경로, 글자 모양 번호·레코드 길이를 믿고 범위 밖을 읽는 경로, 띄어쓰기를 뺀 참조 찾기가 다른 제목 안을 잘못 맞히는 경로, PDF 줄 만들기(`rag/pdf.py`)가 그린 글자를 잃거나 다른 단·칸의 글을 섞는 경로, 글자 사이 좁은 간격(kerning)을 띄어쓰기로 보거나 낱말 사이·문단 끝의 줄바꿈을 붙이는 경로, pdfminer가 스트림을 상한(`_Stream`) 없이 푸는 경로, 색인이 `isolated.read`를 거치지 않고 파싱하는 경로, 끊긴 파싱의 늦은 답을 다음 파일의 답으로 읽는 경로(`rag/isolated.py`), 자식 프로세스를 띄우지 못한 것을 읽을 수 없는 파일로 보고 색인을 지우는 경로
   - 문서 점검(`rag/check.py`): `--show` 없이 문서의 글이 나오거나 요약에 파일 이름·글이 섞이는 경로, 다른 자리끼리 대조해 맞는 띄어쓰기를 틀렸다고(또는 거꾸로) 세는 경로, 색인·네트워크를 건드리는 경로
