@@ -303,7 +303,7 @@ _NUMBER = r"\d[\d,]*(?:\.\d+)?"
 _WON = re.compile(
     rf"(?<![\d.,제])(?<!제\s)((?:{_NUMBER}\s?[십백천만억조]+\s?)*{_NUMBER}(?:\s?[십백천만억조]+)?)\s?원"
 )
-_DAYS = re.compile(r"(\d+)\s?(영업일|일|주일?)\s?전")
+_DAYS = re.compile(r"(?<![\d.,])(\d+)\s?(영업일|일|주일?)\s?전")
 
 
 def amounts(text: str) -> list[int]:

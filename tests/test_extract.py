@@ -161,7 +161,7 @@ def test_적힌_금액을_원으로_바꾼다(text, expected):
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("2주 전", "14일 전"), ("출발 3 일 전까지", "3일 전"), ("결제 전", None)]
+    [("2주 전", "14일 전"), ("출발 3 일 전까지", "3일 전"), ("결제 전", None), ("1.5일 전", None)]
     + [("5영업일 전", "5영업일 전")],  # 주말이 끼면 5일 전과 다르다
 )
 def test_적힌_기한을_날수로_바꾼다(text, expected):
@@ -405,9 +405,9 @@ def test_답의_순서가_점수를_바꾸지_않는다():
         assert (s.missed, s.extra, s.wrong) == ([], [], [])
 
 
-@pytest.mark.parametrize("name", ["부팀장", "팀장 대리", "팀"])
-def test_다른_직책은_승인자가_틀린_것이다(name):
-    s = extract_eval.score(RULES[:1], [{**SMALL, "approvers": [name]}])
+@pytest.mark.parametrize("names", [["부팀장"], ["팀장 대리"], ["팀"], [], None, 1])
+def test_다른_직책이나_목록이_아닌_것은_승인자가_틀린_것이다(names):
+    s = extract_eval.score(RULES[:1], [{**SMALL, "approvers": names}])
     assert [w["fields"] for w in s.wrong] == [["approvers"]]
 
 

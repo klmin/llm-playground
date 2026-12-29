@@ -123,7 +123,8 @@ def _same_sentence(rule: Rule, item: dict[str, Any]) -> bool:
 
 
 def _wrong_fields(rule: Rule, item: dict[str, Any]) -> list[str]:
-    names = {_person(str(n)) for n in item.get("approvers") or []}
+    given = item.get("approvers")  # 처음 답은 형식이 틀릴 수도 있다
+    names = {_person(str(n)) for n in (given if isinstance(given, list) else [given])}
     needed = {_person(n) for n in rule.approvers}
     ok = {
         "approvers": needed <= names <= needed | {_person(n) for n in rule.also},
