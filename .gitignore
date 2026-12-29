@@ -24,6 +24,7 @@ uploads/
 .shop.db
 .jobs.db*
 .checkpoints.db*
+.chats.db*
 .index.db*
 .answer-cache.db*
 

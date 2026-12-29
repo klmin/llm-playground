@@ -78,3 +78,9 @@ def no_opensearch(monkeypatch):
 def no_acl(monkeypatch):
     """.env에 ACL_PATH가 있어도 테스트는 권한 검사 없이 시작한다 (필요한 테스트만 켠다)."""
     monkeypatch.delenv("ACL_PATH", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def temp_chats(monkeypatch, tmp_path):
+    """테스트가 실제 대화 목록에 쓰지 않게 한다."""
+    monkeypatch.setenv("CHATS_DB", str(tmp_path / "chats.db"))

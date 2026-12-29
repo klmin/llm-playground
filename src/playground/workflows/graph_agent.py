@@ -125,7 +125,8 @@ class State(TypedDict):
     # 보내는데, 질문 경계에서 잘라야 도구 호출과 결과(그리고 thinking 서명)가 갈라지지 않는다
     starts: Annotated[list[int], operator.add]
     question: str  # 지금 질문 (요약할 때 질문·답 짝을 만든다)
-    # 답이 나온 질문마다 {"n": 질문 번호(starts의 위치), "q", "a"}. 요약할 재료
+    # 답이 나온 질문마다 {"n": 질문 번호(starts의 위치), "q", "a", "files", "sources"}.
+    # 요약할 재료이고, 지난 대화를 다시 열 때 보여 준다(history)
     qa: Annotated[list[dict[str, Any]], operator.add]
     summary: str  # 기록 창 밖으로 밀려난 질문들의 요약
     summarized: int  # 이 번호 앞의 질문은 summary에 접혀 있다
@@ -258,7 +259,7 @@ def build(
         }
         if not turn.tool_calls:  # 이 질문의 답이 나왔다. 나중에 요약할 재료로 남긴다
             number = len(state.get("starts") or [0]) - 1
-            changes["qa"] = [{"n": number, "q": state.get("question", ""), "a": answer}]
+            changes["qa"] = [{"n": number, "a": answer, **_asked(state)}]
         return changes
 
     def approve(state: State) -> dict[str, Any]:
@@ -371,6 +372,27 @@ def _all_sources(reads: list[dict[str, Any]]) -> list[str]:
     for r in reads:
         found += [*(r.get("sources") or []), *_all_sources(r.get("via") or [])]
     return list(dict.fromkeys(found))
+
+
+def _asked(state: State) -> dict[str, Any]:
+    """지금 질문과, 고른 파일, 지금까지 읽은 문서"""
+    return {
+        "q": state.get("question", ""),
+        "files": state.get("files"),
+        "sources": _all_sources(state.get("reads") or []),
+    }
+
+
+def history(state: State) -> list[dict[str, Any]]:
+    """대화의 질문들 {"question", "answer", "files", "sources"}. 답이 없는 질문은 answer가 None"""
+    asked = list(state.get("qa") or [])
+    # 답이 나오면 qa에 남는다. 마지막 질문이 거기에 없으면 승인을 기다리거나 도중에 멈춘 것이다
+    if not asked or asked[-1]["n"] != len(state.get("starts") or [0]) - 1:
+        asked.append({"a": None, **_asked(state)})
+    return [
+        {"question": x["q"], "answer": x["a"], "files": x["files"], "sources": x["sources"]}
+        for x in asked
+    ]
 
 
 def initial_state(question: str, files: list[str] | None = None) -> State:

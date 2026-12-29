@@ -92,6 +92,15 @@
   .mine .step { margin: 4px 0 0; }
   #scope { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; font-size: .875rem; }
   #scope button { padding: 3px 10px; max-width: 100%; overflow-wrap: anywhere; }
+  #chats { border-block: 1px solid var(--line); padding: 8px max(20px, 50% - 360px); background: var(--panel); }
+  #chats[hidden] { display: none; }
+  #chats ul { list-style: none; margin: 0; padding: 0; max-height: 40vh; overflow-y: auto; }
+  #chats li { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+  #chats li button:first-child { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; }
+  #chats li button[aria-current] { border-color: var(--accent); background: var(--mine); }
+  #chats time { display: block; color: var(--muted); font-size: .8rem; }
+  header > div { display: flex; gap: 8px; }
+  header { flex-wrap: wrap; gap: 8px 16px; white-space: nowrap; }
   #picker { padding: 12px max(20px, 50% - 360px); border-top: 1px solid var(--line); background: var(--panel); }
   #picker[hidden] { display: none; }
   #picker form { display: flex; gap: 8px; padding: 0; }
@@ -107,8 +116,15 @@
     <a href="/files">파일 찾기</a>
     <a href="/uploads">파일 올리기</a>
   </nav>
-  <button id="reset" type="button">새 대화</button>
+  <div>
+    <button id="past" type="button" aria-expanded="false" aria-controls="chats">지난 대화</button>
+    <button id="reset" type="button">새 대화</button>
+  </div>
 </header>
+<section id="chats" aria-label="지난 대화" hidden>
+  <p id="chatsStatus" class="step" role="status"></p>
+  <ul id="chatList"></ul>
+</section>
 <main id="log">
   <section id="intro">
     <h1>무엇이 궁금하세요?</h1>
@@ -168,11 +184,11 @@ function follow() {
 }
 
 // 서버에서 읽는다. 실패하면 사람이 읽을 이유를 담은 Error를 던진다
-async function get(path) {
+async function get(path, method = "GET") {
   const token = $("token").value.trim();
   let response;
   try {
-    response = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    response = await fetch(path, { method, headers: token ? { Authorization: `Bearer ${token}` } : {} });
   } catch {
     throw new Error("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요.");
   }
@@ -180,6 +196,7 @@ async function get(path) {
     $("auth").hidden = false;
     throw new Error("토큰이 없거나 만료됐습니다. 토큰을 넣고 다시 누르세요.");
   }
+  if (response.status === 204) return null;
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : `실패했습니다 (${response.status})`);
   return body;
@@ -300,6 +317,26 @@ const args = (values) => Object.entries(values)
   .map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
   .join(", ");
 
+// 이어 물을 대화. 주소에도 남겨 새로고침해도 이 대화를 다시 연다
+function follows(id) {
+  run = id;
+  history.replaceState(null, "", id ? `/?${new URLSearchParams({ run: id })}` : "/");
+}
+
+// 도구가 읽은 문서를 알아 둔다. 문서 본문이 출처 표시를 흉내 낼 수 있어 파일 이름 같지 않은 것
+// (빈 글, 낱말)은 버린다
+function learn(sources) {
+  const files = sources.filter((s) => /[^\s/]\.[a-z]\w*( p\.\d+(-\d+)?)?$/i.test(s));
+  for (const source of files) known.add(source);
+  return files;
+}
+
+// 답이 출처를 적지 않았거나 다르게 적었으면 읽은 문서를 따로 보여 준다
+function unlinked(answer, sources) {
+  if (!sources.length || answer.querySelector(".open")) return "";
+  return el("p", "step", "찾아본 문서: ", ...sources.flatMap((s, i) => (i ? [", ", link(s)] : [link(s)])));
+}
+
 function busy(on) {
   $("send").disabled = question.disabled = on;
   for (const button of intro.querySelectorAll("button")) button.disabled = on;
@@ -332,7 +369,8 @@ async function receive(path, body, reply) {
         fail("토큰이 없거나 만료됐습니다. 아래에 토큰을 넣고 다시 물어보세요.");
       } else {
         const { detail } = await response.json().catch(() => ({}));
-        run = null;
+        if (mine.signal.aborted) return true;
+        follows(null);
         fail(`${typeof detail === "string" ? detail : `요청이 실패했습니다 (${response.status})`}. 다음 질문은 새 대화로 시작합니다.`);
       }
       return response.status !== 401;
@@ -340,7 +378,7 @@ async function receive(path, body, reply) {
     for await (const [kind, data] of events(response.body)) {
       if (mine.signal.aborted) break;
       if (kind === "run") {
-        run = data.run_id;
+        follows(data.run_id);
       } else if (kind === "token") {
         draft ??= put(el("div", "answer"));
         draft.raw = (draft.raw ?? "") + data.text;
@@ -350,32 +388,26 @@ async function receive(path, body, reply) {
         draft = null;  // 도구를 부르기 전에 쓴 글은 그대로 두고, 다음 글은 새로 쓴다
         put(el("p", "step", step(data)));
       } else if (kind === "sources") {
-        // 문서 본문이 출처 표시를 흉내 낼 수 있다. 파일 이름 같지 않은 것(빈 글, 낱말)은 버린다
-        for (const source of data.sources.filter((s) => /[^\s/]\.[a-z]\w*( p\.\d+(-\d+)?)?$/i.test(s))) {
-          known.add(source);
-          read.add(source);
-        }
+        for (const source of learn(data.sources)) read.add(source);
       } else if (kind === "answer") {
         ended = true;
         draft ??= put(el("div", "answer"));
         draft.replaceChildren(...markdown(data.text));
-        // 답이 출처를 적지 않았거나 다르게 적었으면 읽은 문서를 따로 보여 준다
-        if (read.size && !draft.querySelector(".open"))
-          put(el("p", "step", "찾아본 문서: ", ...[...read].flatMap((s, i) => (i ? [", ", link(s)] : [link(s)]))));
+        put(unlinked(draft, [...read]));
         follow();
       } else if (kind === "approval") {
         ended = asked = true;
         put(approval(data, reply));
       } else if (kind === "error") {
         ended = true;
-        run = null;  // 오류로 멈춘 실행에는 이어 물을 수 없다
+        follows(null);  // 오류로 멈춘 실행에는 이어 물을 수 없다
         fail(`${data.message}. 다음 질문은 새 대화로 시작합니다.`);
       }
     }
     if (!ended && !mine.signal.aborted) throw new Error("끊김");
   } catch (e) {
     if (mine.signal.aborted) return true;
-    run = null;
+    follows(null);
     fail("서버와 연결이 끊겼습니다. agent-api가 켜져 있는지 확인하세요. 다음 질문은 새 대화로 시작합니다.");
   } finally {
     waiting.remove();
@@ -493,15 +525,95 @@ $("find").onsubmit = (e) => {
 $("done").onclick = closePicker;
 $("picker").onkeydown = (e) => { if (e.key === "Escape") closePicker(); };
 
-function ask(text) {
+// 질문을 그리고, 답을 그릴 자리를 돌려준다
+function bubble(text, files) {
   const reply = el("div", "reply");
   const mine = el("div", "mine", text);
-  if (chosen.length) mine.append(el("p", "step", `파일: ${chosen.map(fileName).join(", ")}`));
+  if (files.length) mine.append(el("p", "step", `파일: ${files.map(fileName).join(", ")}`));
   log.append(mine, reply);
   followed = 0;
+  return reply;
+}
+
+function ask(text) {
+  const reply = bubble(text, chosen);
   const body = { question: text, ...(chosen.length && { files: chosen }) };
   receive(run ? `/runs/${run}/messages` : "/runs", body, reply);
 }
+
+// ---- 지난 대화 ----
+
+function clear() {
+  request?.abort();
+  request = null;
+  known = new Set();
+  follows(null);
+  choose([]);
+  log.replaceChildren();
+  busy(false);
+}
+
+let opening = 0;  // 늦게 온 예전 응답이 그새 연 대화를 덮지 않게 한다
+async function openChat(id) {
+  const mine = ++opening;
+  const chat = await get(`/runs/${encodeURIComponent(id)}`);
+  if (mine !== opening) return;
+  clear();
+  let reply;
+  for (const { question: text, answer, files, sources } of chat.turns) {
+    reply = bubble(text, files ?? []);
+    const read = learn(sources);
+    if (answer === null) continue;
+    const drawn = el("div", "answer", ...markdown(answer));
+    reply.append(drawn, unlinked(drawn, read));
+  }
+  choose(chat.turns.at(-1)?.files ?? []);  // 마지막에 고른 파일로 이어 묻는다
+  if (chat.state === "done" || chat.state === "approval") follows(id);
+  else log.append(el("p", "step", chat.state === "running"
+    ? "아직 답하고 있습니다. 잠시 뒤 다시 여세요. 지금 물으면 새 대화로 시작합니다."
+    : "답하다가 멈춘 대화입니다. 다음 질문은 새 대화로 시작합니다."));
+  if (chat.approval) {
+    reply.append(approval(chat.approval, reply));
+    busy(true);
+  }
+  log.scrollTop = followed = log.scrollHeight;
+}
+
+function showChats(on) {
+  $("chats").hidden = !on;
+  $("past").ariaExpanded = String(on);
+  if (on) listChats();
+}
+
+async function listChats() {
+  const say = (text) => { $("chatsStatus").textContent = text; };
+  $("chatList").replaceChildren();
+  say("불러오는 중…");
+  try {
+    const { runs } = await get("/runs");
+    say(runs.length ? "" : "지난 대화가 없습니다");
+    $("chatList").replaceChildren(...runs.map(({ id, title, updated_at }) => {
+      const open = el("button", "", title, el("time", "", new Date(updated_at * 1000).toLocaleString("ko-KR")));
+      open.type = "button";
+      if (id === run) open.ariaCurrent = "true";
+      open.onclick = () => openChat(id).then(() => showChats(false), (e) => say(e.message));
+      const remove = el("button", "", "지우기");
+      remove.type = "button";
+      remove.ariaLabel = `${title} 지우기`;
+      remove.onclick = async () => {
+        if (!confirm(`"${title}" 대화를 지울까요? 되돌릴 수 없습니다.`)) return;
+        try { await get(`/runs/${id}`, "DELETE"); } catch (e) { return say(e.message); }
+        if (id === run) $("reset").onclick();
+        listChats();
+      };
+      return el("li", "", open, remove);
+    }));
+  } catch (e) {
+    say(e.message);
+  }
+}
+
+$("past").onclick = () => showChats($("chats").hidden);
 
 form.onsubmit = (e) => {
   e.preventDefault();
@@ -521,17 +633,19 @@ question.onkeydown = (e) => {
 intro.onclick = (e) => { if (e.target.matches("button")) ask(e.target.textContent); };
 
 $("reset").onclick = () => {
-  request?.abort();
-  request = run = null;
-  known = new Set();
-  choose([]);
-  log.replaceChildren(intro);
-  busy(false);
+  opening++;
+  clear();
+  log.append(intro);
 };
 
 // 파일 찾기·올리기 화면의 "이 파일에 묻기"로 왔으면 그 파일을 골라 둔다
-choose([...new Set(new URLSearchParams(location.search).getAll("file"))].slice(0, MAX_FILES));
-history.replaceState(null, "", "/");
+const params = new URLSearchParams(location.search);
+choose([...new Set(params.getAll("file"))].slice(0, MAX_FILES));
+if (params.has("run")) openChat(params.get("run")).catch((e) => {
+  log.append(el("p", "error", `지난 대화를 열지 못했습니다. ${e.message}`));
+  if (!$("auth").hidden) showChats(true);  // 토큰을 넣고 목록에서 다시 열게
+});
+else follows(null);
 </script>
 </body>
 </html>
