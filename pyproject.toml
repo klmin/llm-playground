@@ -23,6 +23,7 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.51b0",
     "opentelemetry-sdk>=1.30",
     "pdfminer.six>=20260107",
+    "pydantic>=2",
     "pyjwt>=2.8",
     "python-docx>=1.1",
     "python-dotenv>=1.0",
@@ -62,6 +63,8 @@ shop-eval = "playground.shop.eval:main"
 injection-eval = "playground.workflows.injection_eval:main"
 agent-eval = "playground.workflows.agent_eval:main"
 summary-eval = "playground.workflows.summary_eval:main"
+wf-extract = "playground.workflows.extract:main"
+extract-eval = "playground.workflows.extract_eval:main"
 
 [dependency-groups]
 dev = [

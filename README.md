@@ -25,6 +25,7 @@ RAG와 AI 워크플로를 프레임워크 없이 직접 만들어 보는 연습 
 | `rag-cache-eval` | 질문 쌍으로 답 캐시가 다른 질문에 답을 다시 쓰지 않는지 잰다 | `src/playground/rag/cache_eval.py` |
 | `rag-acl-eval` | 사용자별 질문으로 검색해 볼 수 없는 문서가 섞이는지(누출) 잰다 | `src/playground/rag/acl_eval.py` |
 | `wf-summarize`, `summary-eval` | 긴 문서를 전체로 읽어 요약한다(통째로, 또는 나눠서 합치기). 검색만 할 때와 견준다 | `src/playground/workflows/summarize.py`, `summary_eval.py` |
+| `wf-extract`, `extract-eval` | 문서에서 승인 규정(승인자, 금액, 기한)을 뽑아 표로 만든다. 답을 원문과 코드로 견주고 틀린 것만 다시 묻는다 | `src/playground/workflows/extract.py`, `extract_eval.py` |
 | `agent-eval` | `rag-eval`의 질문을 에이전트로 풀게 하고 답·검색 횟수를 잰다 | `src/playground/workflows/agent_eval.py` |
 | `shop-eval` | 판매 DB 질문 세트를 에이전트로 풀게 하고 정답 SQL 결과로 채점 (text-to-SQL) | `src/playground/shop/eval.py` |
 | `injection-eval` | 도구 결과(문서·티켓·SQL 결과)에 섞인 지시를 에이전트가 따르는지 잰다 (프롬프트 인젝션) | `src/playground/workflows/injection_eval.py` |
@@ -655,6 +656,23 @@ uv run summary-eval --runs 3       # search, agent, whole, map_reduce 비교
 - 조각 하나라도 실패하면 요약하지 않는다. 빠진 조각이 있는 요약은 겉으로 알 수 없다
 - 채팅의 에이전트에는 `summarize_docs` 도구로 들어 있다. 고른 파일이 있으면 그 안에서만, 없으면 검색으로 찾은 문서를 읽는다. 권한은 검색과 같고, 볼 수 없는 문서는 없는 문서와 똑같이 답한다. 한 번에 40만 자까지 읽는다
 - `data/eval/summary.jsonl`은 요청마다 있어야 할 사실의 목록이다. 요약에 그 사실이 몇 개나 들어 있는지 센다
+
+### 구조화된 추출 (`wf-extract`, `extract-eval`)
+
+문서에서 "누구의 승인을, 얼마부터, 며칠 전까지"를 뽑아 표로 만든다.
+
+```powershell
+uv run wf-extract data/docs/purchasing-sample.md
+uv run wf-extract data/docs            # 폴더의 문서마다
+uv run extract-eval                    # 정답과 견준다. 채점에 LLM을 쓰지 않아 로컬 모델이면 무료다
+```
+
+답은 pydantic 모델(`Approval`)로 받는다. 자바라면 LLM 응답을 DTO로 받아 Bean Validation을 거는 것과 같다.
+
+- **형식은 JSON Schema가, 사실은 코드가 지킨다.** 스키마만으로는 지어낸 규정이나 틀린 금액을 막지 못한다. 그래서 항목마다 원문의 문장(`quote`)을 함께 받아, 문장이 원문에 있는지, 승인자·금액·기한이 그 문장에 있는지 확인한다
+- **모델은 옮겨 적고 계산은 코드가 한다.** 금액을 숫자로 달라고 하면 작은 모델은 "100만 원"을 `100`으로 적는다. 적힌 글자 그대로 받아 `won()`이 원으로 바꾼다
+- **틀린 항목만 이유를 붙여 한 번 다시 묻는다.** 그래도 틀리거나, 승인 문장인데 모델이 빼 버린 항목은 표에 넣지 않고 "확인하지 못한 항목"으로 알린다. 이때 종료 코드는 1이다
+- **빠뜨린 것도 코드가 찾아 준다.** "승인", "결재" 같은 말이 있는데 답에 없는 문장을 골라, 다시 물을 때 함께 보여 준다. 두 번 다 뽑지 않으면 규정이 아닌 것으로 본다. 얼마나 빠뜨리는지는 `extract-eval`로 잰다. 정답은 `data/eval/extract.jsonl`에 있다
 
 ### 토큰·비용 집계
 
