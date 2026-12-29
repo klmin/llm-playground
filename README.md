@@ -13,16 +13,20 @@
 ## 구조
 
 ```mermaid
-flowchart LR
-    user([사용자]) -->|"질문, 승인 (SSE)"| api[agent-api<br/>FastAPI]
-    user -->|오래 걸리는 작업| jobs[jobs-api] --> kafka[[Kafka]] --> worker[jobs-worker]
-    api --> agent[에이전트<br/>LangGraph]
+flowchart TB
+    user([사용자])
+    user -->|질문과 승인| api[agent-api]
+    user -->|오래 걸리는 작업| jobs[jobs-api]
+    api -->|올린 파일| kafka[[Kafka]]
+    jobs --> kafka
+    kafka --> worker[jobs-worker]
+    kafka --> indexer[색인 작업자]
+    api --> agent[LangGraph 에이전트]
     worker --> agent
-    agent --> llm[Claude · OpenAI<br/>Gemini · 로컬 모델]
-    agent -->|사용자 권한 안에서만| search[(OpenSearch<br/>벡터 + 키워드 + 리랭킹)]
-    agent -->|MCP| tools[티켓 · 판매 DB]
-    api -->|파일 올리기, 아웃박스| kafka
-    kafka --> indexer[색인 작업자] --> search
+    agent -->|MCP| tools[티켓, 판매 DB]
+    agent --> llm[Claude, OpenAI, Gemini, 로컬]
+    agent -->|사용자 권한 안에서| search[(OpenSearch)]
+    indexer --> search
 ```
 
 ## 재 보고 고친 것
