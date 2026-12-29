@@ -143,14 +143,13 @@ def extract(text: str) -> Extraction:
     for part in split_text(text, LOCAL_SIZE if llm.PROVIDER == "local" else PART_SIZE, OVERLAP):
         raw = _ask(part)
         approvals, rejected = check(raw, part)
+        _add(result.approvals, approvals)
         skipped = uncovered(raw, part)
         if rejected or skipped:
             fixed, rejected = _again(rejected, skipped, part)
-            approvals += fixed
+            _add(result.approvals, fixed)
         result.raw += raw
-        result.approvals += approvals
         result.rejected += rejected
-    result.approvals = _unique(result.approvals)
     return result
 
 
@@ -242,15 +241,24 @@ def _ask(text: str, request: str = "승인 규정을 모두 뽑아줘.") -> list
         raise llm.LLMError(f"모델의 답이 정한 형식이 아닙니다: {e}") from e
 
 
-def _unique(approvals: Sequence[Approval]) -> list[Approval]:
-    """문장이 겹치고 값이 같으면 같은 규정이다. 조각이 겹치는 곳과 다시 물은 답에서 두 번 나온다."""
-    kept: list[Approval] = []
-    for a in approvals:
-        if not any(
-            _values(a) == _values(b) and overlaps(a.model_dump(), b.model_dump()) for b in kept
-        ):
+def _add(kept: list[Approval], new: Sequence[Approval]) -> None:
+    """앞의 답에 없던 것만 더한다. 조각이 겹치는 곳과 다시 물은 답에 같은 규정이 또 나온다."""
+    before = list(kept)
+    for a in new:
+        # 한 답 안에서는 모델이 나눠 적은 것을 따르고, 똑같은 항목만 뺀다
+        if a not in kept and not any(_same_rule(a, b) for b in before):
             kept.append(a)
-    return kept
+
+
+def _same_rule(a: Approval, b: Approval) -> bool:
+    """값이 같고 같은 문장에서 나왔는가. 할 일은 같은 규정도 답마다 다르게 적어 견주지 않는다.
+
+    겹치는 글에 승인 문장이 둘 이상이면 어느 문장의 규정인지 몰라, 할 일까지 같아야 한다.
+    """
+    if _values(a) != _values(b) or not overlaps(a.model_dump(), b.model_dump()):
+        return False
+    shared = min(a.quote, b.quote, key=lambda quote: len(squeeze(quote)))
+    return squeeze(a.task) == squeeze(b.task) or len(uncovered([], shared)) == 1
 
 
 def _values(a: Approval) -> tuple[Any, ...]:
@@ -293,21 +301,23 @@ def _number(text: str) -> int:
     return round(total + section + digits)
 
 
-def deadlines(text: str) -> list[int]:
-    """글에 적힌 기한들(며칠 전). "2주 전" → [14]"""
+def deadlines(text: str) -> list[str]:
+    """글에 적힌 기한들. "2주 전" → ["14일 전"]. 영업일은 날수로 바꿀 수 없어 그대로 둔다."""
     found = _DAYS.findall(squeeze(text))
-    return [int(n) * (7 if unit.startswith("주") else 1) for n, unit in found]
+    return [
+        f"{int(n) * 7}일 전" if unit.startswith("주") else f"{int(n)}{unit} 전" for n, unit in found
+    ]
 
 
 def won(text: str) -> int | None:
     return _only(amounts(text))
 
 
-def days(text: str) -> int | None:
+def days(text: str) -> str | None:
     return _only(deadlines(text))
 
 
-def _only(values: list[int]) -> int | None:
+def _only[T](values: list[T]) -> T | None:
     """하나일 때만 그 값. 둘 이상이면 어느 것인지 알 수 없다."""
     return values[0] if len(values) == 1 else None
 
@@ -344,7 +354,7 @@ def _amount(a: Approval) -> str:
 
 
 def _deadline(a: Approval) -> str:
-    return "-" if a.deadline is None else f"{days(a.deadline)}일 전"
+    return (days(a.deadline) if a.deadline else None) or "-"
 
 
 def _extract_file(path: Path) -> Extraction:

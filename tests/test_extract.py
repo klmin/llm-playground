@@ -111,13 +111,21 @@ def test_적힌_금액을_원으로_바꾼다(text, expected):
     assert extract.won(text) == expected
 
 
-def test_적힌_기한을_날수로_바꾼다():
-    assert [extract.days(t) for t in ("2주 전", "출발 3 일 전까지", "5영업일 전", "결제 전")] == [
-        14,
-        3,
-        5,
-        None,
-    ]
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("2주 전", "14일 전"), ("출발 3 일 전까지", "3일 전"), ("결제 전", None)]
+    + [("5영업일 전", "5영업일 전")],  # 주말이 끼면 5일 전과 다르다
+)
+def test_적힌_기한을_날수로_바꾼다(text, expected):
+    assert extract.days(text) == expected
+
+
+def test_영업일을_일로_바꿔_적으면_거른다():
+    text = "행사는 5영업일 전까지 팀장 승인을 받는다."
+    good, bad = (item(text, "팀장", deadline=d) for d in ("5영업일 전", "5일 전"))
+    approvals, rejected = extract.check([good, bad], text)
+    assert extract._deadline(approvals[0]) == "5영업일 전"
+    assert [r.item for r in rejected] == [bad]
 
 
 def test_모두_맞으면_다시_묻지_않는다(model):
@@ -167,9 +175,14 @@ def test_로컬_모델에는_다시_물을_것도_나눠_보낸다(model, monkey
 
 
 def test_다시_물은_답에_같은_규정이_또_나오면_하나로_친다(model):
-    again = {**TRIP, "quote": "출발 2주 전까지 신청하고 팀장 승인을 받는다.", "deadline": "2 주 전"}
+    again = {
+        **TRIP,
+        "task": "출장 신청",
+        "quote": "출발 2주 전까지 신청하고 팀장 승인을 받는다.",
+        "deadline": "2 주 전",
+    }
     other = {**SMALL, "amount_to": None}  # 값이 다르면 합치지 않는다
-    model.answers = [[SMALL, TRIP], [again, other, MIDDLE]]
+    model.answers = [[SMALL, SMALL, TRIP], [again, other, MIDDLE]]
     found = extract.extract(TEXT).approvals
     assert [(a.quote, a.amount_to) for a in found] == [
         (x["quote"], x["amount_to"]) for x in (SMALL, TRIP, other, MIDDLE)
@@ -178,11 +191,21 @@ def test_다시_물은_답에_같은_규정이_또_나오면_하나로_친다(mo
 
 def test_승인자가_같아도_다른_문장이면_다른_규정이다(model):
     rules = [item(f"{name}은 팀장 승인을 받는다.", "팀장") for name in ("재택", "교육")]
-    model.answers = [rules]
+    model.answers = [rules[:1], rules[1:]]
     assert (
         len(extract.extract("재택은 팀장 승인을 받는다.\n교육은 팀장 승인을 받는다.").approvals)
         == 2
     )
+
+
+def test_여러_문장을_옮긴_항목은_할_일이_다르면_다른_규정이다(model):
+    text = "재택근무는 팀장 승인을 받는다. 외부 교육도 팀장 승인을 받는다."
+    home, study = ({**item(text, "팀장"), "task": t} for t in ("재택근무", "외부 교육"))
+    model.answers = [[home, study]]
+    assert [a.task for a in extract.extract(text).approvals] == ["재택근무", "외부 교육"]
+    bad = {**study, "approvers": ["대표"]}
+    model.answers = [[home, bad], [study, {**home, "task": "재택 근무"}]]
+    assert [a.task for a in extract.extract(text).approvals] == ["재택근무", "외부 교육"]
 
 
 def test_다시_물어도_뽑지_않은_문장은_규정이_아닌_것으로_본다(model):

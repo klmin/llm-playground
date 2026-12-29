@@ -49,7 +49,7 @@ class Rule:
     approvers: list[str]
     amount_from: int | None = None  # 원
     amount_to: int | None = None
-    deadline: int | None = None  # 며칠 전
+    deadline: str | None = None
     also: list[str] = field(default_factory=list)  # 승인자로 넣어도 틀렸다고 하지 않는 이름
     skip: list[str] = field(default_factory=list)  # 채점하지 않는 값 (FIELDS)
     optional: bool = False
@@ -126,7 +126,9 @@ def _wrong_fields(rule: Rule, item: dict[str, Any]) -> list[str]:
     return [name for name in FIELDS if not ok[name] and name not in rule.skip]
 
 
-def _read(parse: Callable[[str], int | None], item: dict[str, Any], name: str) -> int | str | None:
+def _read(
+    parse: Callable[[str], int | str | None], item: dict[str, Any], name: str
+) -> int | str | None:
     """적힌 글을 숫자로. 숫자로 읽히지 않는 글은 그대로 두어 정답(None)과 같아지지 않게 한다."""
     value = item.get(name)
     return None if value is None else parse(str(value)) or str(value)
