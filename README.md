@@ -83,3 +83,5 @@ OpenSearch와 Kafka까지 쓰는 기본 구성, 다른 모델 회사, 나머지 
 - [AGENTS.md](AGENTS.md): AI 코딩 도구와 함께 만들며 정한 작업·리뷰 규칙
 
 테스트는 API 키 없이 돈다: `uv run pytest`
+
+라이선스는 [MIT](LICENSE)다.
