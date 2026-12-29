@@ -10,6 +10,10 @@ from playground import llm, usage
 OPUS = usage.PRICES["claude-opus-5-5"]
 
 
+def test_Claude_기본_모델의_단가를_안다():
+    assert llm._DEFAULT_MODELS["claude"] in usage.PRICES
+
+
 def test_회사마다_다른_항목을_같은_이름으로_모아_비용을_매긴다():
     with usage.meter() as m:
         # Claude: 캐시 읽기·쓰기 항목 이름이 다르다

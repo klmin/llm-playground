@@ -51,8 +51,8 @@
    | `LLM_PROVIDER` | 키 | 비용 |
    |---|---|---|
    | `gemini` | [AI Studio](https://aistudio.google.com/apikey)에서 발급해 `GEMINI_API_KEY`에 | 무료 등급(호출 제한, 입력이 학습에 쓰일 수 있음) |
-   | `claude` (기본) | `ant auth login`으로 로그인하거나 Console에서 발급해 `ANTHROPIC_API_KEY`에 | 선불 크레딧 |
-   | `openai` | [OpenAI Platform](https://platform.openai.com/api-keys)에서 발급해 `OPENAI_API_KEY`에 | 선불 크레딧. 기본 모델 `gpt-6.2-sol`, `OPENAI_MODEL`로 바꾼다 |
+   | `claude` (기본) | `ant auth login`으로 로그인하거나 Console에서 발급해 `ANTHROPIC_API_KEY`에 | 선불 크레딧. 기본 모델 `claude-haiku-5-5`, `CLAUDE_MODEL`로 바꾼다 |
+   | `openai` | [OpenAI Platform](https://platform.openai.com/api-keys)에서 발급해 `OPENAI_API_KEY`에 | 선불 크레딧. 기본 모델 `gpt-6-luna`, `OPENAI_MODEL`로 바꾼다 |
    | `local` | 없음. 내 PC의 OpenAI 호환 서버(Ollama, Msty Studio 등) 주소를 `LOCAL_BASE_URL`에(기본 Ollama `http://localhost:11434/v1`) | 무료. 기본 모델 `qwen3.5:4b`, `LOCAL_MODEL`로 바꾼다 |
 
    나머지 코드는 `playground.llm`의 `ask` / `ask_json` / `run_agent`만 부르므로 이 값만 바꾸면 된다.
@@ -290,7 +290,7 @@ uv run rag-acl-eval --rerank --max-leak 0
 | `gemini` | `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite`. 무료 등급은 한도가 모델마다 따로라, 기본 모델의 하루 한도(20회)가 차도 이어서 쓸 수 있다 |
 | `openai` | `OPENAI_FALLBACK_MODELS` | 없음 |
 | `local` | `LOCAL_FALLBACK_MODELS` | 없음 |
-| `claude` | `CLAUDE_FALLBACK_MODELS` | 없음. API가 서버에서 대신 넘겨 준다(`fallbacks` 베타) |
+| `claude` | `CLAUDE_FALLBACK_MODELS` | 없음. Opus·Sonnet·Fable은 거절하면 API가 서버에서 대신 넘겨 준다(`fallbacks` 베타). 기본 모델 Haiku는 지원하지 않는다 |
 
 - 한도에 막힌 모델은 1분 동안 뒤로 미룬다. 하루 한도라면 호출마다 SDK 재시도(수십 초)를 기다리게 되기 때문이다
 - `ask`·`chat`은 호출 한 번 단위로 넘긴다. `wf-graph`처럼 대화가 이어지는 중에 넘겨도 기록은 같은 회사 형식이라 그대로 보낸다
@@ -684,8 +684,8 @@ uv run extract-eval                    # 정답과 견준다. 채점에 LLM을 �
 | `rag-eval`, `agent-eval`, `shop-eval`, `injection-eval` | 문항마다 결과의 `usage`(토큰, 비용), 묶음별 질문당 평균(요약 표의 토큰·비용 열), 결과 JSON의 `usage`(평가 전체, 모델별). `rag-eval`과 `agent-eval`은 문항별 값에 답 생성만 넣고, 채점은 전체에만 들어간다. 답과 채점을 다른 모델로 돌리면 `usage.by_model`에서 나눠 본다 |
 | `wf-graph` | 끝에 한 줄 (모델 호출 수, 입력·캐시·출력 토큰, 비용) |
 
-- **비용:** 1백만 토큰당 단가(`usage.PRICES`)로 계산한다. Claude는 공식 단가를 넣어 두었고(2026-11 기준, 캐시 쓰기는 입력의 1.25배·캐시 읽기는 1/20), 다른 회사 모델은 `.env`의 `LLM_PRICES`로 넣는다. 단가를 모르는 모델이 섞이면 비용을 지어내지 않고 "모름"(`null`)으로 둔다. 로컬 모델은 0원
-- **프롬프트 캐싱(Claude):** `chat`은 요청에 `cache_control`을 붙여 도구 정의·시스템 프롬프트·지난 기록을 캐시한다. 에이전트는 턴마다 그 앞부분을 그대로 다시 보내므로, 둘째 턴부터는 캐시 읽기(입력 단가의 1/20)로 매겨진다. 앞부분이 모델의 최소 캐시 길이보다 짧으면 캐시되지 않는다. 실제로 캐시가 맞는지는 결과의 `input_cached`로 본다
+- **비용:** 1백만 토큰당 단가(`usage.PRICES`)로 계산한다. Claude는 공식 단가를 넣어 두었고(2026-12 기준, 캐시 쓰기는 입력의 1.25배·캐시 읽기는 1/20, Haiku는 1/10), 다른 회사 모델은 `.env`의 `LLM_PRICES`로 넣는다. Haiku는 입력이 10만 토큰을 넘는 요청이 5배 비싸지만 싼 단가로만 센다. 단가를 모르는 모델이 섞이면 비용을 지어내지 않고 "모름"(`null`)으로 둔다. 로컬 모델은 0원
+- **프롬프트 캐싱(Claude):** `chat`은 요청에 `cache_control`을 붙여 도구 정의·시스템 프롬프트·지난 기록을 캐시한다. 에이전트는 턴마다 그 앞부분을 그대로 다시 보내므로, 둘째 턴부터는 캐시 읽기(입력 단가의 1/20, Haiku는 1/10)로 매겨진다. 앞부분이 모델의 최소 캐시 길이보다 짧으면 캐시되지 않는다. 실제로 캐시가 맞는지는 결과의 `input_cached`로 본다
 - Gemini 에이전트(`wf-agent`, 자동 함수 호출)는 중간 호출의 토큰 수를 주지 않아 세지 못한다
 
 ### 답 캐시 (`ANSWER_CACHE`)
@@ -747,7 +747,7 @@ uv run jobs-worker                                    # 다른 터미널에서 u
 jobs-api     POST /jobs
 jobs-api     └─ send agent-jobs                    Kafka로 보냄 (헤더에 traceparent)
 jobs-worker     └─ process agent-jobs              job.id, job.status
-jobs-worker        ├─ chat claude-opus-5-5         모델 한 턴 (gen_ai.* 속성, 도구 호출 수)
+jobs-worker        ├─ chat claude-haiku-5-5        모델 한 턴 (gen_ai.* 속성, 도구 호출 수)
 jobs-worker        └─ execute_tool search_docs     도구 한 번 (실패면 ERROR)
 ```
 

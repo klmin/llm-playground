@@ -28,10 +28,11 @@ from playground.usage import record as record_usage
 load_dotenv()
 
 PROVIDER = os.getenv("LLM_PROVIDER", "claude").strip().lower()
+# 회사마다 가장 싼 축의 모델을 기본으로 둔다. 키만 넣고 돌려 보다가 큰 비용이 나오지 않게 한다
 _DEFAULT_MODELS = {
-    "claude": "claude-opus-5-5",
+    "claude": "claude-haiku-5-5",
     "gemini": "gemini-3.6-flash",
-    "openai": "gpt-6.2-sol",
+    "openai": "gpt-6-luna",
     # 내 PC에서 도는 OpenAI 호환 서버(Ollama, Msty Studio 등)에 받아 둔 모델
     "local": "qwen3.5:4b",
 }
@@ -603,7 +604,7 @@ def openai_usage(response: Any) -> dict[str, int]:
 # ---------------------------------------------------------------- Claude
 
 # 안전 분류기가 요청을 거절하면 같은 요청을 다른 모델로 다시 돌려 주는 서버 측 기능.
-# 지원하는 모델에서만 켠다.
+# 지원하는 모델에서만 켠다. 기본 모델인 Haiku는 지원하지 않아 거절이 그대로 LLMError가 된다.
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 _FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"}
 
@@ -856,7 +857,7 @@ def _claude_chat(messages, system, tools, effort, max_tokens, gen, model, on_tex
         "output_config": {"effort": effort},
         "messages": messages,
         # 도구 정의·시스템 프롬프트·지난 기록은 턴마다 그대로 다시 보내니 캐시한다. 마지막 블록까지
-        # 캐시에 쓰고, 다음 턴은 그 앞부분을 캐시에서 읽는다(캐시 읽기는 입력 단가의 1/20)
+        # 캐시에 쓰고, 다음 턴은 그 앞부분을 캐시에서 읽는다(캐시 읽기는 입력 단가의 1/10~1/20)
         "cache_control": {"type": "ephemeral"},
         **_fallback_params(model),
     }

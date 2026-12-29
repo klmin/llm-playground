@@ -9,7 +9,7 @@ llm이 응답을 받을 때마다 record(회사, 모델, 토큰 수)를 부르�
 
 contextvars로 들고 있어 asyncio 작업과 asyncio.to_thread(그래프가 chat을 부르는 곳)에도 이어진다.
 
-단가(PRICES)는 1백만 토큰당 USD. Claude는 공식 단가(2026-11 기준)를 넣었다. 다른 회사는
+단가(PRICES)는 1백만 토큰당 USD. Claude는 공식 단가(2026-12 기준)를 넣었다. 다른 회사는
 .env의 LLM_PRICES(JSON)로 넣는다. 단가를 모르는 모델은 비용을 None으로 두고 unpriced에 적는다.
 로컬 모델은 0으로 센다(전기료는 세지 않는다).
 """
@@ -50,6 +50,8 @@ PRICES: dict[str, Price] = {
     "claude-fable-5-2": Price(8.0, 40.0, cached=0.20, cache_write=10.0),
     "claude-opus-5-5": Price(4.0, 20.0, cached=0.20, cache_write=5.0),
     "claude-sonnet-5-5": Price(2.0, 10.0, cached=0.10, cache_write=2.5),
+    # 입력이 10만 토큰을 넘는 요청은 5배다. 합계만 세어 가려낼 수 없으므로 싼 단가로만 센다
+    "claude-haiku-5-5": Price(0.10, 0.50, cached=0.01, cache_write=0.125),
 }
 
 
