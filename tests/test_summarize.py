@@ -190,13 +190,22 @@ def graded(monkeypatch, *facts, unsupported=()):
     }
     monkeypatch.setattr(llm, "ask_json", lambda *a, **k: grades)
     monkeypatch.setitem(summary_eval.SOLVERS, "whole", lambda text, request: "답")
-    return summary_eval.evaluate(ITEM, "whole", "원문", None, None)
+    return summary_eval.evaluate(ITEM, "whole", "원문", None, None, check_source=True)
 
 
 def test_빠지거나_틀린_사실은_담지_못한_것으로_센다(monkeypatch):
     assert graded(monkeypatch, (1, "present"), (2, "present")).recall == 1
     r = graded(monkeypatch, (1, "wrong"), (2, "present"), unsupported=["지어냄"])
     assert (r.recall, r.missed, r.unsupported) == (0.5, ["가"], ["지어냄"])
+
+
+def test_원문은_달라고_할_때만_채점에_보낸다(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(llm, "ask_json", lambda p, *a, **k: prompts.append(p) or {})
+    monkeypatch.setitem(summary_eval.SOLVERS, "whole", lambda text, request: "답")
+    for check in (False, True):
+        summary_eval.evaluate(ITEM, "whole", "긴 원문", None, None, check)
+    assert ["긴 원문" in p for p in prompts] == [False, True]
 
 
 def test_판정이_빠진_채점은_점수에_넣지_않는다(monkeypatch):
