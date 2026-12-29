@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache
 from pathlib import Path, PurePosixPath
@@ -266,6 +267,7 @@ def search(
     rerank: bool | None = None,
     follow_refs: bool = True,
     scope: Scope | None = None,
+    files: Sequence[str] | None = None,
 ) -> list[Hit]:
     """query와 가까운 청크 k개. mode: vector | keyword | hybrid (SEARCH_MODES).
 
@@ -275,6 +277,8 @@ def search(
     그 청크 바로 뒤에 넣는다(rag/references.py). 결과는 여전히 k개다.
     scope: 볼 수 있는 문서 범위(rag/acl.py). 벡터·키워드 후보, 리랭킹 후보, 참조 따라가기 모두
            이 안에서만 찾는다. None이면 제한 없음
+    files: 이 문서들(Hit.source)에서만 찾는다. scope와 함께 걸어, 볼 수 없거나 없는 문서를 고르면
+           나오지 않는다. 고르지 않은 문서로는 참조도 따라가지 않는다. None이면 고르지 않은 것
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"검색 방식은 {', '.join(SEARCH_MODES)} 중 하나여야 합니다: {mode}")
@@ -283,14 +287,26 @@ def search(
     settings = {"k": k, "mode": mode, "rerank": rerank, "follow_refs": follow_refs}
     if scope is not None:
         settings["scoped"] = True  # 누가 검색했는지는 남기지 않는다
+    if files is not None:
+        settings["files"] = len(files)
     with tracing.observe("search", as_type="retriever", input=query, metadata=settings) as obs:
         if scope is not None and scope.empty:
             obs.update(output=[])
             return []
         where = scope.where() if scope else None
+        if files is not None:
+            chosen = [
+                _in_folder(str(m.get("folder") or ""), str(m["source"]))
+                for m in _labelled(files)
+            ]
+            if not chosen:
+                obs.update(output=[])
+                return []
+            only = {"$or": chosen} if len(chosen) > 1 else chosen[0]  # Chroma의 $or는 둘부터
+            where = {"$and": [where, only]} if where else only
         hits = _search_or_rerank(query, k, mode, rerank, where)
         if follow_refs and hits:
-            hits = _follow_references(collection(), query, hits, k, scope)
+            hits = _follow_references(collection(), query, hits, k, scope, files)
         obs.update(output=[_trace_view(h) for h in hits])
         return hits
 
@@ -338,18 +354,23 @@ def find_files(
 
 def original(label: str, scope: Scope | None = None) -> Path | None:
     """출처(Hit.source)가 label인 문서의 원본 파일. 색인에 없거나, 볼 수 없거나, 지워졌으면 None"""
-    if scope is not None and scope.empty:
-        return None
-    # 어디까지가 색인 폴더인지 모르므로 뒤쪽 경로를 모두 후보로 찾고, 출처가 똑같은 것만 고른다
-    parts = label.split("/")
-    ends = ["/".join(parts[i:]) for i in range(len(parts))]
-    allowed = [scope.where()] if scope else []
-    where = {"$and": [{"index": 0}, {"source": {"$in": ends}}, *allowed]}
-    for meta in collection().get(where=where, include=["metadatas"])["metadatas"] or []:
+    for meta in _labelled([label], scope):
         path = Path(str(meta.get("folder") or ""), str(meta["source"]))
-        if _display_path(meta) == label and path.is_file():
+        if path.is_file():
             return path
     return None
+
+
+def _labelled(labels: Sequence[str], scope: Scope | None = None) -> list[dict]:
+    """출처(Hit.source)가 labels에 있는 문서들의 메타데이터. scope를 주면 볼 수 있는 것만"""
+    if not labels or (scope is not None and scope.empty):
+        return []
+    # 어디까지가 색인 폴더인지 모르므로 뒤쪽 경로를 모두 후보로 찾고, 출처가 똑같은 것만 고른다
+    ends = {label.split("/", i)[-1] for label in labels for i in range(label.count("/") + 1)}
+    allowed = [scope.where()] if scope else []
+    where = {"$and": [{"index": 0}, {"source": {"$in": sorted(ends)}}, *allowed]}
+    found = collection().get(where=where, include=["metadatas"])["metadatas"] or []
+    return [meta for meta in found if _display_path(meta) in labels]
 
 
 def _search_or_rerank(
@@ -408,7 +429,12 @@ def _excerpts(col, query: str, hits: list[Hit]) -> list[str]:
 
 
 def _follow_references(
-    col, query: str, hits: list[Hit], k: int, scope: Scope | None = None
+    col,
+    query: str,
+    hits: list[Hit],
+    k: int,
+    scope: Scope | None = None,
+    files: Sequence[str] | None = None,
 ) -> list[Hit]:
     # 문서마다 첫 청크(index 0)의 제목으로 "제목 → 출처"를 만든다. 색인이 바뀌어도 맞게 매번 만든다.
     # 볼 수 없는 문서도 넣어 참조가 원래 가리키는 문서를 정한 뒤에 권한을 본다. 먼저 빼면 같은
@@ -429,6 +455,8 @@ def _follow_references(
         target = references.pick_target(candidates, h.folder)
         if target is None or (scope and not _allowed(scope, by_path[target])):
             return None  # 가리킨 문서를 볼 수 없으면 따라가지 않는다
+        if files is not None and target not in files:
+            return None
         return target
 
     def find(path: str) -> Hit | None:

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -35,6 +35,9 @@ GROUP = "group:"
 # 지금 요청한 사용자. CLI는 --user로, 에이전트 도구(search_docs)는 이 값으로 검색 범위를 정한다.
 # 도구 인자로 받지 않는 이유: 모델이 사용자를 바꿔 부를 수 있게 되면 권한이 무의미해진다
 _current_user: ContextVar[str | None] = ContextVar("acl_user", default=None)
+# 사용자가 이번 질문에 고른 파일들(출처 이름). None이면 고르지 않아 볼 수 있는 문서 전체에서 찾는다.
+# 이것도 모델이 넓힐 수 없게 도구 인자로 받지 않는다
+_chosen_files: ContextVar[Sequence[str] | None] = ContextVar("chosen_files", default=None)
 
 
 @dataclass(frozen=True)
@@ -163,3 +166,21 @@ def acting_as(user: str | None) -> Iterator[None]:
         yield
     finally:
         _current_user.reset(token)
+
+
+def chosen_files() -> Sequence[str] | None:
+    return _chosen_files.get()
+
+
+@contextmanager
+def choosing(files: Sequence[str] | None) -> Iterator[None]:
+    """이 안에서 하는 에이전트의 검색은 files에서만 찾는다.
+
+    None이면 바깥에서 고른 것을 그대로 둔다. 담당 에이전트(multi_agent)는 고른 파일을 모르고
+    도는데, 그때 전체로 넓어지면 안 된다
+    """
+    token = _chosen_files.set(chosen_files() if files is None else files)
+    try:
+        yield
+    finally:
+        _chosen_files.reset(token)

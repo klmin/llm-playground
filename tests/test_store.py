@@ -339,6 +339,40 @@ def test_볼_수_있는_문서가_가리켜도_볼_수_없는_문서는_따라�
     assert names(hits) == ["leave.md"]
 
 
+@pytest.mark.parametrize("mode", store.SEARCH_MODES)
+def test_고른_파일에서만_찾는다(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    write_docs(tmp_path / "a", promo="승진 심사는 3월", leave="휴직 심사", lunch="점심 심사")
+    write_docs(tmp_path / "b", promo="승진 심사는 9월")  # 이름이 같은 다른 폴더의 문서
+
+    def found(*files, scope=None):
+        hits = store.search("승진 심사", k=5, mode=mode, files=files, scope=scope)
+        return {h.source for h in hits}
+
+    assert found("a/promo.md") == {"a/promo.md"}
+    assert found("a/lunch.md", "b/promo.md") == {"a/lunch.md", "b/promo.md"}
+    assert found("a/lunch.md", "없음.md") == {"a/lunch.md"}
+    assert found("promo.md") == found() == set()  # 없는 문서를 골랐다고 전체에서 찾지 않는다
+    # 볼 수 없는 문서는 골라도 나오지 않는다
+    assert found("a/promo.md", "a/leave.md", scope=HIDE_PROMO) == {"a/leave.md"}
+    assert found("a/promo.md", scope=HIDE_PROMO) == set()
+
+
+def test_참조_따라가기는_고른_파일_밖으로_나가지_않는다(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_docs(
+        tmp_path / "docs",
+        leave="# 휴직 안내\n\n휴직 기간은 승진 안내 문서를 따른다.",
+        promo="# 승진 안내\n\n근무 기간에 넣지 않는다.",
+    )
+
+    def found(*files):
+        return names(store.search("따른다", k=2, mode="keyword", files=files))
+
+    assert found("docs/leave.md") == ["leave.md"]
+    assert found("docs/leave.md", "docs/promo.md") == ["leave.md", "promo.md"]
+
+
 def test_볼_수_있는_문서가_없으면_검색하지_않고_빈_결과(tmp_path):
     write_docs(tmp_path / "docs", a="내용")
     assert store.search("내용", scope=acl.Scope("in", frozenset())) == []

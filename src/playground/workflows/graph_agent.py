@@ -133,6 +133,8 @@ class State(TypedDict):
     # 보여 준다. 자료 안의 지시로 부른 쓰기일 수 있으니, 사람이 무엇을 읽고 나온 요청인지 보고
     # 판단하게. via: 그 도구 안에서 돈 하위 그래프(멀티 에이전트의 담당)가 읽은 것 (같은 모양)
     reads: list[dict[str, Any]]
+    # 이번 질문에서 찾을 파일들. None이면 전체. 승인 뒤 이어 갈 때도 같은 파일에서 찾게 여기 둔다
+    files: list[str] | None
 
 
 # 도구 하나를 실행하는 동안, 그 안에서 도는 하위 그래프가 읽은 것을 모으는 곳. run_tools가
@@ -285,7 +287,7 @@ def build(
         return {"denied": denied}
 
     async def run_tools(state: State) -> dict[str, Any]:
-        with acting_from_config():
+        with acting_from_config(), acl.choosing(state.get("files")):
             return await _run_tools(state)
 
     async def _run_tools(state: State) -> dict[str, Any]:
@@ -371,19 +373,23 @@ def _all_sources(reads: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def initial_state(question: str) -> State:
+def initial_state(question: str, files: list[str] | None = None) -> State:
     """질문 하나의 입력. 새 스레드면 대화를 시작하고, 끝난 스레드에 넣으면 이어 묻는다.
 
     messages는 뒤에 붙고(이전 대화가 남는다) 나머지는 이 질문을 위해 새로 시작한다.
+    files: 문서를 이 파일들(출처 이름)에서만 찾는다. 이어 물을 때 주지 않으면 다시 전체에서 찾는다
     """
+    # "이 파일 요약해줘"처럼 물어도 어느 파일인지 알게 모델에도 이름을 알린다. 거르는 것은 검색이다
+    note = f"\n\n(내가 고른 파일: {', '.join(files)}. 문서는 여기서만 찾는다)" if files else ""
     return {
-        "messages": [llm.user_message(question)],
+        "messages": [llm.user_message(question + note)],
         "question": question,
         "pending": [],
         "denied": [],
         "turns": 0,
         "answer": "",
         "reads": [],
+        "files": files,
     }
 
 

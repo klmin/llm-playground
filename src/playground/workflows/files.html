@@ -25,6 +25,7 @@
     font: 16px/1.65 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   }
   header { padding-block: 16px; }
+  a { color: var(--accent); }
   nav { display: flex; gap: 16px; }
   nav a { color: var(--muted); text-decoration: none; }
   nav a[aria-current] { color: var(--text); font-weight: 600; }
@@ -185,6 +186,12 @@ function opener(file) {
   return button;
 }
 
+function asking({ path }) {
+  const link = el("a", "", "이 파일에 묻기");
+  link.href = `/?${new URLSearchParams({ file: path })}`;
+  return link;
+}
+
 function draw({ total, limit, types, pages, files }) {
   const more = total > limit ? ` (앞의 ${limit.toLocaleString()}개까지 볼 수 있습니다. 낱말을 더 넣어 좁혀 보세요)` : "";
   status(total ? `파일 ${total.toLocaleString()}개${more}` : `"${now.q}"이(가) 있는 파일이 없습니다`);
@@ -199,7 +206,7 @@ function draw({ total, limit, types, pages, files }) {
     }));
   $("files").replaceChildren(...files.map((file) => el("li", "",
     el("h2", "", opener(file)),
-    el("p", "path", place(file)),
+    el("p", "path", place(file), " · ", asking(file)),
     ...file.snippets.map((parts) => el("p", "",
       ...parts.map(({ text, hit }) => hit ? el("mark", "", text) : text))),
   )));
