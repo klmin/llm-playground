@@ -118,6 +118,13 @@ def test_낱말_가운데서_자른_문장으로_다른_직책을_만들지_못�
     assert "승인자" in r.reason
 
 
+def test_낱말이_온전히_맞는_문장을_먼저_찾는다():
+    text = f"1{SMALL['quote']}\n{SMALL['quote']}"
+    for quote in (SMALL["quote"], SMALL["quote"].rstrip(".")):  # 마침표를 빼고 옮기기도 한다
+        assert extract.find(quote, text) == quote
+    assert extract.find(SMALL["quote"], f"1{SMALL['quote']}") == f"1{SMALL['quote']}"
+
+
 def test_문장은_원문의_띄어쓰기로_돌려준다():
     (a,), _ = extract.check([{**TRIP, "quote": extract.squeeze(TRIP["quote"])}], TEXT)
     assert a.quote == TRIP["quote"]
@@ -355,17 +362,18 @@ def test_스키마는_엄격한_형식으로_보낼_수_있다():
 
 def test_명령은_표를_찍고_읽지_못한_것을_알린다(model, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(extract, "WORKERS", 1)
-    for name in ("a", "b"):
+    (tmp_path / "서울").mkdir()
+    for name in ("a", "서울/a"):  # 이름이 같아도 폴더로 구별된다
         (tmp_path / f"{name}.md").write_text(TEXT, encoding="utf-8")
     model.answers = [[SMALL, {**MIDDLE, "task": "구매 | 계약\n등"}, TRIP], llm.LLMError("거절")]
     monkeypatch.setattr("sys.argv", ["wf-extract", str(tmp_path)])
     with pytest.raises(SystemExit) as e:
         extract.main()
     out = capsys.readouterr().out
-    assert "| a.md | 구매 계약 등 | 본부장 | 1,000,000원~10,000,000원 | - |"
-        f" {MIDDLE['quote']} |" in out
+    amount = "1,000,000원~10,000,000원"
+    assert f"| a.md | 구매 계약 등 | 본부장 | {amount} | - | {MIDDLE['quote']} |" in out
     assert f"| a.md | 일 | 팀장 | - | 14일 전 | {TRIP['quote']} |" in out
-    assert "b.md: 읽지 못함. 거절" in str(e.value)
+    assert "서울/a.md: 읽지 못함. 거절" in str(e.value)
 
 
 # ---------------------------------------------------------------- 평가

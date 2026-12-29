@@ -353,17 +353,16 @@ def in_text(quote: str, text: str) -> bool:
 
 
 def find(quote: str, text: str) -> str | None:
-    """text에서 quote가 있는 곳의 글. 빈칸은 달라도 되고, 낱말 가운데서 잘렸으면 넓힌다."""
-    if not in_text(quote, text):
+    """text에서 quote가 있는 곳의 글. 빈칸은 달라도 된다.
+
+    낱말이 온전한 곳을 먼저 찾고, 없으면 잘린 낱말의 끝까지 넓힌다. "1100만 원"의 "100만 원"보다
+    뒤에 있는 진짜 "100만 원"이 먼저다.
+    """
+    letters = r"\s*".join(map(re.escape, squeeze(quote)))
+    if not letters:
         return None
-    places = [i for i, c in enumerate(text) if not c.isspace()]
-    first = squeeze(text).index(squeeze(quote))
-    start, end = places[first], places[first + len(squeeze(quote)) - 1] + 1
-    while start > 0 and not text[start - 1].isspace():
-        start -= 1
-    while end < len(text) and not text[end].isspace():
-        end += 1
-    return " ".join(text[start:end].split())
+    m = re.search(rf"(?<![\w.,]){letters}(?!\w)", text) or re.search(rf"\S*{letters}\S*", text)
+    return " ".join(m[0].split()) if m else None
 
 
 def has_name(name: str, text: str) -> bool:
@@ -423,15 +422,16 @@ def main() -> None:
     ):
         jobs = [pool.submit(contextvars.copy_context().run, _extract_file, f) for f in files]
         for file, job in zip(files, jobs, strict=True):
+            name = file.relative_to(path).as_posix() if path.is_dir() else file.name
             try:
                 found = job.result()
             except (llm.LLMError, readers.Unreadable, OSError) as e:
-                problems.append(f"{file.name}: 읽지 못함. {e}")
+                problems.append(f"{name}: 읽지 못함. {e}")
                 continue
-            rows += [(file.name, a) for a in found.approvals]
+            rows += [(name, a) for a in found.approvals]
             for r in found.rejected:
                 item = json.dumps(r.item, ensure_ascii=False)
-                problems.append(f"{file.name}: 확인하지 못한 항목. {r.reason} {item}")
+                problems.append(f"{name}: 확인하지 못한 항목. {r.reason} {item}")
         trace.update(output=table(rows), metadata={"files": len(files), "problems": len(problems)})
     print(f"{table(rows)}\n\n규정 {len(rows)}개, {usage.describe(spent.summary())}")
     if problems:
