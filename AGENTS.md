@@ -35,6 +35,7 @@ data/eval/injection.jsonl      프롬프트 인젝션 시나리오 (질문, 도�
 data/eval/cache.jsonl          답 캐시 평가 질문 쌍 (같은 것을 다르게 물음 / 같은 문서에서 다른 것을 물음)
 data/acl.json, data/eval/acl.jsonl  문서 권한 예시와 사용자별 누출 평가 세트 (볼 문서, 나오면 안 되는 문서)
 tests/                         API 키 없이 도는 단위 테스트
+README.md                      처음 보는 사람을 위한 소개 한 쪽. 자세한 설명은 docs/guide.md, 측정 기록은 docs/progress.md에 적는다
 ```
 
 ## 명령
