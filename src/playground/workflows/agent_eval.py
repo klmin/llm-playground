@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from playground import llm, tracing, usage
+from playground.rag import acl
 from playground.rag import eval as rag_eval
 from playground.rag.eval import SCORES, Item, evidence_rank
 from playground.rag.rerank import model_name as rerank_model
@@ -74,7 +75,7 @@ def recording(searches: list[Search], rerank: bool) -> Callable[..., str]:
     @functools.wraps(agent.search_docs)  # 모델이 보는 이름·설명·인자가 그대로다
     def search_docs(query: str, k: int = 4) -> str:
         started = time.monotonic()
-        hits = search(query, agent.clamp(k), rerank=rerank)
+        hits = search(query, agent.clamp(k), rerank=rerank, files=acl.chosen_files())
         searches.append(Search(query, visible(hits), time.monotonic() - started))
         return agent.render(hits)
 

@@ -356,3 +356,15 @@ def test_openai_agent_continues_on_local_mid_loop(monkeypatch):
     sent = local.requests[0]["messages"]
     assert sent[-1]["content"] == "부산 4,683,000"
     assert set(sent[-2]) == {"role", "content", "tool_calls"}  # OpenAI만 읽는 추론은 뺀다
+
+
+def test_로컬로_넘기지_말라고_한_호출은_막힌_오류를_그대로_낸다(monkeypatch):
+    # 긴 글은 로컬 서버가 앞을 알리지 않고 자른다
+    monkeypatch.setattr(llm, "PROVIDER", "claude")
+    monkeypatch.setattr(llm, "FALLBACK_PROVIDER", "local")
+    monkeypatch.setattr(llm, "_claude_ask", blocked)
+    local = Local(monkeypatch, completion("로컬 답"))
+    with pytest.raises(llm.RateLimitError):
+        llm.ask("긴 글", local_fallback=False)
+    assert local.requests == []
+    assert llm.ask("짧은 글") == "로컬 답"

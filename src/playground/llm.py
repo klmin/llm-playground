@@ -194,6 +194,7 @@ def ask(
     schema: dict[str, Any] | None = None,
     model: str | None = None,
     provider: str | None = None,
+    local_fallback: bool = True,
 ) -> str:
     """프롬프트 하나를 보내고 답 텍스트를 돌려준다.
 
@@ -202,6 +203,8 @@ def ask(
     model: 이 호출만 다른 모델로 (예: 채점용). 없으면 MODEL, 다른 회사면 그 회사의 default_model.
     provider: 이 호출만 다른 회사로 (예: 답은 로컬, 채점은 Gemini). 없으면 PROVIDER.
               다른 회사로 보낸 호출은 FALLBACK_MODELS(PROVIDER의 모델)로 넘기지 않는다.
+    local_fallback: False면 막혀도 로컬 모델로 넘기지 않고 오류를 낸다. 로컬 서버는 입력 상한을
+              넘은 글의 앞을 알리지 않고 자르므로, 긴 글을 보낼 때 끈다.
     """
     provider = provider or PROVIDER
     if provider not in PROVIDERS:
@@ -233,7 +236,7 @@ def ask(
         def local(m: str) -> str:
             return _openai_ask(messages, effort, max_tokens, schema, m, gen, provider="local")
 
-        return _with_fallback(model, gen, once, local=local)[0]
+        return _with_fallback(model, gen, once, local=local if local_fallback else None)[0]
 
 
 def ask_json(prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:

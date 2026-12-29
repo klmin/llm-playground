@@ -98,6 +98,7 @@ class Item:
     id: str
     request: str
     facts: list[dict[str, str]]  # {"fact": 있어야 할 사실, "evidence": 원문의 문구}
+    needs_source: bool = False  # 사실 목록만으로는 맞는지 알 수 없어 채점에 늘 원문을 준다
 
 
 @dataclass
@@ -161,7 +162,10 @@ def evaluate(
     result.usage = spent.summary()
     if result.answer is not None:
         try:
-            grade(item, result, text if check_source else None, judge_model, judge_provider)
+            source = text if check_source or item.needs_source else None
+            grade(item, result, source, judge_model, judge_provider)
+            if not check_source:
+                result.unsupported = None  # 원문을 준 문항만 세면 방식끼리 견줄 수 없다
         except UNAVAILABLE:
             raise
         except (llm.LLMError, json.JSONDecodeError) as e:

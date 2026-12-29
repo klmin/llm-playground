@@ -2,13 +2,14 @@
 
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from playground import llm, usage
 from playground.rag import acl, store, uploads
-from playground.workflows import graph_agent, summarize, summary_eval
+from playground.workflows import agent_eval, agent_tools, graph_agent, summarize, summary_eval
 
 
 @pytest.fixture
@@ -112,6 +113,30 @@ def test_로컬_모델에는_나눌_때도_합칠_때도_입력_상한_안으로
     assert max(len(prompt) for _, prompt in asked) < summarize.LOCAL_SIZE + 200  # 요청과 울타리
 
 
+def test_긴_글은_로컬_모델로_넘기지_않는다(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        summarize, "ask", lambda p, *, local_fallback, **_: sent.append(local_fallback) or "요약"
+    )
+    summarize.whole("짧은 글")
+    summarize.whole(LONG)
+    summarize.map_reduce(LONG, size=8000)
+    assert sent[:2] == [True, False]
+    assert sent[2:-1] and not any(sent[2:4])
+
+
+def test_출처가_많으면_짧게_부탁하고_자리가_없으면_부르지_않는다(docs, asked, monkeypatch):
+    monkeypatch.setattr(summarize, "_original", lambda source: Path("data/docs/club-sample.md"))
+    text = summarize.summarize_docs("요약", [f"docs/{n:02}{'가' * 40}.md" for n in range(30)])
+    limit = int(re.search(r"(\d+)자 안에서", asked[-1][1])[1])
+    head = "\n".join(f"[source: {s}]" for s in graph_agent.sources(text))
+    assert len(head) + limit < agent_tools.MAX_RESULT_CHARS and limit < summarize.LIMIT
+    asked.clear()
+    many = [f"docs/{n:02}{'가' * 60}.md" for n in range(60)]
+    assert "문서를 나눠" in summarize.summarize_docs("요약", many)
+    assert asked == []
+
+
 def test_빈_글은_모델에_보내지_않는다(asked):
     for method in (summarize.whole, summarize.map_reduce):
         with pytest.raises(ValueError):
@@ -182,6 +207,14 @@ def test_너무_길면_모델에_보내지_않는다(docs, asked, monkeypatch):
     assert asked == []
 
 
+def test_평가의_검색도_고른_파일에서만_찾는다(monkeypatch):
+    asked = []
+    monkeypatch.setattr(agent_eval, "search", lambda *_, files, **__: asked.append(files) or [])
+    with acl.choosing(["a.md"]):
+        agent_eval.recording([], rerank=True)("연차")
+    assert asked == [["a.md"]]
+
+
 ITEM = summary_eval.Item("x", "모아줘", [{"fact": f, "evidence": f} for f in ("가", "나")])
 
 
@@ -205,9 +238,9 @@ def test_원문은_달라고_할_때만_채점에_보낸다(monkeypatch):
     prompts = []
     monkeypatch.setattr(llm, "ask_json", lambda p, *a, **k: prompts.append(p) or {})
     monkeypatch.setitem(summary_eval.SOLVERS, "whole", lambda text, request: "답")
-    for check in (False, True):
-        summary_eval.evaluate(ITEM, "whole", "긴 원문", None, None, check)
-    assert ["긴 원문" in p for p in prompts] == [False, True]
+    for item, check in ((ITEM, False), (ITEM, True), (replace(ITEM, needs_source=True), False)):
+        summary_eval.evaluate(item, "whole", "긴 원문", None, None, check)
+    assert ["긴 원문" in p for p in prompts] == [False, True, True]
 
 
 def test_판정이_빠진_채점은_점수에_넣지_않는다(monkeypatch):

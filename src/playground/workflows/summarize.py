@@ -24,11 +24,13 @@ import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from playground import guardrails, llm, tracing, usage
 from playground.llm import ask
 from playground.rag import acl, isolated, readers, store, uploads
 from playground.rag.chunking import split_text
+from playground.workflows import agent_tools
 
 DEFAULT_REQUEST = "핵심을 요약해줘"
 WHOLE_SIZE = 100_000  # 이 글자 수까지는 한 번에 보낸다 (한국어로 6만 토큰쯤)
@@ -42,6 +44,7 @@ MERGE_SIZE = 16000  # 한 번에 합치는 메모의 글자 수. 넘으면 몇 �
 LOCAL_SIZE = 3000
 NOTHING = "없음"  # 조각에 관련 있는 것이 없을 때의 메모
 NOT_FOUND = "요청에 맞는 내용이 글에 없습니다."
+MIN_LIMIT = 1000  # 도구 결과에 이만큼도 남지 않으면 요약하지 않는다
 LIMIT = 3000  # 요약의 글자 수 (모델에 부탁하는 값)
 WORKERS = 4  # 동시에 보내는 조각 수
 
@@ -67,15 +70,20 @@ REDUCE_SYSTEM = f"""너는 긴 글의 조각마다 뽑은 메모를 하나로 �
 {_RULES}"""
 
 
-def summarize(text: str, request: str = DEFAULT_REQUEST) -> str:
+def summarize(text: str, request: str = DEFAULT_REQUEST, *, limit: int = LIMIT) -> str:
     """글이 한 번에 보낼 만하면 통째로, 아니면 나눠서 요약한다."""
-    limit = LOCAL_SIZE if llm.PROVIDER == "local" else WHOLE_SIZE
-    return (whole if len(text) <= limit else map_reduce)(text, request)
+    size = LOCAL_SIZE if llm.PROVIDER == "local" else WHOLE_SIZE
+    return (whole if len(text) <= size else map_reduce)(text, request, limit=limit)
+
+
+def _send(prompt: str, **options: Any) -> str:
+    """로컬 모델의 입력 상한을 넘는 글은 막혀도 로컬 모델로 넘기지 않는다. 앞이 잘린 채 요약된다."""
+    return ask(prompt, local_fallback=len(prompt) <= LOCAL_SIZE, **options)
 
 
 def whole(text: str, request: str = DEFAULT_REQUEST, *, limit: int = LIMIT) -> str:
     """글을 통째로 보내 요약한다."""
-    return ask(_prompt(_checked(text), request, limit), system=SUMMARY_SYSTEM)
+    return _send(_prompt(_checked(text), request, limit), system=SUMMARY_SYSTEM)
 
 
 def map_reduce(
@@ -103,7 +111,7 @@ def map_reduce(
             jobs = [
                 pool.submit(
                     contextvars.copy_context().run,
-                    ask,
+                    _send,
                     _prompt(t, request, NOTE_LIMIT),
                     system=system,
                     effort="low",
@@ -119,7 +127,7 @@ def map_reduce(
             notes = each(MAP_SYSTEM, groups)
     if not notes:
         return NOT_FOUND
-    return ask(_prompt(groups[0], request, limit), system=REDUCE_SYSTEM)
+    return _send(_prompt(groups[0], request, limit), system=REDUCE_SYSTEM)
 
 
 METHODS: dict[str, Callable[..., str]] = {"whole": whole, "map_reduce": map_reduce}
@@ -157,10 +165,13 @@ def summarize_docs(request: str, sources: list[str]) -> str:
     failed = f"읽지 못한 문서: {', '.join(unread)}" if unread else ""
     if not texts:
         return failed
-    result = summarize("\n\n".join(f"[문서: {s}]\n{t}" for s, t in texts.items()), request)
     # 답의 출처와 화면의 "찾아본 문서"는 이 표시를 읽는다. 결과가 길면 뒤가 잘리므로 앞에 둔다
-    read_from = "\n".join(f"[source: {s}]" for s in texts)
-    return "\n\n".join(filter(None, (read_from, failed, result)))
+    head = "\n\n".join(filter(None, ("\n".join(f"[source: {s}]" for s in texts), failed)))
+    limit = min(LIMIT, agent_tools.MAX_RESULT_CHARS - len(head) - 200)  # 200자는 여유
+    if limit < MIN_LIMIT:
+        return "문서가 너무 많아 결과에 요약을 담을 수 없습니다. 문서를 나눠 부르세요."
+    text = "\n\n".join(f"[문서: {s}]\n{t}" for s, t in texts.items())
+    return f"{head}\n\n{summarize(text, request, limit=limit)}"
 
 
 _PAGES = re.compile(r" p\.\d+(-\d+)?$")  # Hit.cited가 붙인 쪽
