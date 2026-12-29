@@ -103,7 +103,9 @@ def test_금액이_둘인_글은_어느_것인지_몰라_거른다():
 @pytest.mark.parametrize(
     ("text", "expected"),
     [("1,000만 원", 10**7), ("30만원 이상", 300000), ("1.5억 원", 150000000), ("5천원", 5000)]
-    + [("500 원", 500), ("3천만 원", 3 * 10**7), ("2백만 원", 2 * 10**6), ("100", None)],
+    + [("500 원", 500), ("3천만 원", 3 * 10**7), ("2백만 원", 2 * 10**6), ("100", None)]
+    + [("1억 5천만 원", 150000000), ("2억 3,500만 원", 235000000), ("1천2백만 원", 12000000)]
+    + [("1만 5천 원", 15000), ("제3조 500만 원", 5000000), ("제13조 500만 원", 5000000)],
 )
 def test_적힌_금액을_원으로_바꾼다(text, expected):
     assert extract.won(text) == expected
@@ -132,6 +134,36 @@ def test_승인이라는_말이_있는데_뽑지_않은_문장을_보여_주며_
     again = model.asked[1][0].split("요청")[-1].split(extract.FILL)[1]
     assert MIDDLE["quote"] in again and TRIP["quote"] in again  # 줄이 바뀐 문장도 한 문장이다
     assert SMALL["quote"] not in again and "검토한다" not in again and "# 승인" not in again
+
+
+def test_제목_바로_다음_줄의_문장도_다시_묻는다():
+    assert extract.uncovered([], "# 승인\n구매는 팀장 승인을 받는다.\n## 결재 흐름") == [
+        "구매는 팀장 승인을 받는다."
+    ]
+
+
+def test_한_문장의_두_규정_가운데_하나만_다시_답하면_나머지를_알린다(model):
+    quote = "100만 원 미만은 팀장 승인을, 이상은 본부장 승인을 받는다."
+    low = item(quote, "팀장", amount_to="100")
+    high = item(quote, "본부장", amount_from="100")
+    model.answers = [[low, high], [{**high, "amount_from": "100만 원"}]]
+    found = extract.extract(quote)
+    assert [a.approvers for a in found.approvals] == [["본부장"]]
+    assert [r.item for r in found.rejected] == [low]
+
+
+def test_로컬_모델에는_다시_물을_것도_나눠_보낸다(model, monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "local")
+    sentences = [f"{n}번 일은 팀장 승인을 받는다. {'가' * 60}." for n in range(20)]
+    wrong = [item(s, "대표이사") for s in sentences]
+    model.answers = [wrong] + [[] for _ in wrong]
+    found = extract.extract("\n".join(sentences))
+    assert [r.item for r in found.rejected] == wrong
+    asked = [p for p, _ in model.asked[1:]]
+    assert len(asked) > 2 and all(
+        sum(s in p.split(extract.FIX)[1] for p in asked) for s in sentences
+    )
+    assert all(len(p.split(extract.FIX)[1]) < extract.LOCAL_AGAIN * 1.5 for p in asked)
 
 
 def test_다시_물은_답에_같은_규정이_또_나오면_하나로_친다(model):
@@ -222,6 +254,11 @@ def test_긴_조각은_로컬_모델로_넘기지_않는다(model):
     model.answers = [[SMALL, MIDDLE, TRIP], []]
     extract.extract(TEXT)
     extract.extract("가나다라 " * 1000)
+    assert [options["local_fallback"] for _, options in model.asked] == [True, False]
+    model.asked.clear()
+    many = [item(SMALL["quote"], "대표이사" * 20) for _ in range(20)]
+    model.answers = [many, []]
+    extract.extract(TEXT)  # 원문은 짧아도 다시 물을 것이 많으면 길다
     assert [options["local_fallback"] for _, options in model.asked] == [True, False]
 
 
@@ -315,6 +352,11 @@ def test_실패한_문서는_모두_못_찾은_것이고_모델을_쓸_수_없�
     assert r.error == "거절" and len(r.checked.missed) == 2
     with pytest.raises(llm.BillingError):
         extract_eval.evaluate(extract_eval.Item("a.md", RULES))
+
+
+def test_읽지_못한_문서도_못_찾은_것으로_적고_계속한다():
+    r = extract_eval.evaluate(extract_eval.Item("없음.md", RULES))
+    assert r.error and len(r.checked.missed) == 2
 
 
 def test_모델을_쓸_수_없으면_그때까지의_결과만_저장한다(monkeypatch, tmp_path, capsys):

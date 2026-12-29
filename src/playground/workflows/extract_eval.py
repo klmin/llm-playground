@@ -32,6 +32,7 @@ from typing import Any
 
 from playground import llm, tracing, usage
 from playground.rag import eval as rag_eval
+from playground.rag import readers
 from playground.workflows import extract, summarize
 
 DEFAULT_ANSWERS = Path("data/eval/extract.jsonl")
@@ -141,7 +142,7 @@ def evaluate(item: Item) -> Result:
             found = extract.extract(summarize.read(DOCS / item.source))
         except (llm.ModelUnavailableError, llm.BillingError):
             raise
-        except llm.LLMError as e:
+        except (llm.LLMError, readers.Unreadable, OSError) as e:
             result.error = str(e)
         else:
             result.raw = score(item.approvals, found.raw)

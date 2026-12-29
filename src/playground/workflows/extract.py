@@ -39,6 +39,7 @@ WORKERS = 4  # 동시에 읽는 문서 수
 # 로컬 서버의 입력 상한(Ollama 기본 4096토큰)에 글, 다시 물을 항목, 답이 함께 들어가는 글자 수.
 # 넘으면 서버가 앞을 알리지 않고 잘라 버린다
 LOCAL_SIZE = 2000
+LOCAL_AGAIN = 1200  # 그때 한 번에 다시 물을 항목들의 글자 수
 MAX_TOKENS = 4000  # 답의 상한. 작은 모델은 같은 항목을 끝없이 되풀이하기도 한다
 
 
@@ -160,28 +161,52 @@ def _again(
 
     맞은 것까지 다시 쓰게 하면 있던 것을 빠뜨리기도 한다.
     """
-    request = [AGAIN]
-    if wrong:
-        items = [{"item": r.item, "reason": r.reason} for r in wrong]
-        request.append(f"{FIX}\n{json.dumps(items, ensure_ascii=False)}")
-    if skipped:
-        request.append("\n".join([FILL, *(f"- {s}" for s in skipped)]))
-    again = _ask(text, "\n\n".join(request))
+    again = []
+    for batch in _batches([*wrong, *skipped]):
+        request = [AGAIN]
+        if items := [{"item": x.item, "reason": x.reason} for x in batch if not isinstance(x, str)]:
+            request.append(f"{FIX}\n{json.dumps(items, ensure_ascii=False)}")
+        if sentences := [f"- {x}" for x in batch if isinstance(x, str)]:
+            request.append("\n".join([FILL, *sentences]))
+        again += _ask(text, "\n\n".join(request))
     fixed, rejected = check(again, text)
     # 근거 문장이 맞으면 모델이 고치는 대신 뺐어도 규정일 수 있다. 사라지지 않게 남긴다
-    dropped = [r for r in wrong if not any(overlaps(r.item, a) for a in again)]
-    return fixed, rejected + [r for r in dropped if is_rule(r.item, text)]
+    return fixed, rejected + [r for r in _unanswered(wrong, again) if is_rule(r.item, text)]
+
+
+def _batches(things: Sequence[Rejected | str]) -> list[list[Rejected | str]]:
+    """다시 물을 것들을 한 번에 보낼 만큼씩. 로컬 서버의 입력 상한을 넘지 않게 한다."""
+    limit = LOCAL_AGAIN if llm.PROVIDER == "local" else PART_SIZE
+    batches: list[list[Rejected | str]] = [[]]
+    size = 0
+    for thing in things:
+        length = len(thing if isinstance(thing, str) else f"{thing.item}{thing.reason}")
+        if batches[-1] and size + length > limit:
+            batches.append([])
+            size = 0
+        batches[-1].append(thing)
+        size += length
+    return batches
+
+
+def _unanswered(wrong: Sequence[Rejected], again: Sequence[dict[str, Any]]) -> list[Rejected]:
+    """다시 답하지 않은 항목들. 한 문장에 규정이 여럿일 수 있어 답 하나는 항목 하나에만 짝짓는다."""
+    left = list(wrong)
+    for answer in again:
+        near = [r for r in left if overlaps(r.item, answer)]
+        if near:
+            left.remove(max(near, key=lambda r: sum(r.item.get(k) == v for k, v in answer.items())))
+    return left
 
 
 def uncovered(items: Sequence[dict[str, Any]], text: str) -> list[str]:
     """승인이라는 말이 있는데 어느 항목의 quote와도 겹치지 않는 문장들. 제목은 뺀다."""
-    sentences = (" ".join(s.split()) for s in _SENTENCE_END.split(text))
+    body = _HEADING.sub("\n", text)
+    sentences = (" ".join(s.split()) for s in _SENTENCE_END.split(body))
     return [
         s
         for s in sentences
-        if not s.startswith("#")
-        and _APPROVAL.search(squeeze(s))
-        and not any(overlaps({"quote": s}, item) for item in items)
+        if _APPROVAL.search(squeeze(s)) and not any(overlaps({"quote": s}, item) for item in items)
     ]
 
 
@@ -209,7 +234,7 @@ def _ask(text: str, request: str = "승인 규정을 모두 뽑아줘.") -> list
             system=SYSTEM,
             effort="low",
             max_tokens=MAX_TOKENS,
-            local_fallback=len(text) <= LOCAL_SIZE,
+            local_fallback=len(prompt) <= LOCAL_SIZE + LOCAL_AGAIN,
         )
         return [dict(item) for item in data["approvals"]]
     except (ValueError, KeyError, TypeError) as e:
@@ -240,16 +265,32 @@ def squeeze(text: str) -> str:
 
 
 _APPROVAL = re.compile("승인|결재|허가|허락")
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n(?=#)")
-_UNITS = {"": 1, "천": 10**3, "만": 10**4, "백만": 10**6, "천만": 10**7, "억": 10**8}
-_WON = re.compile(r"(\d[\d,]*(?:\.\d+)?)(천만|백만|천|만|억)?원")
+_HEADING = re.compile(r"^#+ .*$", re.MULTILINE)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
+_UNITS = {"십": 10, "백": 100, "천": 1000, "만": 10**4, "억": 10**8, "조": 10**12}
+# "1억 5천만 원"은 하나의 금액이다. "제3조 500만 원"의 조는 단위가 아니다
+_WON = re.compile(r"(?<![제\d.,])((?:\d[\d,]*(?:\.\d+)?[십백천만억조]*)+)원")
 _DAYS = re.compile(r"(\d+)(영업일|일|주일?)전")
 
 
 def amounts(text: str) -> list[int]:
-    """글에 적힌 금액들(원). "100만 원 이상 1,000만 원 미만" → [1000000, 10000000]"""
-    found = _WON.findall(squeeze(text))
-    return [round(float(n.replace(",", "")) * _UNITS[unit]) for n, unit in found]
+    """글에 적힌 금액들(원). "100만 원 이상 1억 5천만 원 미만" → [1000000, 150000000]"""
+    return [_number(m) for m in _WON.findall(squeeze(text))]
+
+
+def _number(text: str) -> int:
+    """ "1억5천만" → 150000000. 만·억·조 앞까지의 수(section)를 모아 단위를 곱한다."""
+    total = section = digits = 0.0
+    for number, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)|(.)", text):
+        if number:
+            digits = float(number.replace(",", ""))
+        elif _UNITS[unit] < 10**4:
+            section += digits * _UNITS[unit]
+            digits = 0
+        else:
+            total += (section + digits) * _UNITS[unit]
+            section = digits = 0
+    return round(total + section + digits)
 
 
 def deadlines(text: str) -> list[int]:
