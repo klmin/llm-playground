@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextvars
 import json
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -77,6 +78,7 @@ class Result:
     raw: Score
     checked: Score
     rejected: int = 0
+    answers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # 채점한 답 그대로
     error: str | None = None
     seconds: float = 0.0
     usage: dict[str, Any] = field(default_factory=dict)
@@ -89,21 +91,30 @@ def load_items(path: Path) -> list[Item]:
 
 
 def score(rules: Sequence[Rule], found: Sequence[dict[str, Any]]) -> Score:
-    """항목마다 문장이 겹치는 정답과 짝짓는다. 정답 하나에는 항목 하나만 짝이 된다."""
+    """문장이 겹치는 항목과 정답을 하나씩 짝짓는다.
+
+    값이 잘 맞고 겹치는 정답이 적은 짝부터 정해, 답을 적은 순서가 점수를 바꾸지 않게 한다.
+    """
     result = Score(total=sum(not r.optional for r in rules))
-    left = list(rules)
-    for item in found:
-        near = [r for r in left if _same_sentence(r, item)]
-        if not near:
-            if not any(r.optional and _same_sentence(r, item) for r in rules):
+    near = [[n for n, r in enumerate(rules) if _same_sentence(r, item)] for item in found]
+    pairs = sorted(
+        (rules[n].optional, len(_wrong_fields(rules[n], found[i])), len(near[i]), n, i)
+        for i in range(len(found))
+        for n in near[i]
+    )
+    matched: dict[int, int] = {}  # 항목 → 정답
+    for *_, n, i in pairs:
+        if i not in matched and n not in matched.values():
+            matched[i] = n
+    for i, item in enumerate(found):
+        if i not in matched:
+            if not any(rules[n].optional for n in near[i]):
                 result.extra.append(item)
-            continue
-        # 한 문장이 여러 정답과 겹치면 값이 가장 잘 맞는 것과
-        rule = min(near, key=lambda r: (r.optional, len(_wrong_fields(r, item))))
-        left.remove(rule)
-        if not rule.optional and (fields := _wrong_fields(rule, item)):
+        elif not (rule := rules[matched[i]]).optional and (fields := _wrong_fields(rule, item)):
             result.wrong.append({"fields": fields, "item": item})
-    result.missed = [r.quote for r in left if not r.optional]
+    result.missed = [
+        r.quote for n, r in enumerate(rules) if not r.optional and n not in matched.values()
+    ]
     return result
 
 
@@ -112,18 +123,20 @@ def _same_sentence(rule: Rule, item: dict[str, Any]) -> bool:
 
 
 def _wrong_fields(rule: Rule, item: dict[str, Any]) -> list[str]:
-    names = [extract.squeeze(str(n)) for n in item.get("approvers") or []]
-    needed = [extract.squeeze(n) for n in rule.approvers]
-    allowed = needed + [extract.squeeze(n) for n in rule.also]
+    names = {_person(str(n)) for n in item.get("approvers") or []}
+    needed = {_person(n) for n in rule.approvers}
     ok = {
-        # "담당 팀장"도 팀장이다
-        "approvers": all(any(n in name for name in names) for n in needed)
-        and all(any(n in name for n in allowed) for name in names),
+        "approvers": needed <= names <= needed | {_person(n) for n in rule.also},
         "amount": _read(extract.won, item, "amount_from") == rule.amount_from
         and _read(extract.won, item, "amount_to") == rule.amount_to,
         "deadline": _read(extract.days, item, "deadline") == rule.deadline,
     }
     return [name for name in FIELDS if not ok[name] and name not in rule.skip]
+
+
+def _person(name: str) -> str:
+    """견줄 이름. "담당 팀장"은 팀장이지만 "부팀장"은 아니다."""
+    return extract.squeeze(re.sub(r"^\s*(담당|해당|소속)\s+", "", name))
 
 
 def _read(
@@ -147,8 +160,10 @@ def evaluate(item: Item) -> Result:
         except (llm.LLMError, readers.Unreadable, OSError) as e:
             result.error = str(e)
         else:
+            checked = [a.model_dump() for a in found.approvals]
+            result.answers = {"raw": found.raw, "checked": checked}
             result.raw = score(item.approvals, found.raw)
-            result.checked = score(item.approvals, [a.model_dump() for a in found.approvals])
+            result.checked = score(item.approvals, checked)
             result.rejected = len(found.rejected)
     result.seconds = round(time.monotonic() - started, 1)
     result.usage = spent.summary()

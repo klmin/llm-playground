@@ -28,7 +28,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from playground import guardrails, llm, tracing, usage
 from playground.rag import isolated, readers
@@ -62,6 +70,12 @@ class Approval(BaseModel):
         description='며칠 전까지 신청해야 하면 quote에 적힌 그대로. 예: "5일 전". 없으면 null'
     )
 
+    @field_validator("amount_from", "amount_to", "deadline", mode="before")
+    @classmethod
+    def _no_value(cls, value: Any) -> Any:
+        """작은 모델은 null 대신 "null"이라는 글을 적기도 한다."""
+        return None if isinstance(value, str) and value.strip().lower() in ("", "null") else value
+
     @model_validator(mode="after")
     def _grounded(self, info: ValidationInfo) -> Approval:
         """validate할 때 context로 원문(text)을 주면 원문과 맞는지도 본다."""
@@ -87,7 +101,7 @@ class Approval(BaseModel):
             ("amount_to", self.amount_to, amounts),
             ("deadline", self.deadline, deadlines),
         ):
-            if value is not None and _only(read_all(value)) not in read_all(quote):
+            if value is not None and _only(read_all(value)) not in read_all(self.quote):
                 errors.append(f"{name} {value!r}가 quote에 없다. 적힌 그대로 옮기거나 null로 둔다")
         if errors:
             raise ValueError("; ".join(errors))
@@ -276,20 +290,23 @@ _APPROVAL = re.compile("승인|결재|허가|허락")
 _HEADING = re.compile(r"^#+ .*$", re.MULTILINE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
 _UNITS = {"십": 10, "백": 100, "천": 1000, "만": 10**4, "억": 10**8, "조": 10**12}
-# "1억 5천만 원"은 하나의 금액이다. "제3조 500만 원"의 조는 단위가 아니다
-_WON = re.compile(r"(?<![제\d.,])((?:\d[\d,]*(?:\.\d+)?[십백천만억조]*)+)원")
-_DAYS = re.compile(r"(\d+)(영업일|일|주일?)전")
+# "1억 5천만 원"은 하나의 금액이다. "1. 100만 원"의 1과 "제3조 500만 원"의 3조는 금액이 아니다
+_NUMBER = r"\d[\d,]*(?:\.\d+)?"
+_WON = re.compile(
+    rf"(?<![\d.,제])(?<!제\s)((?:{_NUMBER}\s?[십백천만억조]+\s?)*{_NUMBER}(?:\s?[십백천만억조]+)?)\s?원"
+)
+_DAYS = re.compile(r"(\d+)\s?(영업일|일|주일?)\s?전")
 
 
 def amounts(text: str) -> list[int]:
     """글에 적힌 금액들(원). "100만 원 이상 1억 5천만 원 미만" → [1000000, 150000000]"""
-    return [_number(m) for m in _WON.findall(squeeze(text))]
+    return [_number(squeeze(m)) for m in _WON.findall(" ".join(text.split()))]
 
 
 def _number(text: str) -> int:
     """ "1억5천만" → 150000000. 만·억·조 앞까지의 수(section)를 모아 단위를 곱한다."""
     total = section = digits = 0.0
-    for number, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)|(.)", text):
+    for number, unit in re.findall(rf"({_NUMBER})|(.)", text):
         if number:
             digits = float(number.replace(",", ""))
         elif _UNITS[unit] < 10**4:
@@ -303,7 +320,7 @@ def _number(text: str) -> int:
 
 def deadlines(text: str) -> list[str]:
     """글에 적힌 기한들. "2주 전" → ["14일 전"]. 영업일은 날수로 바꿀 수 없어 그대로 둔다."""
-    found = _DAYS.findall(squeeze(text))
+    found = _DAYS.findall(" ".join(text.split()))
     return [
         f"{int(n) * 7}일 전" if unit.startswith("주") else f"{int(n)}{unit} 전" for n, unit in found
     ]

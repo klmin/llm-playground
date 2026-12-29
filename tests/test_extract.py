@@ -95,6 +95,20 @@ def test_원문과_맞지_않는_항목은_이유와_함께_거른다(change, re
     assert reason in found
 
 
+def test_글로_적은_null은_값이_없는_것이다():
+    approvals, _ = extract.check([{**SMALL, "amount_from": "null", "deadline": " "}], TEXT)
+    assert [(a.amount_from, a.amount_to, a.deadline) for a in approvals] == [
+        (None, "100만 원", None)
+    ]
+
+
+def test_번호가_붙은_문장의_금액도_바르게_본다():
+    text = "1. 100만 원 이상 구매는 팀장 승인을 받는다."
+    good, bad = (item(text, "팀장", amount_from=v) for v in ("100만 원", "1만 1천 원"))
+    approvals, rejected = extract.check([good, bad], text)
+    assert len(approvals) == 1 and [r.item for r in rejected] == [bad]
+
+
 def test_금액이_둘인_글은_어느_것인지_몰라_거른다():
     (found,) = reasons({**MIDDLE, "amount_from": "100만 원 이상 1,000만 원"})
     assert "amount_from" in found
@@ -105,7 +119,8 @@ def test_금액이_둘인_글은_어느_것인지_몰라_거른다():
     [("1,000만 원", 10**7), ("30만원 이상", 300000), ("1.5억 원", 150000000), ("5천원", 5000)]
     + [("500 원", 500), ("3천만 원", 3 * 10**7), ("2백만 원", 2 * 10**6), ("100", None)]
     + [("1억 5천만 원", 150000000), ("2억 3,500만 원", 235000000), ("1천2백만 원", 12000000)]
-    + [("1만 5천 원", 15000), ("제3조 500만 원", 5000000), ("제13조 500만 원", 5000000)],
+    + [("1만 5천 원", 15000), ("제3조 500만 원", 5000000), ("제13조 500만 원", 5000000)]
+    + [("1. 100만 원", 1000000), ("제 3조 500만 원", 5000000), ("한도 2 30만 원", 300000)],
 )
 def test_적힌_금액을_원으로_바꾼다(text, expected):
     assert extract.won(text) == expected
@@ -348,6 +363,27 @@ def test_여러_정답과_겹치는_항목은_값이_맞는_정답과_짝짓는�
     assert (s.missed, s.extra, s.wrong) == ([], [], [])
 
 
+def test_답의_순서가_점수를_바꾸지_않는다():
+    rules = [extract_eval.Rule(f"{n}은 팀장 승인을 받는다.", ["팀장"]) for n in ("재택", "교육")]
+    wide = item(rules[0].quote + rules[1].quote, "팀장")
+    narrow = item(rules[0].quote, "팀장")
+    for found in ([wide, narrow], [narrow, wide]):
+        s = extract_eval.score(rules, found)
+        assert (s.missed, s.extra, s.wrong) == ([], [], [])
+
+
+@pytest.mark.parametrize("name", ["부팀장", "팀장 대리", "팀"])
+def test_다른_직책은_승인자가_틀린_것이다(name):
+    s = extract_eval.score(RULES[:1], [{**SMALL, "approvers": [name]}])
+    assert [w["fields"] for w in s.wrong] == [["approvers"]]
+
+
+def test_승인자를_빠뜨려도_틀린_것이다():
+    rule = extract_eval.Rule("팀장과 본부장 승인을 받는다.", ["팀장", "본부장"])
+    s = extract_eval.score([rule], [item(rule.quote, "팀장")])
+    assert [w["fields"] for w in s.wrong] == [["approvers"]]
+
+
 def test_정답에_적어_둔_승인자와_값은_틀렸다고_하지_않는다():
     rule = extract_eval.Rule(
         TRIP["quote"], ["팀장"], also=["인사팀"], skip=["deadline"], deadline=None
@@ -362,6 +398,7 @@ def test_처음_답과_확인한_답을_따로_채점한다(model, monkeypatch, 
     model.answers = [[SMALL, {**MIDDLE, "amount_from": "100"}], [MIDDLE]]
     r = extract_eval.evaluate(extract_eval.Item("a.md", RULES))
     summary = extract_eval.summarize_results([r])
+    assert [len(r.answers[stage]) for stage in extract_eval.STAGES] == [2, 2]
     assert (summary["raw"]["found"], summary["raw"]["correct"]) == (2, 1)
     assert summary["raw"]["wrong_fields"]["amount"] == 1
     assert summary["checked"]["correct"] == 2
